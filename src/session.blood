@@ -20,6 +20,28 @@ pub fn Session.parse(text: str, partitions: u64) -> Session fails { Fault } {
     s
 }
 
+/// Fills in partitions that were split off after this token was made. Their documents and their counter
+/// come from the parent, so whatever was seen there counts here as well.
+pub fn Session.inherit(mut s: Session, all: Vec<Placement>) {
+    for p in all {
+        let from = p.id
+        let found = s.has(from)
+        while !found {
+            let up: Option<u64> = .None
+            for q in all { if q.id == from { up = q.parent } }
+            let .Some(next) = up else { break }
+            from = next
+            found = s.has(from)
+        }
+        if from != p.id || !found { s.raise(p.id, if found { s.floor(from) } else { 0 }) }
+    }
+}
+
+priv fn Session.has(s: Session, partition: u64) -> bool {
+    for f in s.floors { if f.0 == partition { return true } }
+    false
+}
+
 pub fn Session.floor(s: Session, partition: u64) -> u64 {
     for f in s.floors { if f.0 == partition { return f.1 } }
     0

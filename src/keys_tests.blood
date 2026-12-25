@@ -91,9 +91,13 @@ test "collections and kinds of keys do not overlap" {
     assert !below(doc_key(2, "", ""), end)
 }
 
-test "partitions are assigned in a stable way" {
-    // Fixed values: if they change, existing documents can no longer be found.
-    assert std.hash.fnv1a("") == 0xcbf29ce484222325
-    assert std.hash.fnv1a("a") == 0xaf63dc4c8601ec8c
-    assert partition_of("a", 16) == 12
+test "the partition key can be read back from every kind of entry" {
+    for pk in ["a", "", "x\u{0}y", "\u{0}", "Zürich"] {
+        let tail = doc_key(1, pk, "id").view_of()[5..].to_vec()
+        assert owner_of(doc_key(1, pk, "id"), b"") == .Some(pk.clone())
+        assert owner_of(index_key(1, "a.b", .Text("v\u{0}"), pk, "id"), b"") == .Some(pk.clone())
+        assert owner_of(numbered_key(TAG_FEED, 1, 7, b""), tail) == .Some(pk.clone())
+        assert owner_of(numbered_key(TAG_EXPIRY, 1, 7, tail), b"") == .Some(pk.clone())
+    }
+    assert owner_of(COUNTER_KEY, b"") is .None
 }

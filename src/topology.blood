@@ -1,0 +1,290 @@
+/// The cluster map: which servers exist, which partition covers which hashes, and where each partition
+/// should live. It is replicated like any other data. Partition leaders compare it with reality and move
+/// towards it step by step, so adding, removing and moving all work the same way.
+namespace bloodbank
+
+/// A range of partition key hashes, both ends included.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Range { pub first: u64 = 0, pub last: u64 = 0xffff_ffff_ffff_ffff }
+
+pub fn Range.contains(r: Range, hash: u64) -> bool { r.first <= hash && hash <= r.last }
+pub fn Range.covers(r: Range, other: Range) -> bool { r.first <= other.first && other.last <= r.last }
+
+/// Where a partition key belongs. Must never change: it decides where existing documents are found.
+@overflow(wrap)
+pub fn pk_hash(pk: str) -> u64 {
+    // FNV alone leaves the upper bits of short keys poorly mixed, and ranges depend on exactly those.
+    let h = std.hash.fnv1a(pk)
+    h = (h ^ (h >> 30)) * 0xbf58476d1ce4e5b9
+    h = (h ^ (h >> 27)) * 0x94d049bb133111eb
+    h ^ (h >> 31)
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ServerInfo {
+    pub id: u64
+    pub host: str
+    pub port: u16
+    pub read_only: bool = false
+    /// Being emptied. The entry disappears once no partition lives there any more.
+    pub leaving: bool = false
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct PlannedSplit { pub child: u64, pub at: u64 }
+
+@derive(Eq, Show, std.Json)
+pub struct Placement {
+    pub id: u64
+    pub range: Range
+    /// The partition this one was split from.
+    pub parent: Option<u64> = .None
+    /// The servers that should have a vote.
+    pub target: Vec<u64>
+    /// The members its leader last reported, one bit per server.
+    pub voters: u64
+    pub learners: u64
+    pub split: Option<PlannedSplit> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Topology {
+    pub servers: Vec<ServerInfo> = []
+    /// Ordered by range, without gaps.
+    pub partitions: Vec<Placement> = []
+    /// The partition that manages collections and this map. Every server has a copy.
+    pub meta: Placement = Placement { id: 0, range: Range {}, target: [], voters: 0, learners: 0 }
+    pub next_server: u64 = 0
+    pub next_partition: u64 = 0
+}
+
+/// A change to the map. `kind` decides which other fields matter.
+@derive(Eq, Show, std.Json)
+pub struct MapChange {
+    pub kind: str
+    pub partition: u64 = 0
+    pub server: u64 = 0
+    pub child: u64 = 0
+    pub at: u64 = 0
+    pub voters: u64 = 0
+    pub learners: u64 = 0
+    pub host: str = ""
+    pub port: u16 = 0
+    pub read_only: bool = false
+    pub target: Vec<u64> = []
+}
+
+pub fn bits_of(ids: Vec<u64>) -> u64 {
+    let mask: u64 = 0
+    for i in ids { mask = mask | (1 << i) }
+    mask
+}
+
+/// `count` partitions of equal size.
+pub fn even_ranges(count: u64) -> Vec<Range> {
+    let step = std.u64.MAX / count
+    [Range { first: i * step + std.num.min(i, 1), last: if i + 1 == count { std.u64.MAX } else { (i + 1) * step } } for i in 0..count]
+}
+
+/// The map every initial server computes for itself. All of them get the same one.
+pub fn Topology.initial(peers: Vec<PeerAddress>, count: u64, meta_id: u64) -> Topology {
+    let t = Topology { next_server: peers.len(), next_partition: count }
+    for i in 0..peers.len() { t.servers.push(ServerInfo { id: i, host: peers[i].host.clone(), port: peers[i].port, read_only: peers[i].read_only }) }
+    let voters = t.voting()
+    let copies = bits_of([s.id for s in t.servers if s.read_only])
+    let ranges = even_ranges(count)
+    for i in 0..count {
+        let target: Vec<u64> = if voters.is_empty() { [] } else { [voters[(i + k) % voters.len()] for k in 0..std.num.min(REPLICAS, voters.len())] }
+        t.partitions.push(Placement { id: i, range: ranges[i], voters: bits_of(target), learners: copies, target })
+    }
+    let chosen = [voters[k] for k in 0..std.num.min(REPLICAS, voters.len())]
+    let all = bits_of([s.id for s in t.servers])
+    t.meta = Placement { id: meta_id, range: Range {}, voters: bits_of(chosen), learners: all ^ bits_of(chosen), target: chosen }
+    t
+}
+
+/// Servers that may hold votes.
+pub fn Topology.voting(t: Topology) -> Vec<u64> { [s.id for s in t.servers if !s.read_only && !s.leaving] }
+
+pub fn Topology.server(t: Topology, id: u64) -> Option<ServerInfo> {
+    for s in t.servers { if s.id == id { return .Some(s.clone()) } }
+    .None
+}
+
+pub fn Topology.at(t: Topology, hash: u64) -> Option<Placement> {
+    for p in t.partitions { if p.range.contains(hash) { return .Some(p.clone()) } }
+    .None
+}
+
+pub fn Topology.placement(t: Topology, id: u64) -> Option<Placement> {
+    if t.meta.id == id && t.servers.len() > 0 { return .Some(t.meta.clone()) }
+    for p in t.partitions { if p.id == id { return .Some(p.clone()) } }
+    .None
+}
+
+/// Like [[Topology.placement]], but also finds the partition for collections without a cluster.
+pub fn Topology.placement_or_local(t: Topology, id: u64) -> Option<Placement> {
+    if t.meta.id == id { return .Some(t.meta.clone()) }
+    t.placement(id)
+}
+
+/// The members a partition should end up with.
+pub fn Topology.wanted(t: Topology, p: Placement) -> raft.Config {
+    let voters = bits_of(p.target)
+    let copies = if p.id == t.meta.id { bits_of([s.id for s in t.servers]) } else { bits_of([s.id for s in t.servers if s.read_only && !s.leaving]) }
+    raft.Config { voters, learners: copies & ~voters }
+}
+
+/// Whether server `id` has or should have a copy of the partition.
+pub fn Topology.belongs(t: Topology, partition: u64, id: u64) -> bool {
+    let .Some(p) = t.placement(partition) else { return false }
+    let c = t.wanted(p)
+    (p.voters | p.learners | c.voters | c.learners) >> id & 1 == 1
+}
+
+priv fn unknown_partition(id: u64) -> Fault { Fault { status: 404, code: "partition_not_found", message: "There is no partition $id." } }
+priv fn unknown_server(id: u64) -> Fault { Fault { status: 404, code: "server_not_found", message: "There is no server $id." } }
+
+/// Applies a change and returns the id of what was created, or 0. Depends on nothing but its arguments,
+/// so all servers get the same map.
+pub fn Topology.apply(mut t: Topology, c: MapChange) -> u64 fails { Fault } {
+    if c.kind == "add_server" {
+        if t.next_server >= MAX_SERVERS { fail bad_request("A cluster can have at most $MAX_SERVERS servers over its lifetime.") }
+        if c.host.is_empty() || c.host.len() > 255 || c.port == 0 { fail bad_request("A server needs \"host\" and \"port\".") }
+        for s in t.servers { if s.host == c.host && s.port == c.port { fail Fault { status: 409, code: "server_exists", message: "Server ${s.id} already has this address." } } }
+        let id = t.next_server
+        t.next_server += 1
+        t.servers.push(ServerInfo { id, host: c.host.clone(), port: c.port, read_only: c.read_only })
+        return id
+    }
+    if c.kind == "remove_server" {
+        let .Some(gone) = t.server(c.server) else { fail unknown_server(c.server) }
+        if !gone.read_only && t.voting() == [gone.id] { fail bad_request("The last server with a vote cannot be removed.") }
+        for s in mut t.servers { if s.id == c.server { s.leaving = true } }
+        t.rebalance()
+        t.forget_empty_servers()
+        return 0
+    }
+    if c.kind == "rebalance" {
+        t.rebalance()
+        return 0
+    }
+    if c.kind == "move" {
+        let able = t.voting()
+        if c.target.is_empty() || c.target.len() > 7 { fail bad_request("\"servers\" must name 1 to 7 servers.") }
+        for i in 0..c.target.len() {
+            if !able.contains(c.target[i]) { fail bad_request("Server ${c.target[i]} cannot hold a vote.") }
+            for k in 0..i { if c.target[k] == c.target[i] { fail bad_request("Server ${c.target[i]} is named twice.") } }
+        }
+        if c.partition == t.meta.id {
+            t.meta.target = c.target.clone()
+            return 0
+        }
+        for p in mut t.partitions {
+            if p.id == c.partition {
+                p.target = c.target.clone()
+                return 0
+            }
+        }
+        fail unknown_partition(c.partition)
+    }
+    if c.kind == "plan_split" {
+        if t.next_partition >= t.meta.id { fail bad_request("A cluster can have at most ${t.meta.id} partitions.") }
+        for p in mut t.partitions {
+            if p.id != c.partition { continue }
+            if p.split is .Some(_) { fail Fault { status: 409, code: "split_running", message: "Partition ${p.id} is being split already." } }
+            if p.range.last - p.range.first < 2 { fail bad_request("Partition ${p.id} is too small to split.") }
+            let child = t.next_partition
+            t.next_partition += 1
+            p.split = .Some(PlannedSplit { child, at: p.range.first + (p.range.last - p.range.first) / 2 + 1 })
+            return child
+        }
+        fail unknown_partition(c.partition)
+    }
+    if c.kind == "finish_split" {
+        for i in 0..t.partitions.len() {
+            if t.partitions[i].split != .Some(PlannedSplit { child: c.child, at: c.at }) { continue }
+            let p = t.partitions[i].clone()
+            let child = Placement { id: c.child, range: Range { first: c.at, last: p.range.last }, parent: .Some(p.id), target: p.target.clone(), voters: c.voters, learners: c.learners }
+            t.partitions[i].range = Range { first: p.range.first, last: c.at - 1 }
+            t.partitions[i].split = .None
+            t.partitions.push(child)
+            t.partitions.sort_by { a, b => a.range.first.cmp(b.range.first) }
+            return 0
+        }
+        // Reported a second time.
+        return 0
+    }
+    if c.kind == "report" {
+        if c.partition == t.meta.id {
+            t.meta.voters = c.voters
+            t.meta.learners = c.learners
+        }
+        for p in mut t.partitions {
+            if p.id == c.partition {
+                p.voters = c.voters
+                p.learners = c.learners
+            }
+        }
+        t.forget_empty_servers()
+        return 0
+    }
+    fail bad_request("There is no change \"${c.kind}\".")
+}
+
+priv fn Topology.forget_empty_servers(mut t: Topology) {
+    let used = t.meta.voters | bits_of(t.meta.target)
+    for p in t.partitions { used = used | p.voters | p.learners | bits_of(p.target) }
+    t.servers.retain { s => !s.leaving || used >> s.id & 1 == 1 }
+}
+
+/// Spreads the votes evenly while moving as little as possible.
+priv fn Topology.rebalance(mut t: Topology) {
+    let able = t.voting()
+    let copies = std.num.min(REPLICAS, able.len())
+    let load: Vec<u64> = Vec.filled(MAX_SERVERS, 0)
+    for i in 0..=t.partitions.len() {
+        let old = if i == t.partitions.len() { t.meta.target.clone() } else { t.partitions[i].target.clone() }
+        let kept = [s for s in old if able.contains(s)]
+        while kept.len() > copies { let _ = kept.pop() ?? 0 }
+        for s in kept { load[s] = load[s] + 1 }
+        if i == t.partitions.len() { t.meta.target = kept } else { t.partitions[i].target = kept }
+    }
+    for i in 0..=t.partitions.len() {
+        let target = if i == t.partitions.len() { t.meta.target.clone() } else { t.partitions[i].target.clone() }
+        while target.len() < copies {
+            let to = lightest(able, load, target) ?? break
+            target.push(to)
+            load[to] = load[to] + 1
+        }
+        if i == t.partitions.len() { t.meta.target = target } else { t.partitions[i].target = target }
+    }
+    // Each step takes a vote from a server that has at least two more than the receiver, so this ends.
+    let moved = true
+    while moved {
+        moved = false
+        for p in mut t.partitions {
+            for k in 0..p.target.len() {
+                let from = p.target[k]
+                if lightest(able, load, p.target) is .Some(to) {
+                    if load[from] >= load[to] + 2 {
+                        p.target[k] = to
+                        load[from] = load[from] - 1
+                        load[to] = load[to] + 1
+                        moved = true
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The server with the fewest votes that is not in `except`.
+priv fn lightest(able: Vec<u64>, load: Vec<u64>, except: Vec<u64>) -> Option<u64> {
+    let best: Option<u64> = .None
+    for s in able {
+        if except.contains(s) { continue }
+        match best { .Some(b) => if load[s] < load[b] { best = .Some(s) }, .None => best = .Some(s) }
+    }
+    best
+}

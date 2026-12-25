@@ -20,6 +20,10 @@ pub const TAG_EXPIRY: u8 = 'e'
 pub const TAG_DROPPED: u8 = 'x'
 pub const APPLIED_KEY: [u8; 1] = b"a"
 pub const TAG_NAME: u8 = 'C'
+/// The hashes this partition covers.
+pub const RANGE_KEY: [u8; 1] = b"r"
+/// The cluster map, next to the collections.
+pub const MAP_KEY: [u8; 1] = b"t"
 pub const NEXT_ID_KEY: [u8; 1] = b"n"
 pub const TAG_UNCLEAN: u8 = 'q'
 
@@ -121,6 +125,31 @@ pub fn index_path_prefix(collection: u32, path: str) -> std.bytes.Bytes {
     k
 }
 
+/// The text starting at `at`, or `.None` if it is not valid.
+pub fn read_text_key(k: [u8], at: u64) -> Option<str> {
+    let .Some(end) = skip_text_key(k, at) else { return .None }
+    let raw = std.bytes.Bytes.new()
+    let i = at
+    while i + 2 < end {
+        raw.push_byte(k[i])
+        i += if k[i] == 0 { 2 } else { 1 }
+    }
+    match (try raw.to_str()) { .Ok(t) => .Some(t), .Err(_) => .None }
+}
+
+/// The partition key of the document that an entry in a partition belongs to. `.None` for entries that
+/// belong to the partition as a whole.
+pub fn owner_of(key: [u8], value: [u8]) -> Option<str> {
+    if key.is_empty() { return .None }
+    match key[0] {
+        TAG_DOC => read_text_key(key, 5)
+        TAG_INDEX => if index_key_tail(key) is .Some(tail) { read_text_key(key, tail) } else { .None }
+        TAG_FEED => read_text_key(value, 0)
+        TAG_EXPIRY => read_text_key(key, 13)
+        _ => .None
+    }
+}
+
 /// Where the partition key and id begin inside an index key.
 pub fn index_key_tail(k: [u8]) -> Option<u64> {
     let .Some(value_at) = skip_text_key(k, 5) else { return .None }
@@ -174,7 +203,3 @@ pub fn numbered_key(tag: u8, collection: u32, number: u64, tail: [u8]) -> Vec<u8
     k.push_bytes(tail)
     k.into_vec()
 }
-
-/// Which of the `count` partitions a partition key belongs to. Must never change: it decides where
-/// existing documents are found.
-pub fn partition_of(pk: str, count: u64) -> u64 { std.hash.fnv1a(pk) % count }

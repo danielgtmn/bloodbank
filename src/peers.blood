@@ -9,6 +9,7 @@ priv const PING_MS: u64 = 300
 /// How long the other side may stay silent before the connection counts as dead and is reopened.
 priv const SILENCE_MS: u64 = 3000
 
+@derive(Eq, Show)
 pub struct PeerAddress {
     pub host: str
     pub port: u16
@@ -16,9 +17,10 @@ pub struct PeerAddress {
     pub read_only: bool = false
 }
 
-/// The servers of the cluster. `servers` is empty for a single server.
+/// The servers that start the cluster. `servers` is empty for a single server. Others can join later; the
+/// cluster map has the current list.
 pub struct Cluster {
-    /// Position of this server in `servers`.
+    /// The id of this server. Those who start the cluster are numbered by their position in `servers`.
     pub me: u64 = 0
     pub servers: Vec<PeerAddress> = []
     /// Shared key. Nobody may take part without it.
@@ -37,13 +39,13 @@ pub fn PeerAddress.parse(whole: str) -> PeerAddress fails { std.Malformed } {
     PeerAddress { host: text[..at].clone(), port: port.to_u16(), read_only }
 }
 
-/// The servers with a vote.
-pub fn Cluster.voters(c: Cluster) -> Vec<u64> { [i for i in 0..c.servers.len() if !c.servers[i].read_only] }
-
-/// All servers must have the same list, otherwise they would count different majorities.
+/// All servers must be started with the same list. It identifies the cluster and never changes.
 pub fn Cluster.name(c: Cluster) -> str { std.text.join(["${s.host}:${s.port}${if s.read_only { "/read" } else { "" }}" for s in c.servers], ",") }
 
 priv struct Link {
+    address: std.sync.Mutex<Option<PeerAddress>>
+    /// Whether a thread takes care of this connection.
+    claimed: std.sync.Atomic<bool>
     out: std.sync.Channel<Vec<u8>>
     /// When the other side was last heard, in milliseconds.
     heard: std.sync.Atomic<u64>
@@ -60,17 +62,41 @@ pub struct Peers { priv links: Vec<Link>, priv cluster: Cluster }
 
 pub fn Peers.new(cluster: Cluster) -> Peers {
     let links = Vec.new_linear<Link>()
-    for _ in cluster.servers { links.push_linear(Link { out: std.sync.Channel.new<Vec<u8>>(OUTBOX_FRAMES), heard: std.sync.Atomic.new<u64>(0), open: std.sync.Atomic.new<bool>(false) }) }
+    for i in 0..MAX_SERVERS {
+        let address: Option<PeerAddress> = if i < cluster.servers.len() { .Some(cluster.servers[i].clone()) } else { .None }
+        links.push_linear(Link {
+            address: std.sync.Mutex.new<Option<PeerAddress>>(address), claimed: std.sync.Atomic.new<bool>(false)
+            out: std.sync.Channel.new<Vec<u8>>(OUTBOX_FRAMES), heard: std.sync.Atomic.new<u64>(0), open: std.sync.Atomic.new<bool>(false)
+        })
+    }
     Peers { links: move links, cluster: cluster.clone() }
 }
 
 pub fn Peers.close(move p: Peers) {
     let Peers { links, .. } = move p
     Vec.drain_with<Link>(move links) { move l =>
-        let Link { out, heard: _, open: _ } = move l
+        let Link { address, claimed: _, out, heard: _, open: _ } = move l
+        let _ = std.sync.Mutex.into_inner<Option<PeerAddress>>(move address)
         std.sync.Channel.release<Vec<u8>>(move out)
     }
 }
+
+priv fn Link.where_to(l: Link) -> Option<PeerAddress> { l.address.with { mut a => a.clone() } }
+priv fn Link.move_to(l: Link, to: Option<PeerAddress>) { l.address.with { mut a => a = to.clone() } }
+priv fn Link.claim(l: Link) -> bool { !l.claimed.swap(true, .AcqRel) }
+priv fn Link.release_claim(l: Link) { l.claimed.store(false, .Release) }
+
+/// Takes over the current list of servers.
+pub fn Peers.know(p: Peers, servers: Vec<ServerInfo>) {
+    for i in 0..MAX_SERVERS {
+        let to: Option<PeerAddress> = .None
+        for s in servers { if s.id == i { to = .Some(PeerAddress { host: s.host.clone(), port: s.port, read_only: s.read_only }) } }
+        p.links[i].move_to(to)
+    }
+}
+
+/// `true` if server `to` needs a thread for the connection. Whoever gets that answer has to provide it.
+pub fn Peers.claim_sender(p: Peers, to: u64) -> bool { to != p.cluster.me && p.links[to].where_to() is .Some(_) && p.links[to].claim() }
 
 /// Queues the frame. It is lost if the queue is full.
 pub fn Peers.send(p: Peers, to: u64, f: Frame) { let _ = p.links[to].out.try_send(f.encode()) }
@@ -87,9 +113,9 @@ pub fn wall_ms() -> u64 needs { std.sys.Clock } { (std.num.max(std.sys.Clock.wal
 /// Runs steadily, for deadlines.
 priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
 
-/// Maintains the connection to `to` until the scope is cancelled.
+/// Maintains the connection to `to` until the scope is cancelled or the server is gone.
 pub fn Peers.run_sender(p: Peers, to: u64) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.tasks.Tasks } {
-    while !std.tasks.scope_cancelled() {
+    while !std.tasks.scope_cancelled() && p.links[to].where_to() is .Some(_) {
         p.send_until_broken(to) ?? ()
         p.links[to].mark_open(false)
         // Whatever has piled up is stale by the next attempt.
@@ -97,6 +123,7 @@ pub fn Peers.run_sender(p: Peers, to: u64) needs { std.sys.Net, std.sys.Dns, std
         let _ = p.links[to].out.drain(mut stale)
         std.tasks.sleep(std.time.millis(100)) ?? ()
     }
+    p.links[to].release_claim()
 }
 
 priv fn address_of(host: str, port: u16) -> std.sys.SocketAddr needs { std.sys.Dns } fails { std.sys.DnsError, std.Malformed } {
@@ -110,13 +137,14 @@ priv fn Peers.send_until_broken(p: Peers, to: u64)
     needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.tasks.Tasks }
     fails { std.sys.IoError, std.sys.DnsError, std.Malformed, std.tasks.Timeout }
 {
-    let at = p.cluster.servers[to]
+    let .Some(at) = p.links[to].where_to() else { return }
+    let mine = p.links[p.cluster.me].where_to() ?? PeerAddress { host: "", port: 0 }
     let addr = address_of(at.host, at.port)?
     let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 1, nsec: 0 }))?
     defer std.sys.Net.close_quiet(move fd)
     let since = now_ms()
     let buffer = std.bytes.Bytes.new()
-    buffer.push_bytes(Frame.Hello { key: p.cluster.key.clone(), from: p.cluster.me, cluster: p.cluster.name() }.encode())
+    buffer.push_bytes(Frame.Hello { key: p.cluster.key.clone(), from: p.cluster.me, cluster: p.cluster.name(), host: mine.host.clone(), port: mine.port }.encode())
     while !std.tasks.scope_cancelled() {
         while buffer.len() < SEND_BYTES {
             match p.links[to].out.try_recv() { .Ok(f) => buffer.push_bytes(f), .Err(_) => break }
@@ -134,7 +162,7 @@ priv fn Peers.send_until_broken(p: Peers, to: u64)
         p.links[to].mark_open(true)
         // After a network partition, TCP would otherwise wait on the old connection for minutes.
         let heard = std.num.max(p.links[to].last_heard(), since)
-        if now_ms() > heard + SILENCE_MS { return }
+        if now_ms() > heard + SILENCE_MS || p.links[to].where_to() != .Some(at.clone()) { return }
     }
 }
 
@@ -146,7 +174,7 @@ pub fn Peers.run_listener(p: Peers, listener: std.os.Fd, handle: (u64, Frame) ->
     defer std.sync.Channel.close_drain<std.os.Fd>(move arrivals) { move fd => std.sys.Net.close_quiet(move fd) }
     scope {
         let readers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        for _ in 0..p.cluster.servers.len() * 3 { readers.push_linear(fork { p.read_connections(arrivals, handle) }) }
+        for _ in 0..READERS { readers.push_linear(fork { p.read_connections(arrivals, handle) }) }
         while !std.tasks.scope_cancelled() {
             let ready = is_readable(listener, POLL_MS) ?? false
             if !ready { continue }
@@ -158,6 +186,9 @@ pub fn Peers.run_listener(p: Peers, listener: std.os.Fd, handle: (u64, Frame) ->
         for t in move readers { std.tasks.Task.join_ok<()>(move t) }
     }
 }
+
+/// Every other server needs one, and two for a short time after a broken connection.
+priv const READERS: u64 = 24
 
 /// How often waiting threads check whether they should stop.
 priv const POLL_MS: u64 = 250
@@ -204,9 +235,11 @@ priv fn Peers.read_frames(p: Peers, fd: std.os.Fd, handle: (u64, Frame) -> ()) n
                 used += FRAME_HEAD_BYTES + n
                 match from {
                     .None => {
-                        let .Hello { key, from: who, cluster } = f else { fail malformed() }
+                        let .Hello { key, from: who, cluster, host, port } = f else { fail malformed() }
                         if !std.crypto.ct_eq(std.bytes.of_str(key), std.bytes.of_str(p.cluster.key)) { fail malformed() }
-                        if cluster != p.cluster.name() || who >= p.links.len_linear() { fail malformed() }
+                        if cluster != p.cluster.name() || who >= MAX_SERVERS { fail malformed() }
+                        // Whoever has just joined may not know the sender yet, and has to be able to answer.
+                        if p.links[who].where_to() is .None && !host.is_empty() { p.links[who].move_to(.Some(PeerAddress { host: host.clone(), port })) }
                         from = .Some(who)
                     }
                     .Some(who) => {

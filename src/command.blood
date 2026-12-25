@@ -8,9 +8,13 @@ pub enum Command {
     Expire { collection: Collection, now: u64 }
     /// Locks a dropped collection and removes some of its data.
     Purge { id: u32 }
+    /// Hands all hashes from `at` on to partition `child`, which has to exist by then.
+    Split { child: u64, at: u64 }
     // Only in the partition that manages the collections.
     Create(CollectionInfo)
     Drop { name: str }
+    /// A change to the cluster map.
+    Change(MapChange)
     /// All data of the dropped collection is gone.
     Forget { id: u32 }
 }
@@ -22,6 +26,8 @@ pub enum Outcome {
     More(bool)
     Created
     Dropped { id: u32 }
+    /// The id of what a change to the cluster map created, or 0.
+    Changed { id: u64 }
     Done
 }
 
@@ -95,6 +101,8 @@ pub fn Command.encode(c: Command) -> Vec<u8> {
         .Create(info) => { b.push_byte(3); put_bytes(mut b, std.json.encode(info)) }
         .Drop { name } => { b.push_byte(4); put_bytes(mut b, name) }
         .Forget { id } => { b.push_byte(5); b.push_u32_be(id) }
+        .Split { child, at } => { b.push_byte(6); b.push_u64_be(child); b.push_u64_be(at) }
+        .Change(c) => { b.push_byte(7); put_bytes(mut b, std.json.encode(c)) }
     }
     b.into_vec()
 }
@@ -132,6 +140,8 @@ pub fn Command.decode(raw: [u8]) -> Command fails { std.Malformed } {
         3 => .Create(std.json.decode<CollectionInfo>(r.text()?) catch { _ => fail std.Malformed { at: 0 } })
         4 => .Drop { name: r.text()? }
         5 => .Forget { id: r.u32()? }
+        6 => .Split { child: r.u64()?, at: r.u64()? }
+        7 => .Change(std.json.decode<MapChange>(r.text()?) catch { _ => fail std.Malformed { at: 0 } })
         _ => fail std.Malformed { at: 0 }
     }
     r.end()?

@@ -21,11 +21,11 @@ pub struct Order {
     pub descending: bool
 }
 
-/// Where a query continues. Without sorting, `key` is the next key to read in `partition`; with
-/// sorting it is the sort key of the last document returned.
+/// Where a query continues: at hash `at`. Up to the hash of each mark, everything before its key has been
+/// read. With sorting, the first mark holds the sort key of the last document returned.
 pub struct Position {
-    pub partition: u64
-    pub key: Vec<u8>
+    pub at: u64
+    pub marks: Vec<(u64, Vec<u8>)>
 }
 
 pub struct Query {
@@ -153,21 +153,33 @@ pub fn Query.parse(v: std.json.Value, c: Collection) -> Query fails { Fault } {
 pub fn Position.encode(p: Position, fingerprint: u64) -> str {
     let b = std.bytes.Bytes.new()
     b.push_u64_be(fingerprint)
-    b.push_u16_be(p.partition.to_u16())
-    b.push_bytes(p.key)
+    b.push_u64_be(p.at)
+    b.push_u32_be(p.marks.len().to_u32())
+    for m in p.marks {
+        b.push_u64_be(m.0)
+        put_bytes(mut b, m.1)
+    }
     std.enc.base64_str(b.view_of(), .UrlNoPad)
 }
 
 pub fn Position.decode(token: str, fingerprint: u64) -> Position fails { Fault } {
     let raw: Vec<u8> = []
-    try { let _ = std.enc.base64_decode_with(std.bytes.of_str(token), .UrlNoPad, .Strict, mut raw.items)? } catch {
-        _ => fail bad_request("\"continuation\" is invalid.")
+    try {
+        let _ = std.enc.base64_decode_with(std.bytes.of_str(token), .UrlNoPad, .Strict, mut raw.items)?
+        let r = Reader.new(raw)
+        if r.u64()? != fingerprint { fail bad_request("\"continuation\" belongs to a different query.") }
+        let at = r.u64()?
+        let marks: Vec<(u64, Vec<u8>)> = []
+        for _ in 0..r.count(MAX_CLUSTER_PARTITIONS)? {
+            let until = r.u64()?
+            marks.push((until, r.bytes()?))
+        }
+        r.end()?
+        Position { at, marks }
+    } catch {
+        std.Malformed { .. } => fail bad_request("\"continuation\" is invalid.")
+        Fault { status, code, message, operation } => fail Fault { status, code, message, operation }
     }
-    if raw.len() < 10 { fail bad_request("\"continuation\" is invalid.") }
-    let seen: u64 = 0
-    for i in 0..8 { seen = seen << 8 | raw[i].to_u64() }
-    if seen != fingerprint { fail bad_request("\"continuation\" belongs to a different query.") }
-    Position { partition: raw[8].to_u64() << 8 | raw[9].to_u64(), key: raw.view_of()[10..].to_vec() }
 }
 
 /// Only compares values of the same kind. Numbers and texts have no order between them.

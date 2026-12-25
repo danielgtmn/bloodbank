@@ -6,7 +6,7 @@
 /// (see [[Raft.unsaved_from]]); otherwise a server could vote twice after a crash or forget a confirmed
 /// entry.
 ///
-/// Not included: membership changes and pre-vote.
+/// Members change one voter at a time (see [[Raft.change]]). Not included: pre-vote.
 namespace bloodbank.raft
 
 /// The usual value for [[Raft.max_batch]].
@@ -14,11 +14,28 @@ pub const MAX_BATCH: u64 = 1024
 /// A message takes no more entries once it is this large.
 pub const MAX_BATCH_BYTES: u64 = 4_194_304
 
+/// Who takes part, as one bit per server. Learners receive everything but neither vote nor count
+/// towards a majority.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Config { pub voters: u64 = 0, pub learners: u64 = 0 }
+
+pub fn Config.is_voter(c: Config, id: u64) -> bool { c.voters >> id & 1 == 1 }
+pub fn Config.has(c: Config, id: u64) -> bool { (c.voters | c.learners) >> id & 1 == 1 }
+pub fn Config.quorum(c: Config) -> u64 { count_bits(c.voters) / 2 + 1 }
+
+pub fn count_bits(mask: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..64 { n += mask >> i & 1 }
+    n
+}
+
 @derive(Eq, Ord, Hash, Show)
 pub struct Entry {
     pub term: u64
     /// Empty for the entry every new leader starts with.
     pub data: Vec<u8>
+    /// Changes the members. It applies as soon as the entry is in the log, committed or not.
+    pub config: Option<Config> = .None
 }
 
 @derive(Copy, Eq, Hash, Show)
@@ -28,11 +45,12 @@ pub enum Role { Follower, Candidate, Leader }
 pub enum Body {
     Vote { last_index: u64, last_term: u64 }
     VoteReply { granted: bool }
-    /// `entries` follow the entry `prev_index`. For `read` see [[Raft.read]].
-    Append { prev_index: u64, prev_term: u64, entries: Vec<Entry>, commit: u64, read: u64 }
+    /// `entries` follow the entry `prev_index`. For `read` see [[Raft.read]], for
+    /// `stay` [[Raft.stays]].
+    Append { prev_index: u64, prev_term: u64, entries: Vec<Entry>, commit: u64, read: u64, stay: u64 }
     /// With `ok`, the log matches up to `index`; otherwise the leader should try again from there.
-    /// `prev` is the `prev_index` this replies to.
-    AppendReply { ok: bool, index: u64, prev: u64, read: u64 }
+    /// `prev` is the `prev_index` this replies to, `stay` comes from the same message.
+    AppendReply { ok: bool, index: u64, prev: u64, read: u64, stay: u64 }
 }
 
 @derive(Eq, Ord, Hash, Show)
@@ -54,15 +72,15 @@ pub struct Saved {
     pub voted_for: Option<u64> = .None
     pub base: u64 = 0
     pub base_term: u64 = 0
+    pub base_config: Config = Config {}
     pub log: Vec<Entry> = []
 }
 
 @derive(Eq, Hash, Show)
 pub struct Raft {
     pub id: u64
-    pub size: u64
-    /// Only the first `voters` members vote and count towards a majority. The others are read-only copies.
-    pub voters: u64
+    /// Highest possible number of servers. Ids are smaller.
+    pub slots: u64
     /// A message holds no more entries than this. The rest follows after the reply.
     pub max_batch: u64 = MAX_BATCH
     // Durable.
@@ -71,9 +89,13 @@ pub struct Raft {
     /// The log is compacted up to here. These entries were committed and are part of the data.
     pub base: u64
     pub base_term: u64
+    pub base_config: Config
     /// The entries from number `base + 1` on.
     pub log: Vec<Entry>
     // Only in memory.
+    /// The latest members in the log, and the entry they come from.
+    pub config: Config
+    priv config_at: u64 = 0
     pub role: Role = .Follower
     pub leader: Option<u64> = .None
     /// This many entries are final.
@@ -92,18 +114,36 @@ pub struct Raft {
     priv matched: Vec<u64>
     /// Unclear how far the other side matches: only one message in flight instead of a stream.
     priv probing: Vec<bool>
+    /// The entry that added each member during this term, or 0. A server that was removed, wiped and added
+    /// again no longer has what it confirmed earlier, so replies from an earlier stay must not count.
+    priv stays: Vec<u64>
     priv read_id: u64 = 0
     priv read_acks: Vec<u64>
     priv reads: Vec<Read> = []
 }
 
-/// Starts a server, either new or with what it stored before a crash.
-pub fn Raft.new(id: u64, size: u64, move saved: Saved = Saved {}, voters: u64 = std.u64.MAX) -> Raft {
-    let Saved { term, voted_for, base, base_term, log } = move saved
-    Raft {
-        id, size, voters: std.num.min(voters, size), term, voted_for, base, base_term, log, commit: base
-        votes: Vec.filled(size, false), next: Vec.filled(size, 1), matched: Vec.filled(size, 0)
-        probing: Vec.filled(size, true), needs_snapshot: Vec.filled(size, false), read_acks: Vec.filled(size, 0)
+/// Starts a server with what it stored before a crash. Without any of it, the server is a blank copy:
+/// it waits for somebody to send it data and never campaigns.
+pub fn Raft.new(id: u64, slots: u64, move saved: Saved = Saved {}) -> Raft {
+    let Saved { term, voted_for, base, base_term, base_config, log } = move saved
+    let r = Raft {
+        id, slots, term, voted_for, base, base_term, base_config, log, commit: base, config: base_config
+        votes: Vec.filled(slots, false), next: Vec.filled(slots, 1), matched: Vec.filled(slots, 0)
+        probing: Vec.filled(slots, true), needs_snapshot: Vec.filled(slots, false), read_acks: Vec.filled(slots, 0), stays: Vec.filled(slots, 0)
+    }
+    r.find_config()
+    r
+}
+
+/// Takes the members from the last entry that names some.
+priv fn Raft.find_config(mut r: Raft) {
+    r.config = r.base_config
+    r.config_at = r.base
+    for i in 0..r.log.len() {
+        if r.log[i].config is .Some(c) {
+            r.config = c
+            r.config_at = r.base + i + 1
+        }
     }
 }
 
@@ -116,15 +156,18 @@ pub fn Raft.entry(r: Raft, index: u64) -> view Entry from { r } { r.log[index - 
 pub fn Raft.term_at(r: Raft, index: u64) -> u64 { if index == r.base { r.base_term } else { r.entry(index).term } }
 
 priv fn Raft.append(mut r: Raft, move e: Entry) {
+    let config = e.config
     r.log.push(e)
     r.unsaved(r.last_index())
+    if config is .Some(c) {
+        r.config = c
+        r.config_at = r.last_index()
+    }
 }
 
 priv fn Raft.unsaved(mut r: Raft, index: u64) {
     if r.unsaved_from == 0 || index < r.unsaved_from { r.unsaved_from = index }
 }
-
-priv fn Raft.quorum(r: Raft) -> u64 { r.voters / 2 + 1 }
 
 priv fn Raft.send(mut r: Raft, to: u64, move body: Body) {
     r.outbox.push(Message { from: r.id, to, term: r.term, body })
@@ -143,29 +186,30 @@ priv fn Raft.follow(mut r: Raft, term: u64, leader: Option<u64>) {
 
 /// The time to wait for a leader is over: start an election.
 pub fn Raft.campaign(mut r: Raft) {
-    if r.role == .Leader || r.id >= r.voters { return }
+    if r.role == .Leader || !r.config.is_voter(r.id) || r.last_index() == 0 { return }
     r.follow(r.term + 1, .None)
     r.role = .Candidate
     r.voted_for = .Some(r.id)
-    r.votes = Vec.filled(r.size, false)
+    r.votes = Vec.filled(r.slots, false)
     r.votes[r.id] = true
-    for to in 0..r.voters {
-        if to != r.id { r.send(to, .Vote { last_index: r.last_index(), last_term: r.term_at(r.last_index()) }) }
+    for to in 0..r.slots {
+        if to != r.id && r.config.is_voter(to) { r.send(to, .Vote { last_index: r.last_index(), last_term: r.term_at(r.last_index()) }) }
     }
     r.count_votes()
 }
 
 priv fn Raft.count_votes(mut r: Raft) {
     let yes: u64 = 0
-    for v in r.votes { if v { yes += 1 } }
-    if yes < r.quorum() { return }
+    for i in 0..r.slots { if r.votes[i] && r.config.is_voter(i) { yes += 1 } }
+    if yes < r.config.quorum() { return }
     r.role = .Leader
     r.leader = .Some(r.id)
-    r.next = Vec.filled(r.size, r.last_index() + 1)
-    r.matched = Vec.filled(r.size, 0)
-    r.probing = Vec.filled(r.size, true)
-    r.needs_snapshot = Vec.filled(r.size, false)
-    r.read_acks = Vec.filled(r.size, 0)
+    r.next = Vec.filled(r.slots, r.last_index() + 1)
+    r.matched = Vec.filled(r.slots, 0)
+    r.probing = Vec.filled(r.slots, true)
+    r.needs_snapshot = Vec.filled(r.slots, false)
+    r.read_acks = Vec.filled(r.slots, 0)
+    r.stays = Vec.filled(r.slots, 0)
     r.read_id = 0
     // Entries from earlier terms are only final once an entry from this term is.
     r.append(Entry { term: r.term, data: [] })
@@ -181,10 +225,47 @@ pub fn Raft.propose(mut r: Raft, move data: Vec<Vec<u8>>) -> Option<u64> {
     let first = r.last_index() + 1
     for d in move data { r.append(Entry { term: r.term, data: d }) }
     r.matched[r.id] = r.last_index()
-    for to in 0..r.size { if to != r.id && !r.probing[to] { r.send_append(to) } }
+    r.send_new()
     r.advance_commit()
     .Some(first)
 }
+
+/// Sends new entries to everybody who is following along.
+priv fn Raft.send_new(mut r: Raft) {
+    for to in 0..r.slots { if to != r.id && r.config.has(to) && !r.probing[to] { r.send_append(to) } }
+}
+
+/// Changes the members and returns the number of the entry. `.None` if this server is not the leader or
+/// the previous change is not final yet.
+///
+/// At most one voter may come or go at a time: then any majority of the old members and any majority of
+/// the new ones share a server, and two leaders in one term remain impossible.
+pub fn Raft.change(mut r: Raft, to: Config) -> Option<u64> {
+    if r.role != .Leader || r.config_at > r.commit || r.term_at(r.commit) != r.term { return .None }
+    if to == r.config || to.voters == 0 || count_bits(to.voters ^ r.config.voters) > 1 { return .None }
+    for i in 0..r.slots {
+        if to.has(i) && !r.config.has(i) {
+            // Whatever was known about an earlier stay of this server no longer holds.
+            r.next[i] = r.last_index() + 1
+            r.matched[i] = 0
+            r.read_acks[i] = 0
+            r.stays[i] = r.last_index() + 1
+            r.probing[i] = true
+            r.needs_snapshot[i] = false
+        }
+    }
+    r.append(Entry { term: r.term, data: [], config: .Some(to) })
+    r.matched[r.id] = r.last_index()
+    r.broadcast()
+    r.advance_commit()
+    .Some(r.last_index())
+}
+
+/// Whether `id` has almost everything, so that making it a voter does not hold up commits.
+pub fn Raft.is_caught_up(r: Raft, id: u64) -> bool { r.role == .Leader && r.matched[id] + 64 >= r.last_index() && r.matched[id] > 0 }
+
+/// Whether the current members are final.
+pub fn Raft.is_settled(r: Raft) -> bool { r.config_at <= r.commit }
 
 /// Contacts all others so that no election starts and lost messages are made up for.
 pub fn Raft.heartbeat(mut r: Raft) { if r.role == .Leader { r.broadcast() } }
@@ -202,7 +283,7 @@ pub fn Raft.read(mut r: Raft) -> Option<u64> {
     .Some(r.read_id)
 }
 
-priv fn Raft.broadcast(mut r: Raft) { for to in 0..r.size { if to != r.id { r.send_append(to) } } }
+priv fn Raft.broadcast(mut r: Raft) { for to in 0..r.slots { if to != r.id && r.config.has(to) { r.send_append(to) } } }
 
 priv fn Raft.send_append(mut r: Raft, to: u64) {
     let prev = std.num.max(r.next[to] - 1, r.base)
@@ -216,29 +297,38 @@ priv fn Raft.send_append(mut r: Raft, to: u64) {
     }
     // In a stream, what was sent counts as received. If something is missing, the next message is refused.
     if !r.probing[to] { r.next[to] = at + 1 }
-    r.send(to, .Append { prev_index: prev, prev_term: r.term_at(prev), entries, commit: r.commit, read: r.read_id })
+    r.send(to, .Append { prev_index: prev, prev_term: r.term_at(prev), entries, commit: r.commit, read: r.read_id, stay: r.stays[to] })
 }
 
-/// The `n`-th largest value, where `n` is the majority: a majority is at least this far.
-priv fn majority(values: [u64], quorum: u64) -> u64 {
-    let sorted = values.to_vec()
+/// The value that a majority of the voters has reached at least.
+priv fn majority(values: Vec<u64>, config: Config) -> u64 {
+    let sorted = [values[i] for i in 0..values.len() if config.is_voter(i)]
     sorted.sort()
-    sorted[sorted.len() - quorum]
+    if sorted.is_empty() { 0 } else { sorted[sorted.len() - config.quorum()] }
 }
 
 priv fn Raft.advance_commit(mut r: Raft) {
-    let index = majority(r.matched.view_of()[..r.voters], r.quorum())
+    let index = majority(r.matched, r.config)
     // Entries from earlier terms do not count directly, a new leader could still replace them.
     if index > r.commit && r.term_at(index) == r.term { r.commit = index }
+    // Whoever has been removed leads until that is final, then the others take over.
+    if r.role == .Leader && r.is_settled() && !r.config.is_voter(r.id) { r.follow(r.term, .None) }
 }
 
 priv fn Raft.confirm_reads(mut r: Raft) {
-    let seen = majority(r.read_acks.view_of()[..r.voters], r.quorum())
+    let seen = majority(r.read_acks, r.config)
     for read in r.reads { if read.id <= seen { r.ready_reads.push(read) } }
     r.reads.retain { read => read.id > seen }
 }
 
 pub fn Raft.receive(mut r: Raft, m: Message) {
+    if m.body is .Vote { .. } {
+        // A blank server may have been wiped after it was removed. It no longer knows what it once
+        // confirmed, so its vote could put somebody in charge who does not know it either.
+        if r.last_index() == 0 { return }
+        // A removed server hears nothing any more and would disturb the others with elections forever.
+        if !r.config.is_voter(m.from) { return }
+    }
     if m.term > r.term { r.follow(m.term, .None) }
     let old = m.term < r.term
     match m.body {
@@ -257,15 +347,15 @@ pub fn Raft.receive(mut r: Raft, m: Message) {
             r.votes[m.from] = true
             r.count_votes()
         }
-        .Append { prev_index, prev_term, entries, commit, read } => {
+        .Append { prev_index, prev_term, entries, commit, read, stay } => {
             // The reply carries our term and tells the old leader that it no longer is one.
-            if old { r.send(m.from, .AppendReply { ok: false, index: 0, prev: 0, read: 0 }) } else {
+            if old { r.send(m.from, .AppendReply { ok: false, index: 0, prev: 0, read: 0, stay }) } else {
                 r.follow(m.term, .Some(m.from))
                 r.heard = true
-                r.accept(m.from, prev_index, prev_term, entries, commit, read)
+                r.accept(m.from, prev_index, prev_term, entries, commit, read, stay)
             }
         }
-        .AppendReply { ok, index, prev, read } => if !old && r.role == .Leader {
+        .AppendReply { ok, index, prev, read, stay } => if !old && r.role == .Leader && r.config.has(m.from) && stay == r.stays[m.from] {
             r.read_acks[m.from] = std.num.max(r.read_acks[m.from], read)
             r.confirm_reads()
             r.replied(m.from, ok, index, prev)
@@ -281,7 +371,7 @@ priv fn Raft.replied(mut r: Raft, from: u64, ok: bool, index: u64, prev: u64) {
         r.probing[from] = false
         r.needs_snapshot[from] = false
         r.advance_commit()
-        if r.next[from] <= r.last_index() { r.send_append(from) }
+        if r.role == .Leader && r.next[from] <= r.last_index() && r.config.has(from) { r.send_append(from) }
         return
     }
     // While probing, only the reply to the last question counts, otherwise every late refusal would
@@ -291,7 +381,7 @@ priv fn Raft.replied(mut r: Raft, from: u64, ok: bool, index: u64, prev: u64) {
     r.next[from] = std.num.max(r.matched[from] + 1, std.num.min(prev, index + 1))
     r.needs_snapshot[from] = r.next[from] <= r.base
     // Without the data the answer would be no again; heartbeats are enough until it is there.
-    if !r.needs_snapshot[from] { r.send_append(from) }
+    if !r.needs_snapshot[from] && r.config.has(from) { r.send_append(from) }
 }
 
 /// Forgets entries up to `index`. They must be final and part of the durably stored
@@ -304,6 +394,7 @@ pub fn Raft.compact(mut r: Raft, index: u64) {
 priv fn Raft.cut(mut r: Raft, index: u64, term: u64) {
     let drop = index - r.base
     let kept: Vec<Entry> = []
+    let config = r.config_before(index)
     let i: u64 = 0
     for e in move std.mem.take(mut r.log) {
         if i >= drop { kept.push(e) }
@@ -312,22 +403,35 @@ priv fn Raft.cut(mut r: Raft, index: u64, term: u64) {
     r.log = kept
     r.base = index
     r.base_term = term
+    r.base_config = config
+    r.find_config()
+}
+
+/// The members as of entry `index`.
+pub fn Raft.config_before(r: Raft, index: u64) -> Config {
+    let c = r.base_config
+    for i in 0..std.num.min(index - r.base, r.log.len()) { if r.log[i].config is .Some(next) { c = next } }
+    c
 }
 
 /// Takes over data that contains exactly the entries up to `index`. `false` if at least as much is
 /// already final here. Otherwise the whole log has to be stored again.
-pub fn Raft.install(mut r: Raft, index: u64, term: u64) -> bool {
+pub fn Raft.install(mut r: Raft, index: u64, term: u64, config: Config) -> bool {
     if index <= r.commit { return false }
+    // Also gives up leading or campaigning in the old term.
+    if term > r.term { r.follow(term, .None) }
     if index <= r.last_index() && r.term_at(index) == term { r.cut(index, term) } else {
         r.log.clear()
         r.base = index
         r.base_term = term
     }
+    r.base_config = config
+    r.find_config()
     r.commit = index
     true
 }
 
-priv fn Raft.accept(mut r: Raft, from: u64, prev_index: u64, prev_term: u64, entries: [Entry], commit: u64, read: u64) {
+priv fn Raft.accept(mut r: Raft, from: u64, prev_index: u64, prev_term: u64, entries: [Entry], commit: u64, read: u64, stay: u64) {
     // Before `base` everything is final, so every leader agrees with us there.
     if prev_index > r.last_index() || (prev_index > r.base && r.term_at(prev_index) != prev_term) {
         // Skip a whole term at once instead of going entry by entry.
@@ -336,7 +440,7 @@ priv fn Raft.accept(mut r: Raft, from: u64, prev_index: u64, prev_term: u64, ent
             let bad = r.term_at(index)
             while index > r.commit + 1 && r.term_at(index - 1) == bad { index -= 1 }
         }
-        r.send(from, .AppendReply { ok: false, index: index - 1, prev: prev_index, read })
+        r.send(from, .AppendReply { ok: false, index: index - 1, prev: prev_index, read, stay })
         return
     }
     for i in 0..entries.len() {
@@ -346,10 +450,11 @@ priv fn Raft.accept(mut r: Raft, from: u64, prev_index: u64, prev_term: u64, ent
             // Only truncate on a contradiction: the message may be older than our state.
             if r.term_at(at) == entries[i].term { continue }
             r.log.truncate(at - r.base - 1)
+            r.find_config()
         }
         r.append(entries[i].clone())
     }
     let end = std.num.max(prev_index + entries.len(), r.base)
     r.commit = std.num.max(r.commit, std.num.min(commit, end))
-    r.send(from, .AppendReply { ok: true, index: end, prev: prev_index, read })
+    r.send(from, .AppendReply { ok: true, index: end, prev: prev_index, read, stay })
 }

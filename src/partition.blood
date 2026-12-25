@@ -66,6 +66,9 @@ pub linear struct Part {
     priv durability: kv.Durability
     priv counter: u64
     priv applied: Mark
+    priv range: Range
+    /// The members of the group as of `applied`. Whoever copies the data needs them.
+    priv config: raft.Config
     /// Dropped collections. Writers that still knew them are turned away.
     priv dropped: Vec<u32>
     priv dead_bytes: u64
@@ -104,8 +107,9 @@ pub fn Part.open(dir: str, durability: kv.Durability, hash_key: std.crypto.SipKe
         .Some(raw) => Mark { index: u64_of(raw), term: u64_of(raw.view_of()[8..]) }
         .None => Mark {}
     }
+    let range = match db.get(RANGE_KEY)? { .Some(raw) => Range { first: u64_of(raw), last: u64_of(raw.view_of()[8..]) }, .None => Range {} }
     let dropped = [u32_of(entry.key.view_of()[1..]) for entry in db.scan_prefix([TAG_DROPPED])?]
-    Part { db: move db, durability, counter, applied, dropped, dead_bytes: 0, hash_key }
+    Part { db: move db, durability, counter, applied, range, config: raft.Config {}, dropped, dead_bytes: 0, hash_key }
 }
 
 pub fn Part.close(move p: Part) needs { std.sys.Fs } {
@@ -115,8 +119,39 @@ pub fn Part.close(move p: Part) needs { std.sys.Fs } {
 
 pub fn Part.applied(p: Part) -> Mark { p.applied }
 pub fn Part.counter(p: Part) -> u64 { p.counter }
+pub fn Part.set_config(mut p: Part, c: raft.Config) { p.config = c }
+pub fn Part.range(p: Part) -> Range { p.range }
+
+priv fn pair(a: u64, b: u64) -> Vec<u8> {
+    let raw = std.bytes.Bytes.with_capacity(16)
+    raw.push_u64_be(a)
+    raw.push_u64_be(b)
+    raw.into_vec()
+}
+
+pub fn Part.is_initialized(mut p: Part) -> bool needs { std.sys.Fs } fails { kv.Error } { p.db.contains(RANGE_KEY)? }
+
+/// Gives a new partition its range and, in the partition that manages it, the cluster map.
+pub fn Part.initialize(mut p: Part, range: Range, mark: Mark, map: Option<Topology>) needs { std.sys.Fs } fails { kv.Error } {
+    let batch = kv.WriteBatch.new()
+    batch.put(RANGE_KEY, pair(range.first, range.last))
+    if map is .Some(t) { batch.put(MAP_KEY, std.bytes.of_str(std.json.encode(t))) }
+    p.write(mut batch, .Some(mark), p.counter)?
+    p.range = range
+}
+
+/// Reported to servers that still use an outdated map. Nothing has happened in that case.
+pub fn moved() -> Fault { Fault { status: 503, code: "partition_moved", message: "This data has just moved to another partition. Nothing has happened, try again in a moment." } }
+
+/// The cluster map. Only in the partition that manages it.
+pub fn Part.map(mut p: Part) -> Option<Topology> needs { std.sys.Fs } fails { Fault } {
+    let .Some(raw) = (p.db.get(MAP_KEY) catch { e => fail storage_fault(e) }) else { return .None }
+    let t = try { std.json.decode<Topology>(std.bytes.to_str(raw)?)? } catch { _ => fail storage_fault(.Corrupt) }
+    .Some(t)
+}
 
 pub fn Part.get(mut p: Part, collection: u32, pk: str, id: str, now: u64) -> Option<Stored> needs { std.sys.Fs } fails { Fault } {
+    if !p.range.contains(pk_hash(pk)) { fail moved() }
     if p.dropped.contains(collection) { return .None }
     let found = p.load(doc_key(collection, pk, id))?
     if found is .Some(d) { if d.is_expired(now) { return .None } }
@@ -169,10 +204,7 @@ priv fn Part.flush_group(mut p: Part, mut pending: Pending, mark: Option<Mark>, 
 priv fn Part.write(mut p: Part, mut batch: kv.WriteBatch, mark: Option<Mark>, before: u64) needs { std.sys.Fs } fails { kv.Error } {
     if p.counter != before { batch.put(COUNTER_KEY, u64_bytes(p.counter)) }
     if mark is .Some(m) {
-        let b = std.bytes.Bytes.new()
-        b.push_u64_be(m.index)
-        b.push_u64_be(m.term)
-        batch.put(APPLIED_KEY, b.view_of())
+        batch.put(APPLIED_KEY, pair(m.index, m.term))
     }
     if batch.is_empty() { return }
     p.db.write_batch_with(batch, p.durability) catch { e => {
@@ -207,6 +239,19 @@ priv fn Part.special(mut p: Part, c: Command, mut batch: kv.WriteBatch) -> Outco
             batch.put(collection_prefix(TAG_UNCLEAN, made.id).view_of(), b"")
             .Dropped { id: made.id }
         }
+        .Split { at, .. } => {
+            // Applied a second time, or never meant for this range.
+            if !p.range.contains(at) || at == p.range.first { return .Done }
+            p.range = Range { first: p.range.first, last: at - 1 }
+            batch.put(RANGE_KEY, pair(p.range.first, p.range.last))
+            .Done
+        }
+        .Change(c) => {
+            let .Some(t) = p.map()? else { fail bad_request("This server is not part of a cluster.") }
+            let id = t.apply(c)?
+            batch.put(MAP_KEY, std.bytes.of_str(std.json.encode(t)))
+            .Changed { id }
+        }
         .Forget { id } => {
             batch.delete(collection_prefix(TAG_UNCLEAN, id).view_of())
             .Done
@@ -229,6 +274,7 @@ pub fn Part.unclean(mut p: Part) -> Vec<u32> needs { std.sys.Fs } fails { kv.Err
 
 /// Validates a request and adds it to the group, or leaves the group unchanged.
 priv fn Part.apply(mut p: Part, w: Write, mut pending: Pending) -> Vec<Written> needs { std.sys.Fs } fails { Fault } {
+    if !p.range.contains(pk_hash(w.pk)) { fail moved() }
     if p.dropped.contains(w.collection.id) { fail no_collection(w.collection.name) }
     let counter = p.counter
     let batch = kv.WriteBatch.new()
@@ -357,10 +403,16 @@ pub struct Step.Page {
     pub docs_read: u64 = 0
 }
 
+/// After a split, documents of the new partition stay here until they are cleaned up. Nobody may see them.
+priv fn is_own(own: Range, doc_tail: [u8]) -> bool {
+    if own == (Range {}) { return true }
+    match read_text_key(doc_tail, 0) { .Some(pk) => own.contains(pk_hash(pk)), .None => false }
+}
+
 /// The hit for a stored value if it matches the query.
-priv fn examine(q: Query, c: Collection, plan: Plan, key: [u8], doc_tail: [u8], raw: [u8], now: u64) -> Option<Hit> fails { Fault } {
+priv fn examine(own: Range, q: Query, c: Collection, plan: Plan, key: [u8], doc_tail: [u8], raw: [u8], now: u64) -> Option<Hit> fails { Fault } {
     let doc = decode_stored(raw)?
-    if doc.is_expired(now) { return .None }
+    if doc.is_expired(now) || !is_own(own, doc_tail) { return .None }
     let sort_key: Vec<u8> = []
     if q.filters.len() > 0 || q.order is .Some(_) {
         let v = std.json.Value.parse(doc.text) catch { _ => fail storage_fault(.Corrupt) }
@@ -372,9 +424,11 @@ priv fn examine(q: Query, c: Collection, plan: Plan, key: [u8], doc_tail: [u8], 
 
 /// Reads from `from` and stops after `room` hits or a fixed amount of work, so that writers get to the
 /// partition in between.
-pub fn Part.read(mut p: Part, q: Query, c: Collection, plan: Plan, from: [u8], room: u64, now: u64) -> Step.Page
+pub fn Part.read(mut p: Part, q: Query, c: Collection, plan: Plan, from: [u8], room: u64, now: u64, expected: Range = Range {}) -> Step.Page
     needs { std.sys.Fs } fails { Fault }
 {
+    if !p.range.covers(expected) { fail moved() }
+    let own = expected
     let page = Step.Page {}
     if !(std.bytes.cmp(from, plan.to) is .Less) || p.dropped.contains(c.id) { return page }
     if plan.index is .None {
@@ -384,7 +438,7 @@ pub fn Part.read(mut p: Part, q: Query, c: Collection, plan: Plan, from: [u8], r
             let _ = p.db.scan_each_while(.Some(from), .Some(plan.to.view_of())) { key, raw =>
                 page.keys_read += 1
                 page.docs_read += 1
-                match (try examine(q, c, plan, key, key[5..], raw, now)) {
+                match (try examine(own, q, c, plan, key, key[5..], raw, now)) {
                     .Ok(.Some(hit)) => {
                         bytes += hit.text.len()
                         page.hits.push(hit.clone())
@@ -422,7 +476,7 @@ pub fn Part.read(mut p: Part, q: Query, c: Collection, plan: Plan, from: [u8], r
         let found = p.db.get_into(doc_at, mut raw) catch { e => fail storage_fault(e) }
         if !found { fail storage_fault(.Corrupt) }
         page.docs_read += 1
-        if examine(q, c, plan, key, doc_at.view_of()[5..], raw.view_of(), now)? is .Some(hit) {
+        if examine(own, q, c, plan, key, doc_at.view_of()[5..], raw.view_of(), now)? is .Some(hit) {
             bytes += hit.text.len()
             page.hits.push(hit.clone())
         }
@@ -436,7 +490,8 @@ pub fn Part.read(mut p: Part, q: Query, c: Collection, plan: Plan, from: [u8], r
 
 /// Documents whose last change is after `after`, in the order of the changes. `next` is the counter to
 /// continue from.
-pub fn Part.changes(mut p: Part, collection: u32, after: u64, room: u64, now: u64) -> Step.Page needs { std.sys.Fs } fails { Fault } {
+pub fn Part.changes(mut p: Part, collection: u32, after: u64, room: u64, now: u64, expected: Range = Range {}) -> Step.Page needs { std.sys.Fs } fails { Fault } {
+    if !p.range.covers(expected) { fail moved() }
     let page = Step.Page {}
     if p.dropped.contains(collection) { return page }
     let found: Vec<(u64, Vec<u8>)> = []
@@ -457,7 +512,7 @@ pub fn Part.changes(mut p: Part, collection: u32, after: u64, room: u64, now: u6
         let .Some(doc) = p.load(key.view_of())? else { fail storage_fault(.Corrupt) }
         // The counter also moves past expired documents, otherwise every call would read them again.
         page.next = .Some(u64_bytes(one.0))
-        if doc.is_expired(now) { continue }
+        if doc.is_expired(now) || !is_own(expected, one.1) { continue }
         page.docs_read += 1
         bytes += doc.text.len()
         page.hits.push(Hit { text: with_etag(doc.text, doc.etag) })
@@ -472,8 +527,10 @@ priv fn Part.expire(mut p: Part, c: Collection, now: u64, mut batch: kv.WriteBat
     let from = collection_prefix(TAG_EXPIRY, c.id)
     let to = numbered_key(TAG_EXPIRY, c.id, now.checked_add(1) ?? now, b"")
     try {
+        // Leftovers of a split differ between servers, so they must not influence what is removed here.
+        let own = p.range
         let _ = p.db.scan_each_while(.Some(from.view_of()), .Some(to.view_of())) { key, _ =>
-            keys.push(key.to_vec())
+            if is_own(own, key[13..]) { keys.push(key.to_vec()) }
             keys.len() < CLEAN_STEP
         }?
     } catch { e => fail storage_fault(e) }
@@ -495,7 +552,75 @@ priv fn Part.expire(mut p: Part, c: Collection, now: u64, mut batch: kv.WriteBat
 /// Whether there is anything to expire in this collection.
 pub fn Part.has_expired(mut p: Part, collection: u32, now: u64) -> bool needs { std.sys.Fs } fails { kv.Error } {
     let to = numbered_key(TAG_EXPIRY, collection, now.checked_add(1) ?? now, b"")
-    p.db.scan_each_while(.Some(collection_prefix(TAG_EXPIRY, collection).view_of()), .Some(to.view_of())) { _, _ => false }?.rows > 0
+    let own = p.range
+    let found = false
+    let _ = p.db.scan_each_while(.Some(collection_prefix(TAG_EXPIRY, collection).view_of()), .Some(to.view_of())) { key, _ =>
+        found = is_own(own, key[13..])
+        !found
+    }?
+    found
+}
+
+/// What belongs to the hashes of `range`, starting at `from`, and where the next piece begins. Also
+/// includes the notes about dropped collections.
+pub fn Part.read_range(mut p: Part, range: Range, from: [u8], max_entries: u64, max_bytes: u64) -> (Vec<(Vec<u8>, Vec<u8>)>, Option<Vec<u8>>)
+    needs { std.sys.Fs } fails { kv.Error }
+{
+    let out: Vec<(Vec<u8>, Vec<u8>)> = []
+    let next: Option<Vec<u8>> = .None
+    let seen: u64 = 0
+    let bytes: u64 = 0
+    let _ = p.db.scan_each_while(.Some(from), .None) { key, value =>
+        seen += 1
+        let wanted = match owner_of(key, value) { .Some(pk) => range.contains(pk_hash(pk)), .None => key.len() > 1 && key[0] == TAG_DROPPED }
+        if wanted {
+            out.push((key.to_vec(), value.to_vec()))
+            bytes += key.len() + value.len()
+        }
+        let full = seen >= max_entries || bytes >= max_bytes
+        if full { next = .Some(after_key(key)) }
+        !full
+    }?
+    (out, next)
+}
+
+/// Adds copied entries to a partition that is being built.
+pub fn Part.fill(mut p: Part, entries: Vec<(Vec<u8>, Vec<u8>)>) needs { std.sys.Fs } fails { kv.Error } {
+    let batch = kv.WriteBatch.new()
+    for e in entries { batch.put(e.0, e.1) }
+    if !batch.is_empty() { p.db.write_batch_with(batch, .Async)? }
+}
+
+/// Continues counting where another partition is.
+pub fn Part.count_from(mut p: Part, counter: u64) needs { std.sys.Fs } fails { kv.Error } {
+    let before = p.counter
+    p.counter = counter
+    let batch = kv.WriteBatch.new()
+    p.write(mut batch, .None, before)?
+}
+
+/// Removes some of what a split has left behind, starting at `from`. Returns where to go on. Every server
+/// does this on its own, because nobody can see these entries any more.
+pub fn Part.trim(mut p: Part, from: [u8]) -> Option<Vec<u8>> needs { std.sys.Fs } fails { kv.Error } {
+    let own = p.range
+    let batch = kv.WriteBatch.new()
+    let next: Option<Vec<u8>> = .None
+    let seen: u64 = 0
+    let dead: u64 = 0
+    let _ = p.db.scan_each_while(.Some(from), .None) { key, value =>
+        seen += 1
+        if owner_of(key, value) is .Some(pk) {
+            if !own.contains(pk_hash(pk)) {
+                batch.delete(key)
+                if value.len() >= BLOB_BYTES { dead += value.len() }
+            }
+        }
+        if seen >= CLEAN_STEP * 5 { next = .Some(after_key(key)) }
+        next is .None
+    }?
+    if !batch.is_empty() { p.db.write_batch_with(batch, .Async)? }
+    p.dead_bytes += dead
+    next
 }
 
 priv fn Part.purge(mut p: Part, id: u32, mut batch: kv.WriteBatch) -> bool needs { std.sys.Fs } fails { kv.Error } {
@@ -526,7 +651,7 @@ pub fn Part.sync(mut p: Part) needs { std.sys.Fs } fails { kv.Error } {
 }
 
 /// Pins the current state so it can be copied at leisure. [[Part.unpin]] follows afterwards.
-pub fn Part.pin(mut p: Part) -> (kv.Snapshot, Mark) { (p.db.snapshot(), p.applied) }
+pub fn Part.pin(mut p: Part) -> (kv.Snapshot, Mark, raft.Config) { (p.db.snapshot(), p.applied, p.config) }
 
 pub fn Part.unpin(mut p: Part, move snap: kv.Snapshot) {
     // If the data was swapped in the meantime, the pin belongs to the old data, which is about to close.

@@ -11,6 +11,10 @@ priv const LOG_ENTRIES: u64 = 8192
 priv const LOG_BYTES: u64 = 67_108_864
 /// This many entries are kept for servers that are slightly behind.
 priv const LOG_KEEP: u64 = 2048
+/// How often a leader compares its members with the cluster map.
+priv const STEER_TICKS: u64 = 4
+/// A copy that nobody wants any more is removed after this many of those checks.
+priv const RETIRE_CHECKS: u64 = 25
 priv const CHUNK_ENTRIES: u64 = 5000
 priv const CHUNK_BYTES: u64 = 2_097_152
 
@@ -20,7 +24,7 @@ pub enum Event {
     /// Answers once a read would see everything that is committed now.
     Barrier { ticket: Ticket }
     /// Transferred data is complete in `state`.
-    Installed { state: u64, mark: Mark, ticket: Ticket }
+    Installed { state: u64, mark: Mark, config: raft.Config, ticket: Ticket }
     /// The transfer to this member is over, successful or not.
     Shipped { member: u64 }
 }
@@ -58,7 +62,6 @@ priv struct Readers { at: u64, tickets: Vec<Ticket> }
 /// What the thread of a group needs to know besides [[raft.Raft]].
 priv struct Desk {
     partition: u64
-    members: Vec<u64>
     pending: Vec<Promised> = []
     barriers: Vec<Ticket> = []
     /// By the number of the read in Raft.
@@ -66,6 +69,10 @@ priv struct Desk {
     /// By the entry that must have been applied.
     confirmed: Vec<Readers> = []
     shipping: Vec<bool>
+    ticks: u64 = 0
+    unwanted: u64 = 0
+    /// No further request to change the map before this check.
+    quiet_until: u64 = 0
     applied_bytes: u64 = 0
 }
 
@@ -80,17 +87,20 @@ pub fn Engine.run_group(e: Engine, partition: u64) needs { std.sys.Fs, std.sys.C
     try { e.drive(partition)? } catch {
         err => e.fail_stop("Partition $partition can no longer be stored ($err).")
     }
+    // Whoever still waits gets an answer that is certainly true: nothing was proposed.
+    let left: Vec<Event> = []
+    let _ = e.lanes[partition].events.drain(mut left)
+    for ev in left { if ev is .Propose { ticket, .. } | .Barrier { ticket } { e.waiters.answer(ticket, .NotLeader(.None)) } }
     e.lanes[partition].set_leader(.None)
+    e.lanes[partition].set_active(false)
 }
 
 priv fn roll() -> u64 needs { std.sys.Random } { u64_of(std.sys.Random.bytes(8) ?? []) }
 
 priv fn Engine.drive(e: Engine, partition: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { kv.Error } {
-    let members = e.members(partition)
-    let me = members.find_index { s => s == e.cluster.me } ?? return
     let (journal, saved) = Journal.open(e.ledger, partition)?
-    let r = raft.Raft.new(me, members.len(), saved, e.vote_count())
-    let d = Desk { partition, members, shipping: Vec.filled(members.len(), false) }
+    let r = raft.Raft.new(e.cluster.me, MAX_SERVERS, saved)
+    let d = Desk { partition, shipping: Vec.filled(MAX_SERVERS, false) }
     let pace = raft.Pace.new(roll())
     let tick_at = now_ms() + TICK_MS
     let events: Vec<Event> = []
@@ -109,17 +119,25 @@ priv fn Engine.drive(e: Engine, partition: u64) needs { std.sys.Fs, std.sys.Cloc
         if now_ms() >= tick_at {
             tick_at = now_ms() + TICK_MS
             pace.tick(mut r, roll())
+            d.ticks += 1
+            if d.ticks % STEER_TICKS == 0 {
+                e.steer(mut d, mut r)?
+                if e.is_unwanted(mut d, r) {
+                    e.retire(partition, mut journal)?
+                    return
+                }
+            }
         }
         // The order matters: store first, then send. The only exception are new entries of a leader. The
         // followers may store them while this server does; a reply is not looked at before the next
         // turn, so the own copy never counts before it is durable.
         let later: Vec<raft.Message> = []
         for m in std.mem.take(mut r.outbox) {
-            if m.body is .Append { .. } && journal.term() == r.term { e.peers.send(d.members[m.to], .Raft { partition, message: m.clone() }) } else { later.push(m.clone()) }
+            if m.body is .Append { .. } && journal.term() == r.term { e.peers.send(m.to, .Raft { partition, message: m.clone() }) } else { later.push(m.clone()) }
         }
         journal.save(e.ledger, mut r, journal.state())?
-        for m in later { e.peers.send(d.members[m.to], .Raft { partition, message: m.clone() }) }
-        e.lanes[partition].set_leader(server_of(d, r.leader))
+        for m in later { e.peers.send(m.to, .Raft { partition, message: m.clone() }) }
+        e.lanes[partition].set_leader(r.leader)
         e.lanes[partition].set_term(r.term)
         e.apply(mut d, r)?
         e.release_readers(mut d, mut r)
@@ -140,8 +158,8 @@ priv fn Engine.take_events(e: Engine, mut d: Desk, mut r: raft.Raft, mut journal
                 tickets.push(ticket)
             }
             .Barrier { ticket } => d.barriers.push(ticket)
-            .Installed { state, mark, ticket } => {
-                e.install(mut d, mut r, mut journal, state, mark)?
+            .Installed { state, mark, config, ticket } => {
+                e.install(mut d, mut r, mut journal, state, mark, config)?
                 e.waiters.answer(ticket, .Ready)
             }
             .Shipped { member } => {
@@ -151,7 +169,7 @@ priv fn Engine.take_events(e: Engine, mut d: Desk, mut r: raft.Raft, mut journal
             }
         }
     }
-    let leader = server_of(d, r.leader)
+    let leader = r.leader
     match r.propose(move commands) {
         .Some(first) => for i in 0..tickets.len() { d.pending.push(Promised { index: first + i, term: r.term, ticket: tickets[i] }) }
         .None => e.answer_all(mut tickets, .NotLeader(leader))
@@ -166,30 +184,47 @@ priv fn Engine.take_events(e: Engine, mut d: Desk, mut r: raft.Raft, mut journal
     }
 }
 
-priv fn server_of(d: Desk, member: Option<u64>) -> Option<u64> { match member { .Some(m) => .Some(d.members[m]), .None => .None } }
-
 /// Applies what is committed and passes on the results.
-priv fn Engine.apply(e: Engine, mut d: Desk, r: raft.Raft) needs { std.sys.Fs } fails { kv.Error } {
+priv fn Engine.apply(e: Engine, mut d: Desk, r: raft.Raft) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { kv.Error } {
     let lane = d.partition
     let applied = e.lanes[lane].part.with { mut p => p.applied().index }
     while applied < r.commit {
-        let end = std.num.min(r.commit, applied + APPLY_PER_TURN)
+        let end = applied
         let commands: Vec<Option<Command>> = []
-        for i in applied + 1..=end {
-            let entry = r.entry(i)
-            d.applied_bytes += entry.data.len()
-            commands.push(if entry.data.is_empty() { .None } else {
+        let child: Option<(u64, u64)> = .None
+        while end < r.commit && commands.len() < APPLY_PER_TURN {
+            let entry = r.entry(end + 1)
+            let command: Option<Command> = if entry.data.is_empty() { .None } else {
                 .Some(Command.decode(entry.data) catch { _ => fail kv.Error.Corrupt })
-            })
+            }
+            if command is .Some(.Split { child: id, at }) {
+                // The new partition is a copy of exactly this state, so a split is applied on its own.
+                if commands.len() > 0 { break }
+                child = .Some((id, at))
+            }
+            d.applied_bytes += entry.data.len()
+            commands.push(command)
+            end += 1
+            if child is .Some(_) { break }
+        }
+        let config = r.config_before(end)
+        if child is .Some(c) {
+            // Not finished because the server is stopping: it will start over the next time.
+            if !e.build_child(lane, c.0, c.1, config)? { return }
         }
         let mark = Mark { index: end, term: r.term_at(end) }
-        let results = e.lanes[lane].part.with { mut p => p.execute(commands, .Some(mark))? }
+        let results = e.lanes[lane].part.with { mut p =>
+            let out = p.execute(commands, .Some(mark))?
+            p.set_config(config)
+            out
+        }
+        if child is .Some(_) { e.start_trim(lane) }
         if lane == e.meta() { e.reload_catalog() }
         let kept: Vec<Promised> = []
         for w in d.pending {
             if w.index > end { kept.push(w); continue }
             // A different term means the proposal was replaced and definitely did not take effect.
-            e.waiters.answer(w.ticket, if r.term_at(w.index) != w.term { .NotLeader(server_of(d, r.leader)) } else {
+            e.waiters.answer(w.ticket, if r.term_at(w.index) != w.term { .NotLeader(r.leader) } else {
                 match results[w.index - applied - 1] { .Ok(o) => .Outcome(o.clone()), .Err(f) => .Failed(f.clone()) }
             })
         }
@@ -212,7 +247,7 @@ priv fn Engine.release_readers(e: Engine, mut d: Desk, mut r: raft.Raft) {
 /// Starts missing data transfers and compacts the log.
 priv fn Engine.ship_and_compact(e: Engine, mut d: Desk, mut r: raft.Raft, mut journal: Journal) needs { std.sys.Fs } fails { kv.Error } {
     let busy = false
-    for m in 0..d.members.len() {
+    for m in 0..MAX_SERVERS {
         if r.role == .Leader && r.needs_snapshot[m] && !d.shipping[m] {
             if e.shipments.try_send(Shipment { partition: d.partition, member: m }) is .Ok(_) { d.shipping[m] = true }
         }
@@ -229,11 +264,11 @@ priv fn Engine.ship_and_compact(e: Engine, mut d: Desk, mut r: raft.Raft, mut jo
 }
 
 /// Swaps the own data for transferred data.
-priv fn Engine.install(e: Engine, mut d: Desk, mut r: raft.Raft, mut journal: Journal, state: u64, mark: Mark)
+priv fn Engine.install(e: Engine, mut d: Desk, mut r: raft.Raft, mut journal: Journal, state: u64, mark: Mark, config: raft.Config)
     needs { std.sys.Fs } fails { kv.Error }
 {
     let path = state_dir(e.dir, d.partition, state)
-    if !r.install(mark.index, mark.term) {
+    if !r.install(mark.index, mark.term, config) {
         std.sys.Fs.remove_tree(path) ?? ()
         return
     }
@@ -247,10 +282,156 @@ priv fn Engine.install(e: Engine, mut d: Desk, mut r: raft.Raft, mut journal: Jo
     let before = e.lanes[d.partition].part.with { mut p => std.mem.replace<Part>(mut p, move fresh) }
     Part.close(move before)
     std.sys.Fs.remove_tree(state_dir(e.dir, d.partition, old)) ?? ()
+    e.lanes[d.partition].part.with { mut p => p.set_config(config) }
     if d.partition == e.meta() { e.reload_catalog() }
     // There is no way to tell here whether these proposals are part of the new data.
     for w in d.pending { if w.index <= mark.index { e.waiters.answer(w.ticket, .Failed(unknown_outcome())) } }
     d.pending.retain { w => w.index > mark.index }
+}
+
+// Changing members and splitting
+
+/// Moves a group one step closer to what the cluster map asks for. Only its leader does anything.
+priv fn Engine.steer(e: Engine, mut d: Desk, mut r: raft.Raft) needs { std.sys.Fs } fails { kv.Error } {
+    if r.role != .Leader || !r.is_settled() { return }
+    let t = e.map.with { mut t => t.clone() }
+    let .Some(p) = t.placement(d.partition) else { return }
+    let want = t.wanted(p)
+    let now = r.config
+
+    // New members only listen at first, so that they cannot hold up anything while they catch up.
+    let missing = (want.voters | want.learners) & ~(now.voters | now.learners)
+    if missing != 0 {
+        let _ = r.change(raft.Config { voters: now.voters, learners: now.learners | missing })
+        return
+    }
+    for i in 0..MAX_SERVERS {
+        let bit: u64 = 1 << i
+        if want.is_voter(i) && !now.is_voter(i) && r.is_caught_up(i) {
+            let _ = r.change(raft.Config { voters: now.voters | bit, learners: now.learners & ~bit })
+            return
+        }
+    }
+    // Nobody leaves before everybody who should be there can vote.
+    if want.voters & ~now.voters != 0 { return }
+    let extra = now.voters & ~want.voters
+    if extra != 0 {
+        // This server goes last: it has to lead until then.
+        let mine: u64 = 1 << r.id
+        let others = extra & ~mine
+        let bit = lowest_bit(if others != 0 { others } else { mine })
+        let _ = r.change(raft.Config { voters: now.voters & ~bit, learners: now.learners | (want.learners & bit) })
+        return
+    }
+    if now.learners & ~want.learners != 0 {
+        let _ = r.change(raft.Config { voters: now.voters, learners: now.learners & want.learners })
+        return
+    }
+
+    if d.ticks < d.quiet_until { return }
+    if p.voters != now.voters || p.learners != now.learners {
+        e.ask_for(mut d, MapChange { kind: "report", partition: p.id, voters: now.voters, learners: now.learners })
+        return
+    }
+    if p.split is .Some(s) {
+        let range = e.lanes[p.id].part.with { mut part => part.range() }
+        if range.contains(s.at) {
+            let _ = r.propose([Command.Split { child: s.child, at: s.at }.encode()])
+            // Copying takes a while. A second one would do no harm, but no good either.
+            d.quiet_until = d.ticks + 200
+        } else {
+            e.ask_for(mut d, MapChange { kind: "finish_split", partition: p.id, child: s.child, at: s.at, voters: now.voters, learners: now.learners })
+        }
+    }
+}
+
+priv fn lowest_bit(mask: u64) -> u64 {
+    for i in 0..64 { if mask >> i & 1 == 1 { return 1 << i } }
+    0
+}
+
+/// Another thread sends the request, because the answer may take a while.
+priv fn Engine.ask_for(e: Engine, mut d: Desk, c: MapChange) {
+    let _ = e.chores.try_send(c.clone())
+    d.quiet_until = d.ticks + 20
+}
+
+/// Passes on what the leaders of partitions want to change in the map.
+pub fn Engine.run_chores(e: Engine) needs { std.sys.Fs, std.sys.Clock } {
+    while !std.tasks.scope_cancelled() {
+        // If it fails, the leader asks again.
+        if e.chores.recv_timeout(200_000_000) is .Ok(c) { let _ = e.change_map(c) ?? 0 }
+    }
+}
+
+/// Builds the new partition for the hashes from `at` on out of the own data. Every member does this at the
+/// same place in the log, so all of them get the same content. `false` if the server is stopping.
+priv fn Engine.build_child(e: Engine, parent: u64, child: u64, at: u64, config: raft.Config) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { kv.Error } {
+    let range = e.lanes[parent].part.with { mut p => p.range() }
+    // Already split, and this is only a repetition.
+    if !range.contains(at) || at == range.first { return true }
+    // Already built before a crash, or received from another member.
+    if e.lanes[child].part.with({ mut p => p.applied().index }) > 0 { return true }
+    let half = Range { first: at, last: range.last }
+    let state = roll() | 1
+    let path = state_dir(e.dir, child, state)
+    std.sys.Fs.make_dir_all(path) catch { _ => fail kv.Error.Io }
+    e.copy_half(parent, path, half)?
+    // From here on its own thread owns the new partition. It has to have it durably before this one lets go.
+    e.lanes[child].want()
+    while !std.tasks.scope_cancelled() {
+        if e.lanes[child].is_active() {
+            let reply = e.submit(child, { ticket => .Installed { state, mark: Mark { index: 1, term: 1 }, config, ticket } })
+            if reply is .Some(.Ready) { return true }
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+priv fn Engine.copy_half(e: Engine, parent: u64, path: str, half: Range) needs { std.sys.Fs } fails { kv.Error } {
+    let part = Part.open(path, .Async, e.hash_key)?
+    defer Part.close(move part)
+    let from: Option<Vec<u8>> = .Some([])
+    while from is .Some(at) {
+        let (entries, next) = e.lanes[parent].part.with { mut p => p.read_range(half, at, CHUNK_ENTRIES, CHUNK_BYTES)? }
+        part.fill(entries)?
+        from = next
+    }
+    part.count_from(e.lanes[parent].part.with { mut p => p.counter() })?
+    part.initialize(half, Mark { index: 1, term: 1 }, .None)?
+    part.sync()?
+}
+
+/// Whether the copy on this server has been out of place for a while, according to the server in charge of
+/// the map and not only to the own, possibly outdated one.
+priv fn Engine.is_unwanted(e: Engine, mut d: Desk, r: raft.Raft) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let belongs = e.map.with { mut t => t.servers.is_empty() || t.belongs(d.partition, e.cluster.me) || t.placement(d.partition) is .None }
+    if belongs || r.role == .Leader || d.partition == e.meta() {
+        d.unwanted = 0
+        return false
+    }
+    d.unwanted += 1
+    if d.unwanted < RETIRE_CHECKS { return false }
+    d.unwanted = 0
+    let fresh = try e.refresh_map()
+    fresh is .Ok(_) && e.map.with { mut t => t.placement(d.partition) is .Some(_) && !t.belongs(d.partition, e.cluster.me) }
+}
+
+/// Removes the copy of a partition that lives elsewhere now.
+priv fn Engine.retire(e: Engine, partition: u64, mut journal: Journal) needs { std.sys.Fs, std.sys.Random } fails { kv.Error } {
+    let old = journal.state()
+    let state = roll() | 1
+    let path = state_dir(e.dir, partition, state)
+    std.sys.Fs.make_dir_all(path) catch { _ => fail kv.Error.Io }
+    let blank = Part.open(path, .Async, e.hash_key)?
+    try { journal.retire(e.ledger)? } catch { err => {
+        Part.close(move blank)
+        fail err
+    } }
+    let before = e.lanes[partition].part.with { mut p => std.mem.replace<Part>(mut p, move blank) }
+    Part.close(move before)
+    std.sys.Fs.remove_tree(state_dir(e.dir, partition, old)) ?? ()
 }
 
 // Transferring data
@@ -270,9 +451,9 @@ pub fn Engine.run_shipper(e: Engine) needs { std.sys.Fs, std.sys.Clock, std.sys.
 }
 
 priv fn Engine.ship(e: Engine, s: Shipment) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Fault } {
-    let to = e.members(s.partition)[s.member]
+    let to = s.member
     let transfer = roll() | 1
-    let (snap, mark) = e.lanes[s.partition].part.with { mut p => p.pin() }
+    let (snap, mark, config) = e.lanes[s.partition].part.with { mut p => p.pin() }
     defer e.unpin(s.partition, move snap)
     let from: Option<Vec<u8>> = .Some([])
     let seq: u64 = 0
@@ -282,7 +463,7 @@ priv fn Engine.ship(e: Engine, s: Shipment) needs { std.sys.Fs, std.sys.Clock, s
         seq += 1
         from = next
     }
-    e.expect_ready(to, .Finish { partition: s.partition, transfer, chunks: seq, mark })?
+    e.expect_ready(to, .Finish { partition: s.partition, transfer, chunks: seq, mark, config })?
 }
 
 priv fn Engine.read_chunk(e: Engine, partition: u64, snap: kv.Snapshot, from: [u8]) -> (Vec<(Vec<u8>, Vec<u8>)>, Option<Vec<u8>>)
@@ -333,11 +514,11 @@ priv fn Engine.discard(e: Engine, partition: u64, mut i: Incoming) needs { std.s
     }
 }
 
-pub fn Engine.receive_finish(e: Engine, partition: u64, transfer: u64, chunks: u64, mark: Mark) -> Reply needs { std.sys.Fs, std.sys.Clock } {
+pub fn Engine.receive_finish(e: Engine, partition: u64, transfer: u64, chunks: u64, mark: Mark, config: raft.Config) -> Reply needs { std.sys.Fs, std.sys.Clock } {
     if partition >= e.lanes.len_linear() || !e.hosts(partition) { return .NotLeader(.None) }
     let done = try e.complete_transfer(partition, transfer, chunks)
     if done is .Err(err) { return .Failed(storage_fault(err)) }
-    e.submit(partition, { ticket => .Installed { state: transfer, mark, ticket } }) ?? .Failed(unknown_outcome())
+    e.submit(partition, { ticket => .Installed { state: transfer, mark, config, ticket } }) ?? .Failed(unknown_outcome())
 }
 
 priv fn Engine.complete_transfer(e: Engine, partition: u64, transfer: u64, chunks: u64) needs { std.sys.Fs } fails { kv.Error } {
@@ -357,11 +538,13 @@ priv fn Engine.complete_transfer(e: Engine, partition: u64, transfer: u64, chunk
 pub fn Engine.on_frame(e: Engine, from: u64, f: Frame) {
     match f {
         .Raft { partition, message } => {
-            if partition >= e.lanes.len_linear() || !e.hosts(partition) { return }
-            let members = e.members(partition)
             // Otherwise a misconfigured server could vote on behalf of another one.
-            if message.from >= members.len() || message.to >= members.len() { return }
-            if members[message.from] != from || members[message.to] != e.cluster.me || message.from == message.to { return }
+            if partition >= e.lanes.len_linear() || message.from != from || message.to != e.cluster.me || from == e.cluster.me { return }
+            if !e.hosts(partition) {
+                // This server is about to become a member. The message comes again.
+                e.lanes[partition].want()
+                return
+            }
             let _ = e.lanes[partition].events.try_send(.Peer(message.clone()))
         }
         .Request { ticket, request } => if e.inbound.try_send(Inbound { from, ticket, request: request.clone() }) is .Err(_) {
@@ -391,11 +574,21 @@ pub fn Engine.run_cluster(e: Engine, listener: std.os.Fd)
 {
     scope {
         let running = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        for i in 0..=e.partitions { if e.hosts(i) { running.push_linear(fork { e.run_group(i) }) } }
-        for to in 0..e.cluster.servers.len() { if to != e.cluster.me { running.push_linear(fork { e.peers.run_sender(to) }) } }
         for _ in 0..INBOUND_WORKERS { running.push_linear(fork { e.run_inbound() }) }
         running.push_linear(fork { e.run_shipper() })
-        e.peers.run_listener(listener, { from, f => e.on_frame(from, f) })
+        running.push_linear(fork { e.run_chores() })
+        running.push_linear(fork { e.peers.run_listener(listener, { from, f => e.on_frame(from, f) }) })
+        // Partitions and servers come and go while the cluster is running.
+        while !std.tasks.scope_cancelled() {
+            for i in 0..e.lanes.len_linear() {
+                if !e.lanes[i].is_active() && e.lanes[i].take_wanted() {
+                    e.lanes[i].set_active(true)
+                    running.push_linear(fork { e.run_group(i) })
+                }
+            }
+            for to in 0..MAX_SERVERS { if e.peers.claim_sender(to) { running.push_linear(fork { e.peers.run_sender(to) }) } }
+            std.sys.Clock.sleep(std.time.millis(20))
+        }
         for t in move running { std.tasks.Task.join_ok<()>(move t) }
     }
 }

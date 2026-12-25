@@ -205,4 +205,4 @@ bench/run.sh                        # comparison with MongoDB, needs Docker and 
 
 ## License
 
-No license has been chosen yet, so all rights are reserved for now.
+[MIT](LICENSE)

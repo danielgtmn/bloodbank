@@ -12,11 +12,21 @@ import tempfile
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 RAFT, HARNESS = "raft/raft.blood", "raft/cluster_tests.blood"
 SIM = ["src/raft", "-k", "simulation"]
+SPLIT = ["src/split_tests.blood"]
 RULES = ["src/raft/raft_tests.blood"]
 # name, file, old, new, tests
 MUTANTS = [
-    ("raft: majority too small", RAFT, "r.voters / 2 + 1", "r.voters / 2", SIM),
-    ("raft: read-only copies count as votes", RAFT, "majority(r.matched.view_of()[..r.voters], r.quorum())", "majority(r.matched, r.quorum())", RULES),
+    ("raft: majority too small", RAFT, "count_bits(c.voters) / 2 + 1", "count_bits(c.voters) / 2", SIM),
+    ("raft: read-only copies count as votes", RAFT, "majority(r.matched, r.config)", "majority(r.matched, Config { voters: r.config.voters | r.config.learners })", RULES),
+    ("raft: two voters change at once", RAFT, "|| count_bits(to.voters ^ r.config.voters) > 1", "", RULES),
+    ("raft: next change before the last is final", RAFT, "r.config_at > r.commit || ", "", RULES),
+    ("raft: change before the first own entry", RAFT, "|| r.term_at(r.commit) != r.term { return .None }\n    if to", "{ return .None }\n    if to", RULES),
+    ("raft: replaced change stays in force", RAFT, "r.log.truncate(at - r.base - 1)\n            r.find_config()", "r.log.truncate(at - r.base - 1)", RULES),
+    ("raft: removed server may campaign", RAFT, "|| !r.config.is_voter(r.id) || r.last_index() == 0 { return }", "{ return }", RULES),
+    ("raft: removed server disturbs elections", RAFT, "if r.last_index() > 0 && !r.config.is_voter(m.from) { return }", "", RULES),
+    ("raft: leader keeps its role after a transfer", RAFT, "if term > r.term { r.follow(term, .None) }", "if term > r.term { r.term = term }", ["src/raft", "-k", "joins two others"]),
+    ("raft: wiped server votes", RAFT, "        if r.last_index() == 0 { return }\n        // A removed", "        // A removed", RULES),
+    ("raft: wiped server vouches for old data", RAFT, " && stay == r.stays[m.from] {", " {", RULES),
     ("raft: vote despite an older log", RAFT, "!old && complete && free", "!old && free", SIM),
     ("raft: two votes per term", RAFT, "!old && complete && free", "!old && complete", SIM),
     ("raft: vote forgotten after a crash", HARNESS, "voted_for: old.voted_for", "voted_for: .None", ["src/raft", "-k", "two elections and a crash"]),
@@ -37,6 +47,12 @@ MUTANTS = [
     ("query: duplicate matches from arrays", "query.blood", "if in_range && std.bytes.cmp(other, key) is .Less { return false }", "", []),
     ("query: cut-off length of texts", "query.blood", "t.len() < INDEX_TEXT_BYTES", "t.len() <= INDEX_TEXT_BYTES", []),
     ("query: bounds in arrays combined", "query.blood", "if !f.path.has_items() {", "if true {", []),
+    ("split: leftovers stay visible", "partition.blood", "match read_text_key(doc_tail, 0) { .Some(pk) => own.contains(pk_hash(pk)), .None => false }", "true", SPLIT),
+    ("split: outdated map goes unnoticed", "partition.blood", "    if !p.range.covers(expected) { fail moved() }\n    let own", "    let own", SPLIT),
+    ("split: leftovers count while expiring", "partition.blood", "if is_own(own, key[13..]) { keys.push(key.to_vec()) }", "keys.push(key.to_vec())", SPLIT),
+    ("split: new partition counts from zero", "partition.blood", "    p.counter = counter\n    let batch", "    let batch", SPLIT),
+    ("split: position forgets the other half", "engine.blood", "        for m in c.marks { marks.push(m.clone()) }\n", "", SPLIT),
+    ("split: old tokens skip the new partition", "session.blood", "if found { s.floor(from) } else { 0 }", "0", SPLIT),
     ("partition: leftovers in the index", "partition.blood", ".Less => { batch.delete(old[i]); i += 1 }", ".Less => { i += 1 }", []),
     ("partition: other partition keys", "partition.blood", "if std.bytes.starts_with(key[tail..], plan.tail)", "if true", []),
     ("partition: batch not rolled back", "partition.blood", ".Some(doc) => pending.docs.insert(key, doc)", ".Some(_) => {}", []),

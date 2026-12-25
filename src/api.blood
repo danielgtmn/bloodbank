@@ -19,6 +19,11 @@ priv const ROUTE_BATCH: u32 = 10
 priv const ROUTE_QUERY: u32 = 11
 priv const ROUTE_CHANGES: u32 = 12
 priv const ROUTE_STATUS: u32 = 13
+priv const ROUTE_ADD_SERVER: u32 = 14
+priv const ROUTE_REMOVE_SERVER: u32 = 15
+priv const ROUTE_REBALANCE: u32 = 16
+priv const ROUTE_MOVE: u32 = 17
+priv const ROUTE_SPLIT: u32 = 18
 
 pub layer Exchange.Api: http.Exchange {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -35,6 +40,11 @@ pub layer Exchange.Api: http.Exchange {
         b.add_with_plan(.Post, "/collections/{c}/query", ROUTE_QUERY, .Worker {})?
         b.add_with_plan(.Post, "/collections/{c}/changes", ROUTE_CHANGES, .Worker {})?
         b.add_with_plan(.Get, "/status", ROUTE_STATUS, .Worker {})?
+        b.add_with_plan(.Post, "/cluster/servers", ROUTE_ADD_SERVER, .Worker {})?
+        b.add_with_plan(.Delete, "/cluster/servers/{id}", ROUTE_REMOVE_SERVER, .Worker {})?
+        b.add_with_plan(.Post, "/cluster/rebalance", ROUTE_REBALANCE, .Worker {})?
+        b.add_with_plan(.Post, "/cluster/partitions/{id}/move", ROUTE_MOVE, .Worker {})?
+        b.add_with_plan(.Post, "/cluster/partitions/{id}/split", ROUTE_SPLIT, .Worker {})?
     }
 
     /// Runs on the reactor: only the health check and everything without a route.
@@ -80,13 +90,13 @@ priv fn freshness(req: http.Request, e: Engine) -> Freshness fails { Fault } {
     let want = req.header("Consistency") ?? "strong"
     if want == "strong" { return .Strong }
     if want == "eventual" { return .Any }
-    if want == "session" { return .Session(Session.parse(req.header("Session-Token") ?? "", e.partitions())?) }
+    if want == "session" { return .Session(e.session(req.header("Session-Token") ?? "")?) }
     fail bad_request("\"Consistency\" must be strong, session or eventual.")
 }
 
 /// Adds to the token of the request what this response has seen.
 priv fn with_session(move r: http.Response, req: http.Request, e: Engine, seen: [(u64, u64)]) -> http.Response {
-    let s = Session.parse(req.header("Session-Token") ?? "", e.partitions()) ?? Session {}
+    let s = e.session(req.header("Session-Token") ?? "") ?? Session {}
     for one in seen { s.raise(one.0, one.1) }
     r.with_header("Session-Token", s.text())
 }
@@ -203,10 +213,11 @@ priv fn push_written(mut w: std.json.Writer, one: Written, deleted: bool) {
     w.end_object()
 }
 
-priv fn written_response(req: http.Request, e: Engine, status: u16, pk: str, one: Written) -> http.Response {
+priv fn written_response(req: http.Request, e: Engine, status: u16, written: (u64, Written)) -> http.Response {
+    let (at, one) = written
     let w = std.json.Writer.new()
     push_written(mut w, one, false)
-    with_session(json(status, w.finish()).with_header("ETag", "\"${one.etag}\""), req, e, [(e.partition_of(pk), one.etag)])
+    with_session(json(status, w.finish()).with_header("ETag", "\"${one.etag}\""), req, e, [(at, one.etag)])
 }
 
 priv fn answer(e: Engine, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Fault } {
@@ -230,7 +241,7 @@ priv fn answer(e: Engine, req: http.Request) -> http.Response needs { std.sys.Fs
             let c = e.collection(segment(req, 0))?
             let v = body(req)?
             let doc = prepare(v, c, if v.get_view("id") is .None { .Some(new_id()?) } else { .None })?
-            written_response(req, e, 201, doc.pk.clone(), write_one(e, c, .Create, doc, .Always)?)
+            written_response(req, e, 201, write_one(e, c, .Create, doc, .Always)?)
         }
         ROUTE_GET => get_document(e, req)?
         ROUTE_PUT => {
@@ -239,33 +250,33 @@ priv fn answer(e: Engine, req: http.Request) -> http.Response needs { std.sys.Fs
             if query_pk(req)? is .Some(pk) {
                 if pk != doc.pk { fail bad_request("The partition key in the address does not match the document.") }
             }
-            let pk = doc.pk.clone()
-            let one = write_one(e, c, .Upsert, doc, guard_of(req)?)?
-            written_response(req, e, if one.created { 201 } else { 200 }, pk, one)
+            let (at, one) = write_one(e, c, .Upsert, doc, guard_of(req)?)?
+            written_response(req, e, if one.created { 201 } else { 200 }, (at, one))
         }
         ROUTE_DELETE => {
             let c = e.collection(segment(req, 0))?
             let change = Change { action: .Delete, id: segment(req, 1), doc: .None, guard: guard_of(req)? }
             check_id(change.id)?
             let pk = required_pk(req)?
-            let gone = e.write(Write { collection: c, pk: pk.clone(), changes: [change], now: wall_ms() })?
-            with_session(http.Response.no_content(), req, e, [(e.partition_of(pk), gone[0].etag)])
+            let (at, gone) = e.write(Write { collection: c, pk, changes: [change], now: wall_ms() })?
+            with_session(http.Response.no_content(), req, e, [(at, gone[0].etag)])
         }
         ROUTE_BATCH => batch(e, req, e.collection(segment(req, 0))?, body(req)?)?
         ROUTE_QUERY => query(e, req, e.collection(segment(req, 0))?, body(req)?)?
         ROUTE_CHANGES => changes(e, e.collection(segment(req, 0))?, body(req)?)?
-        _ => json(200, e.status())
+        ROUTE_STATUS => json(200, e.status())
+        _ => change_cluster(e, req)?
     }
 }
 
-priv fn write_one(e: Engine, c: Collection, action: Action, move doc: Document, move guard: Guard) -> Written
+priv fn write_one(e: Engine, c: Collection, action: Action, move doc: Document, move guard: Guard) -> (u64, Written)
     needs { std.sys.Fs, std.sys.Clock } fails { Fault }
 {
     let pk = doc.pk.clone()
     let id = doc.id.clone()
     let written = try e.write(Write { collection: c.clone(), pk, changes: [Change { action, id, doc: .Some(doc), guard }], now: wall_ms() })
     match move written {
-        .Ok(all) => all[0].clone()
+        .Ok(done) => (done.0, done.1[0].clone())
         // The position in the batch means nothing for a single change.
         .Err(fault) => fail Fault { operation: .None, ..fault }
     }
@@ -273,8 +284,7 @@ priv fn write_one(e: Engine, c: Collection, action: Action, move doc: Document, 
 
 priv fn get_document(e: Engine, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
     let pk = required_pk(req)?
-    let at = e.partition_of(pk)
-    let (doc, counter) = e.get(segment(req, 0), pk, segment(req, 1), freshness(req, e)?.level(at))?
+    let (doc, at, counter) = e.get(segment(req, 0), pk, segment(req, 1), freshness(req, e)?)?
     let etag = "\"${doc.etag}\""
     if req.header("If-None-Match") is .Some(tags) {
         if tags.trim() == "*" || etag_list(tags).contains(doc.etag) { return with_session(http.Response.empty(304).with_header("ETag", etag), req, e, [(at, counter)]) }
@@ -300,8 +310,7 @@ priv fn batch(e: Engine, req: http.Request, c: Collection, v: std.json.Value) ->
         }
     }
     let deleted = [ch.action is .Delete for ch in changes]
-    let at = e.partition_of(pk)
-    let written = e.write(Write { collection: c.clone(), pk, changes, now: wall_ms() })?
+    let (at, written) = e.write(Write { collection: c.clone(), pk, changes, now: wall_ms() })?
     let w = std.json.Writer.new()
     w.begin_object()
     w.key("results")
@@ -361,11 +370,57 @@ priv fn query(e: Engine, req: http.Request, c: Collection, v: std.json.Value) ->
 /// The continuation is always included, even if there is nothing new: it is used to ask again later.
 priv fn changes(e: Engine, c: Collection, v: std.json.Value) -> http.Response needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
     check_fields(v, "A request for changes", ["continuation", "limit"])?
-    let at = Session.parse(text_field(v, "continuation")? ?? "", e.partitions())?
+    let at = e.session(text_field(v, "continuation")? ?? "")?
     let r = e.changes(c, mut at, limit_field(v)?)?
     let out = std.bytes.Bytes.new()
     push_documents(mut out, r.documents)
     out.push_str(std.json.encode(at.text()))
     out.push_byte('}')
     json(200, out.to_str() catch { _ => fail storage_fault(.Corrupt) })
+}
+
+/// Changes to the cluster only state a goal. The servers then work towards it, and `/status` shows how far
+/// they are.
+priv fn change_cluster(e: Engine, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+    match req.route_id() {
+        ROUTE_ADD_SERVER => {
+            let v = body(req)?
+            check_fields(v, "A server", ["host", "port", "read_only"])?
+            let port = std.num.min(number_field(v, "port")?, 65535).to_u16()
+            let read_only = match v.get_view("read_only") { .Some(x) => x.as_bool() ?? false, .None => false }
+            let id = e.change_map(MapChange { kind: "add_server", host: text_field(v, "host")? ?? "", port, read_only })?
+            json(201, "{\"id\":$id}")
+        }
+        ROUTE_REMOVE_SERVER => {
+            let _ = e.change_map(MapChange { kind: "remove_server", server: number_segment(req)? })?
+            json(202, "{}")
+        }
+        ROUTE_REBALANCE => {
+            let _ = e.change_map(MapChange { kind: "rebalance" })?
+            json(202, "{}")
+        }
+        ROUTE_MOVE => {
+            let v = body(req)?
+            check_fields(v, "A move", ["servers"])?
+            let target: Vec<u64> = []
+            if v.get_view("servers") is .Some(list) {
+                for i in 0..list.len() { if list.at_view(i) is .Some(x) { target.push(x.as_u64() ?? fail bad_request("\"servers\" must be a list of server ids.")) } }
+            }
+            let _ = e.change_map(MapChange { kind: "move", partition: number_segment(req)?, target })?
+            json(202, "{}")
+        }
+        _ => {
+            let child = e.change_map(MapChange { kind: "plan_split", partition: number_segment(req)? })?
+            json(202, "{\"new_partition\":$child}")
+        }
+    }
+}
+
+priv fn number_segment(req: http.Request) -> u64 fails { Fault } {
+    std.num.parse_u64(segment(req, 0)) catch { _ => fail bad_request("The id in the address must be a number.") }
+}
+
+priv fn number_field(v: std.json.Value, key: str) -> u64 fails { Fault } {
+    let .Some(found) = v.get_view(key) else { fail bad_request("\"$key\" is missing.") }
+    found.as_u64() ?? fail bad_request("\"$key\" must be a number.")
 }
