@@ -12,6 +12,14 @@ priv fn scalar_key(s: Scalar) -> Vec<u8> {
     k.into_vec()
 }
 
+priv fn index_key(collection: u32, path: str, value: Scalar, pk: str, id: str) -> Vec<u8> {
+    let k = index_path_prefix(collection, path)
+    push_scalar_key(mut k, value, INDEX_TEXT_BYTES)
+    push_text_key(mut k, pk)
+    push_text_key(mut k, id)
+    k.into_vec()
+}
+
 priv fn below(a: [u8], b: [u8]) -> bool { std.bytes.cmp(a, b) is .Less }
 
 test "Textschlüssel sortieren wie die Texte, auch mit Nullbytes und Präfixen" {

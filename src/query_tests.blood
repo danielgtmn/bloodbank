@@ -81,6 +81,7 @@ priv fn index_used(c: Collection, filters: str) -> str fails { Fault } {
     match q.plan(c).index { .Some(p) => p.text.clone(), .None => "" }
 }
 
+@derive(Copy)
 priv struct Rng { x: u64 }
 
 priv fn Rng.pick(mut r: Rng, n: u64) -> u64 {
@@ -238,4 +239,25 @@ priv fn race_create(e: Engine, n: u64, worker: u64) needs { std.sys.Fs } fails {
     let c = e.collection("c")?
     let doc = prepare(parse_json("{\"id\":\"$n\",\"pk\":\"p${n % 5}\",\"worker\":$worker}")?, c, .None)?
     let _ = e.write(Write { pk: doc.pk.clone(), changes: [Change { action: .Create, id: doc.id.clone(), doc: .Some(doc) }], collection: c })?
+}
+
+test "Texte an der Kürzungsgrenze des Index gehen nicht verloren" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let e = Engine.open("/db", EngineOptions { partitions: .Some(1), durability: .Async })?
+        defer Engine.close(move e)
+        e.create_collection(CollectionInfo { name: "c", partition_key: "pk" })?
+        let c = e.collection("c")?
+        for n in 254..260 {
+            let doc = prepare(parse_json("{\"id\":\"$n\",\"pk\":\"p\",\"x\":\"${std.text.repeat("x", n)}\"}")?, c, .None)?
+            let _ = e.write(Write { collection: c.clone(), pk: "p", changes: [Change { action: .Create, id: "$n", doc: .Some(doc) }] })?
+        }
+        for n in 254..260 {
+            let value = "\"${std.text.repeat("x", n)}\""
+            assert paged(e, "\"filter\":[${filter("=", value)}],", 10)? == ["p/$n"]
+            assert paged(e, "\"filter\":[${filter(">", value)}],", 10)?.len() == 259 - n
+            assert paged(e, "\"filter\":[${filter(">=", value)}],", 10)?.len() == 260 - n
+            assert paged(e, "\"filter\":[${filter("<", value)}],", 10)?.len() == n - 254
+            assert paged(e, "\"filter\":[${filter("<=", value)}],", 10)?.len() == n - 253
+        }
+    }
 }

@@ -224,3 +224,35 @@ test "Partitionszahl steht nach dem Anlegen fest" {
         assert other
     }
 }
+
+test "In einer Schreibgruppe sieht jede Anfrage nur gelungene Änderungen der anderen" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let c = Collection.new(1, info("c", "pk"))?
+        let p = Part.open("/p", .Async, std.crypto.SipKey.random()?)?
+        defer Part.close(move p)
+        p.commit([
+            Job { ticket: 1, write: Write { collection: c.clone(), pk: "p", changes: [Change { action: .Create, id: "a", doc: .Some(one(c, "a", 1)?) }] } },
+            // Ändert a, legt b an und scheitert dann.
+            Job { ticket: 2, write: Write { collection: c.clone(), pk: "p", changes: [
+                Change { action: .Replace, id: "a", doc: .Some(one(c, "a", 2)?) },
+                Change { action: .Create, id: "b", doc: .Some(one(c, "b", 2)?) },
+                Change { action: .Delete, id: "fehlt", doc: .None },
+            ] } },
+            // Gelingt nur, wenn a noch Stand 1 hat und b nicht existiert.
+            Job { ticket: 3, write: Write { collection: c.clone(), pk: "p", changes: [
+                Change { action: .Replace, id: "a", doc: .Some(one(c, "a", 3)?), guard: .Etag([1]) },
+                Change { action: .Create, id: "b", doc: .Some(one(c, "b", 3)?) },
+            ] } },
+        ])
+        assert p.take_result(1) is .Some(.Ok(_))
+        assert p.take_result(2) is .Some(.Err(_))
+        let third = p.take_result(3)
+        assert third is .Some(.Ok(_))
+        if third is .Some(.Ok(w)) { assert w[0].etag == 2 && w[1].etag == 3 && w[1].created }
+        let a = p.get(1, "p", "a")?
+        assert a is .Some(_)
+        if a is .Some(doc) { assert doc.etag == 2 && doc.text == r#"{"id":"a","pk":"p","n":3}"# }
+        // Im Index steht je Dokument und Feld genau ein Eintrag: id, pk, n.
+        assert p.db.scan_prefix(collection_prefix(TAG_INDEX, 1).view_of())?.len() == 6
+    }
+}

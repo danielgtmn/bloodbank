@@ -17,7 +17,7 @@ priv const META_NEXT_ID: [u8; 1] = b"n"
 priv const META_COLLECTION: u8 = 'C'
 priv const META_DROPPED: u8 = 'x'
 
-@derive(std.Json)
+@derive(Copy, std.Json)
 priv struct Layout { format: u64, partitions: u64 }
 
 priv struct Queue { next: u64, jobs: Vec<Job> }
@@ -43,6 +43,7 @@ pub struct Engine {
     priv catalog: std.sync.Mutex<std.SecureMap<str, Collection>>
 }
 
+@derive(Copy)
 pub struct EngineOptions {
     /// `.None` übernimmt die Zahl aus dem Datenordner, bei einem neuen Ordner [[DEFAULT_PARTITIONS]].
     pub partitions: Option<u64> = .None

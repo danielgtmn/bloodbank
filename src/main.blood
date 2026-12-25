@@ -1,0 +1,102 @@
+/// Startet den Server.
+namespace bloodbank
+
+@derive(cli.Command)
+priv struct Cli {
+    @cli.Command(last_wins: true, default: "data", value_name: "ORDNER", help: "Datenordner, wird bei Bedarf angelegt") data: str
+    @cli.Command(last_wins: true, default: "7070", value_name: "PORT", help: "Port") port: u16
+    @cli.Command(last_wins: true, value_name: "N", help: "Zahl der Partitionen, nur beim Anlegen (sonst 16)") partitions: Option<u64>
+    @cli.Command(last_wins: true, default: "stable", value_name: "STUFE", help: "wann eine Änderung bestätigt wird: stable, ordered oder async") durability: str
+    @cli.Command(last_wins: true, default: "0", value_name: "N", help: "gleichzeitig bearbeitete Anfragen (0 = automatisch)") workers: u64
+    @cli.Command(help: "auch von anderen Rechnern erreichbar; es gibt keine Anmeldung") public: bool
+}
+
+priv struct Stop { message: str }
+
+priv const DEFAULT_WORKERS: u64 = 64
+/// Warten höchstens so viele, antwortet der Server mit 503.
+priv const MAX_WAITING: u64 = 4096
+priv const MAINTAIN_EVERY_NS: u64 = 1_000_000_000
+
+priv fn parse_durability(text: str) -> kv.Durability fails { Stop } {
+    if text == "stable" { return .Stable }
+    if text == "ordered" { return .Ordered }
+    if text == "async" { return .Async }
+    fail Stop { message: "--durability muss stable, ordered oder async sein." }
+}
+
+priv fn maintain_loop(e: Engine, stop: std.sync.WaitFlag) needs { std.sys.Fs, std.sys.Stdio } {
+    while !stop.wait_timeout(MAINTAIN_EVERY_NS) {
+        try { e.maintain(stop)? } catch { err => std.sys.Stdio.eprintln("bloodbank: Das Aufräumen ist gescheitert ($err).") }
+    }
+}
+
+priv fn serve(args: Cli, e: Engine) needs { std.sys.Host, std.tasks.Tasks } fails { Stop } {
+    let limit = http.WorkerPool.max_workers()
+    if args.workers > limit { fail Stop { message: "--workers darf hier höchstens $limit sein." } }
+    let workers = if args.workers > 0 { args.workers } else { std.num.min(DEFAULT_WORKERS, limit) }
+    let config = http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: MAX_WAITING }, workers, max_response_bytes: 33_554_432 }
+    let pool = http.WorkerPool.new(config) catch {
+        http.WorkerLimitExceeded { limit, .. } => fail Stop { message: "--workers darf hier höchstens $limit sein." }
+    }
+    defer pool.release()
+    let signals = std.sys.Signals.open([.Int, .Term]) catch { err => fail Stop { message: "Signale lassen sich nicht beobachten ($err)." } }
+    defer signals.close() ?? ()
+    let stop = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move stop)
+    let server = http.ServerConfig {
+        addr: if args.public { http.ANY_ADDR } else { http.LOOPBACK }
+        port: args.port
+        config: http.Config { max_body: MAX_BODY_BYTES }
+        max_conns: MAX_WAITING
+    }
+    let (srv, handle) = http.BoundServer.bind(server) catch { err => fail Stop { message: "Port ${args.port} lässt sich nicht öffnen ($err)." } }
+    defer handle.release()
+    std.sys.Stdio.eprintln("bloodbank: http://127.0.0.1:${handle.port()}, ${e.partitions()} Partitionen, $workers Worker, ${args.durability}")
+
+    let problem: str = provide { http.SseHub.None, WorkerHandler.Api(e, !args.public) } {
+        scope {
+            let running = fork { pool.run() }
+            let cleaning = fork { maintain_loop(e, stop) }
+            let ended: str = provide { http.WorkerLane.FromPool(pool) } {
+                provide { Exchange.Api, http.Ticker.None, http.PipeLane.None } {
+                    try {
+                        srv.run_on_signals(signals)?
+                        ""
+                    } catch {
+                        std.sys.IoError { kind, .. } => "$kind"
+                        conflict => "$conflict"
+                    }
+                }
+            }
+            stop.notify_all()
+            pool.close()
+            running.join_ok()
+            cleaning.join_ok()
+            ended
+        }
+    }
+    if problem.len() > 0 { fail Stop { message: "Der Server ist ausgefallen ($problem)." } }
+}
+
+priv fn start(args: Cli) needs { std.sys.Host, std.tasks.Tasks } fails { Stop } {
+    let options = EngineOptions { partitions: args.partitions, durability: parse_durability(args.durability)? }
+    let e = Engine.open(args.data, options) catch {
+        OpenFault { message } => fail Stop { message }
+        err => fail Stop { message: "Der Datenordner lässt sich nicht öffnen ($err)." }
+    }
+    defer Engine.close(move e)
+    serve(args, e)?
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { std.tasks.PoolTasks } {
+        let args: Cli = try { cli.try_parse_env_as<Cli>("bbank", "")? } catch { u => return cli.report(u) }
+        try { start(args)?; 0 } catch {
+            Stop { message } => {
+                std.sys.Stdio.eprintln("bloodbank: $message")
+                2
+            }
+        }
+    }
+}

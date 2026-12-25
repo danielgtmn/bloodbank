@@ -108,14 +108,6 @@ pub fn index_path_prefix(collection: u32, path: str) -> std.bytes.Bytes {
     k
 }
 
-pub fn index_key(collection: u32, path: str, value: Scalar, pk: str, id: str) -> Vec<u8> {
-    let k = index_path_prefix(collection, path)
-    push_scalar_key(mut k, value, INDEX_TEXT_BYTES)
-    push_text_key(mut k, pk)
-    push_text_key(mut k, id)
-    k.into_vec()
-}
-
 /// Wo in einem Indexschlüssel Partition Key und ID beginnen.
 pub fn index_key_tail(k: [u8]) -> Option<u64> {
     let .Some(value_at) = skip_text_key(k, 5) else { return .None }

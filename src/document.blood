@@ -101,7 +101,17 @@ priv fn check_text(what: str, value: str, max: u64) fails { Fault } {
     if value.len() > max { fail bad_request("$what darf höchstens $max Bytes lang sein.") }
 }
 
-pub fn check_id(id: str) fails { Fault } { check_text("Die ID", id, MAX_ID_BYTES)? }
+/// Erlaubt nur IDs, die in einer Adresse stehen können. `http` nimmt die übrigen auch kodiert nicht
+/// an; solche Dokumente ließen sich anlegen, aber nie wieder lesen oder löschen.
+pub fn check_id(id: str) fails { Fault } {
+    check_text("Die ID", id, MAX_ID_BYTES)?
+    for b in std.bytes.of_str(id) {
+        if b < 0x20 || b == 0x7f || b == '/' || b == '\\' || b == '?' || b == '#' {
+            fail bad_request("Die ID darf keine Steuerzeichen und keines der Zeichen / \\ ? # enthalten.")
+        }
+    }
+    if id.ends_with(".") || id.ends_with(" ") { fail bad_request("Die ID darf nicht mit einem Punkt oder Leerzeichen enden.") }
+}
 pub fn check_pk(pk: str) fails { Fault } { check_text("Der Partition Key", pk, MAX_PK_BYTES)? }
 
 /// Lehnt Objekte ab, die denselben Feldnamen zweimal enthalten: Leser wären sich uneins, welcher
