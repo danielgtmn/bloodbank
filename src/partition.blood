@@ -1,0 +1,373 @@
+/// Eine physische Partition: eine `KvDb` mit Dokumenten, Index und Änderungszähler.
+namespace bloodbank
+
+/// Ab dieser Größe legt `kv` Werte in eigenen Dateien ab, die [[Part.reclaim]] aufräumt.
+priv const BLOB_BYTES: u64 = 1024
+/// So viel Schlüssel liest ein Schritt höchstens, bevor er die Partition wieder freigibt.
+priv const STEP_KEYS: u64 = 256
+priv const STEP_DOCS: u64 = 1000
+/// Eine Seite endet, sobald ihre Dokumente so groß sind.
+pub const PAGE_BYTES: u64 = 8_388_608
+
+@derive(Copy, Eq, Show)
+pub enum Action { Create, Upsert, Replace, Delete }
+
+/// Bedingung an den aktuellen Stand eines Dokuments.
+@derive(Eq, Show)
+pub enum Guard {
+    Always
+    Exists
+    Absent
+    Etag(Vec<u64>)
+}
+
+pub struct Change {
+    pub action: Action
+    pub id: str
+    /// Fehlt nur beim Löschen.
+    pub doc: Option<Document>
+    pub guard: Guard = .Always
+}
+
+/// Änderungen innerhalb eines Partition Keys. Sie gelten alle oder gar nicht.
+pub struct Write {
+    pub collection: Collection
+    pub pk: str
+    pub changes: Vec<Change>
+}
+
+@derive(Eq, Show)
+pub struct Written {
+    pub id: str
+    pub etag: u64
+    pub created: bool
+}
+
+pub struct Stored {
+    pub etag: u64
+    pub text: str
+}
+
+pub struct Job {
+    pub ticket: u64
+    pub write: Write
+}
+
+pub linear struct Part {
+    priv db: kv.KvDb
+    priv durability: kv.Durability
+    priv counter: u64
+    /// Collections, die seit dem Start gelöscht wurden. Schreiber, die sie noch kannten, werden abgewiesen.
+    priv dropped: Vec<u32>
+    /// Ergebnisse von Änderungen, die ein anderer Thread mitgeschrieben hat.
+    priv done: Map<u64, Result<Vec<Written>, Fault>>
+    priv dead_bytes: u64
+    priv hash_key: std.crypto.SipKey
+}
+
+/// Dokumente, die in der laufenden Gruppe schon geändert wurden. `.None` heißt gelöscht.
+priv struct Pending {
+    docs: std.SecureMap<Vec<u8>, Option<Stored>>
+    batch: kv.WriteBatch
+}
+
+priv fn encode_stored(etag: u64, text: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(8 + text.len())
+    b.push_u64_be(etag)
+    b.push_str(text)
+    b
+}
+
+priv fn read_u64(raw: [u8]) -> u64 {
+    let n: u64 = 0
+    for i in 0..std.num.min(raw.len(), 8) { n = n << 8 | raw[i].to_u64() }
+    n
+}
+
+priv fn decode_stored(raw: [u8]) -> Stored fails { Fault } {
+    if raw.len() < 8 { fail storage_fault(.Corrupt) }
+    let text = std.bytes.to_str(raw[8..]) catch { _ => fail storage_fault(.Corrupt) }
+    Stored { etag: read_u64(raw), text }
+}
+
+pub fn Part.open(dir: str, durability: kv.Durability, hash_key: std.crypto.SipKey) -> Part
+    needs { std.sys.Fs } fails { kv.Error }
+{
+    let db = kv.KvDb.open_with(dir, kv.Config { durability, blob_threshold: BLOB_BYTES })?
+    errdefer kv.KvDb.close_quiet(move db)
+    let counter = match db.get(COUNTER_KEY)? { .Some(raw) => read_u64(raw), .None => 0 }
+    Part { db: move db, durability, counter, dropped: [], done: Map.new(), dead_bytes: 0, hash_key }
+}
+
+pub fn Part.close(move p: Part) needs { std.sys.Fs } {
+    let Part { db, .. } = move p
+    kv.KvDb.close_quiet(move db)
+}
+
+pub fn Part.get(mut p: Part, collection: u32, pk: str, id: str) -> Option<Stored> needs { std.sys.Fs } fails { Fault } {
+    p.load(doc_key(collection, pk, id))?
+}
+
+priv fn Part.load(mut p: Part, key: [u8]) -> Option<Stored> needs { std.sys.Fs } fails { Fault } {
+    let raw = std.bytes.Bytes.new()
+    let found = p.db.get_into(key, mut raw) catch { e => fail storage_fault(e) }
+    if found { .Some(decode_stored(raw.view_of())?) } else { .None }
+}
+
+/// Holt ein Ergebnis ab, das ein anderer Thread hinterlegt hat.
+pub fn Part.take_result(mut p: Part, ticket: u64) -> Option<Result<Vec<Written>, Fault>> { p.done.remove(ticket) }
+
+/// Schreibt alle wartenden Änderungen mit einem einzigen Sync. Eine abgelehnte Änderung stört die
+/// anderen nicht; scheitert das Schreiben, sind alle gescheitert.
+pub fn Part.commit(mut p: Part, move jobs: Vec<Job>) needs { std.sys.Fs } {
+    let before = p.counter
+    let pending = Pending { docs: std.SecureMap.with_key(p.hash_key), batch: kv.WriteBatch.new() }
+    let results: Vec<(u64, Result<Vec<Written>, Fault>)> = []
+    for job in jobs {
+        results.push((job.ticket, try p.apply(job.write, mut pending)))
+    }
+    if !pending.batch.is_empty() {
+        let n = std.bytes.Bytes.new()
+        n.push_u64_be(p.counter)
+        pending.batch.put(COUNTER_KEY, n.view_of())
+        try { p.db.write_batch_with(pending.batch, p.durability)? } catch {
+            e => {
+                p.counter = before
+                for r in results {
+                    let answer = if r.1 is .Err(own) { own.clone() } else { storage_fault(e) }
+                    p.done.insert(r.0, .Err(answer))
+                }
+                return
+            }
+        }
+    }
+    for r in results { p.done.insert(r.0, r.1.clone()) }
+}
+
+/// Prüft und übernimmt eine Anfrage in die Gruppe, oder lässt die Gruppe unverändert.
+priv fn Part.apply(mut p: Part, w: Write, mut pending: Pending) -> Vec<Written> needs { std.sys.Fs } fails { Fault } {
+    if p.dropped.contains(w.collection.id) { fail no_collection(w.collection.name) }
+    let counter = p.counter
+    let batch = kv.WriteBatch.new()
+    let undo: Vec<(Vec<u8>, Option<Option<Stored>>)> = []
+    let out: Vec<Written> = []
+    let dead: u64 = 0
+    for i in 0..w.changes.len() {
+        let step = try p.apply_one(w, w.changes[i], mut pending, mut batch, mut undo, mut dead)
+        match step {
+            .Ok(done) => out.push(done.clone())
+            .Err(fault) => {
+                p.counter = counter
+                while undo.len() > 0 {
+                    let (key, old) = undo.pop() ?? break
+                    match move old {
+                        .Some(doc) => pending.docs.insert(key, doc)
+                        .None => { let _ = pending.docs.remove(key) }
+                    }
+                }
+                fail Fault { operation: .Some(i), ..fault.clone() }
+            }
+        }
+    }
+    pending.batch.append_batch(batch)
+    p.dead_bytes += dead
+    out
+}
+
+priv fn failed_guard() -> Fault {
+    Fault { status: 412, code: "precondition_failed", message: "Das Dokument hat inzwischen einen anderen Stand." }
+}
+
+priv fn Part.apply_one(
+    mut p: Part, w: Write, change: Change, mut pending: Pending, mut batch: kv.WriteBatch,
+    mut undo: Vec<(Vec<u8>, Option<Option<Stored>>)>, mut dead: u64,
+) -> Written needs { std.sys.Fs } fails { Fault } {
+    let key = doc_key(w.collection.id, w.pk, change.id)
+    let earlier = pending.docs.get_cloned(key)
+    let current: Option<Stored> = match earlier {
+        .Some(doc) => doc.clone()
+        .None => p.load(key)?
+    }
+    if current is .None {
+        if change.action is .Delete | .Replace { fail no_document() }
+    }
+    let allowed = match (change.guard, current) {
+        (.Always, _) => true
+        (.Exists, _) => current is .Some(_)
+        (.Absent, _) => current is .None
+        (.Etag(tags), .Some(doc)) => tags.contains(doc.etag)
+        (.Etag(_), .None) => false
+    }
+    if !allowed { fail failed_guard() }
+    if change.action == .Create && current is .Some(_) {
+        fail Fault { status: 409, code: "document_exists", message: "Unter diesem Partition Key gibt es schon ein Dokument mit dieser ID." }
+    }
+
+    p.counter += 1
+    let etag = p.counter
+    let old: Vec<Vec<u8>> = []
+    if current is .Some(doc) {
+        old = index_entries(doc.text, w.collection, w.pk, change.id)
+        if doc.text.len() + 8 >= BLOB_BYTES { dead += doc.text.len() }
+    }
+    let next: Option<Stored> = .None
+    match change.doc {
+        .Some(doc) => {
+            batch.put(key, encode_stored(etag, doc.text).view_of())
+            replace_entries(mut batch, old, doc.entries)
+            next = .Some(Stored { etag, text: doc.text.clone() })
+        }
+        .None => {
+            batch.delete(key)
+            replace_entries(mut batch, old, [])
+        }
+    }
+    undo.push((key.clone(), earlier))
+    let created = current is .None
+    pending.docs.insert(key, next)
+    Written { id: change.id.clone(), etag, created }
+}
+
+/// Beide Listen sind sortiert. Geschrieben wird nur, was sich unterscheidet.
+priv fn replace_entries(mut batch: kv.WriteBatch, old: [Vec<u8>], new: [Vec<u8>]) {
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < old.len() || j < new.len() {
+        let order: Ordering = if i == old.len() { .Greater } else if j == new.len() { .Less } else { std.bytes.cmp(old[i], new[j]) }
+        match order {
+            .Less => { batch.delete(old[i]); i += 1 }
+            .Greater => { batch.put(new[j], b""); j += 1 }
+            .Equal => { i += 1; j += 1 }
+        }
+    }
+}
+
+pub struct Hit {
+    pub text: str
+    /// Nur beim Sortieren gefüllt.
+    pub sort_key: Vec<u8>
+}
+
+/// Ergebnis eines Leseschritts. `next` fehlt, wenn der Bereich zu Ende ist.
+pub struct Step.Page {
+    pub hits: Vec<Hit> = []
+    pub next: Option<Vec<u8>> = .None
+    pub keys_read: u64 = 0
+    pub docs_read: u64 = 0
+}
+
+/// Der Treffer zu einem gespeicherten Wert, wenn er zur Abfrage passt.
+priv fn examine(q: Query, c: Collection, plan: Plan, key: [u8], doc_tail: [u8], raw: [u8]) -> Option<Hit> fails { Fault } {
+    let doc = decode_stored(raw)?
+    let sort_key: Vec<u8> = []
+    if q.filters.len() > 0 || q.order is .Some(_) {
+        let v = std.json.Value.parse(doc.text) catch { _ => fail storage_fault(.Corrupt) }
+        if !q.matches(v) || !plan.is_first_entry(c, v, key) { return .None }
+        if q.order is .Some(o) { sort_key = o.key(v, doc_tail) }
+    }
+    .Some(Hit { text: with_etag(doc.text, doc.etag), sort_key })
+}
+
+/// Liest ab `from` und hört nach `room` Treffern oder einer festen Menge Arbeit auf, damit Schreiber
+/// zwischendurch an die Partition kommen.
+pub fn Part.read(mut p: Part, q: Query, c: Collection, plan: Plan, from: [u8], room: u64) -> Step.Page
+    needs { std.sys.Fs } fails { Fault }
+{
+    let page = Step.Page {}
+    if !(std.bytes.cmp(from, plan.to) is .Less) || p.dropped.contains(c.id) { return page }
+    if plan.index is .None {
+        let bytes: u64 = 0
+        let broken: Option<Fault> = .None
+        try {
+            let _ = p.db.scan_each_while(.Some(from), .Some(plan.to.view_of())) { key, raw =>
+                page.keys_read += 1
+                page.docs_read += 1
+                match (try examine(q, c, plan, key, key[5..], raw)) {
+                    .Ok(.Some(hit)) => {
+                        bytes += hit.text.len()
+                        page.hits.push(hit.clone())
+                    }
+                    .Ok(.None) => {}
+                    .Err(fault) => broken = .Some(fault.clone())
+                }
+                let full = page.hits.len() >= room || bytes >= PAGE_BYTES || page.docs_read >= STEP_DOCS || broken is .Some(_)
+                if full { page.next = .Some(after_key(key)) }
+                !full
+            }?
+        } catch { e => fail storage_fault(e) }
+        if broken is .Some(fault) { fail fault.clone() }
+        return page
+    }
+
+    let keys: Vec<Vec<u8>> = []
+    try {
+        let _ = p.db.scan_each_while(.Some(from), .Some(plan.to.view_of())) { key, _ =>
+            page.keys_read += 1
+            let tail = index_key_tail(key) ?? 0
+            if std.bytes.starts_with(key[tail..], plan.tail) { keys.push(key.to_vec()) }
+            // Fremde Partition Keys kosten nur den Schlüssel, deshalb die höhere Grenze.
+            let full = keys.len() >= STEP_KEYS || page.keys_read >= STEP_KEYS * 64
+            if full { page.next = .Some(after_key(key)) }
+            !full
+        }?
+    } catch { e => fail storage_fault(e) }
+
+    let raw = std.bytes.Bytes.new()
+    let bytes: u64 = 0
+    for key in keys {
+        let .Some(doc_at) = doc_key_of_index(key) else { fail storage_fault(.Corrupt) }
+        raw.clear()
+        let found = p.db.get_into(doc_at, mut raw) catch { e => fail storage_fault(e) }
+        if !found { fail storage_fault(.Corrupt) }
+        page.docs_read += 1
+        if examine(q, c, plan, key, doc_at.view_of()[5..], raw.view_of())? is .Some(hit) {
+            bytes += hit.text.len()
+            page.hits.push(hit.clone())
+        }
+        if page.hits.len() >= room || bytes >= PAGE_BYTES {
+            page.next = .Some(after_key(key))
+            break
+        }
+    }
+    page
+}
+
+/// Weist ab jetzt Änderungen an der Collection ab.
+pub fn Part.drop_collection(mut p: Part, id: u32) { p.dropped.push(id) }
+
+/// Löscht einen Teil der Daten einer Collection. Liefert `true`, solange etwas übrig ist.
+pub fn Part.purge(mut p: Part, id: u32) -> bool needs { std.sys.Fs } fails { kv.Error } {
+    let batch = kv.WriteBatch.new()
+    let dead: u64 = 0
+    for tag in [TAG_DOC, TAG_INDEX] {
+        let prefix = collection_prefix(tag, id)
+        let _ = p.db.scan_prefix_each_while(prefix.view_of()) { key, raw =>
+            batch.delete(key)
+            if raw.len() >= BLOB_BYTES { dead += raw.len() }
+            batch.len() < 2000
+        }?
+        if batch.len() >= 2000 { break }
+    }
+    if batch.is_empty() { return false }
+    p.db.write_batch_with(batch, .Async)?
+    p.dead_bytes += dead
+    true
+}
+
+/// Macht alles bisher Geschriebene dauerhaft, auch was ohne Sync geschrieben wurde.
+pub fn Part.sync(mut p: Part) needs { std.sys.Fs } fails { kv.Error } {
+    let n = std.bytes.Bytes.new()
+    n.push_u64_be(p.counter)
+    let batch = kv.WriteBatch.new()
+    batch.put(COUNTER_KEY, n.view_of())
+    p.db.write_batch_with(batch, .Stable)?
+}
+
+/// Räumt überschriebene große Dokumente weg, sobald sich mindestens `min_dead` Bytes angesammelt haben.
+pub fn Part.reclaim(mut p: Part, min_dead: u64) -> u64 needs { std.sys.Fs } fails { kv.Error } {
+    if p.dead_bytes < min_dead { return 0 }
+    // Der Speicher erkennt erst nach dem Zusammenführen, dass alte Werte niemand mehr braucht.
+    p.db.compact()?
+    p.dead_bytes = 0
+    p.db.blob_gc(30)?
+}

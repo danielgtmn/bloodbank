@@ -1,0 +1,241 @@
+namespace bloodbank
+
+priv fn filter(op: str, value: str, path: str = "x") -> str { "{\"path\":\"$path\",\"op\":\"$op\",\"value\":$value}" }
+
+priv fn test_collection(exclude: Vec<str> = []) -> Collection fails { Fault } {
+    Collection.new(1, CollectionInfo { name: "c", partition_key: "pk", exclude: exclude.clone() })?
+}
+
+priv fn hits(op: str, value: str, doc: str, path: str = "x") -> bool fails { Fault } {
+    let q = Query.parse(parse_json("{\"filter\":[${filter(op, value, path)}]}")?, test_collection()?)?
+    q.matches(parse_json(doc)?)
+}
+
+test "Vergleiche gelten nur zwischen Werten derselben Art" {
+    assert hits("=", "1", r#"{"x":1.0}"#)?
+    assert hits("=", "0", r#"{"x":-0.0}"#)?
+    assert !hits("=", "1", r#"{"x":"1"}"#)?
+    assert !hits("<", "5", r#"{"x":"1"}"#)?
+    assert !hits(">", "0", r#"{"x":true}"#)?
+    assert hits("=", "null", r#"{"x":null}"#)?
+    assert !hits("=", "null", r#"{"y":1}"#)?
+    assert hits("<", "\"b\"", r#"{"x":"a"}"#)? && !hits("<", "\"b\"", r#"{"x":"b"}"#)?
+    assert hits(">=", "\"b\"", r#"{"x":"b"}"#)?
+}
+
+test "Ungleich braucht einen Wert, contains einen Text" {
+    assert hits("!=", "1", r#"{"x":2}"#)? && hits("!=", "1", r#"{"x":"1"}"#)?
+    assert !hits("!=", "1", r#"{"y":2}"#)? && !hits("!=", "1", r#"{"x":{"a":1}}"#)?
+    assert hits("contains", "\"ell\"", r#"{"x":"hello"}"#)? && !hits("contains", "\"1\"", r#"{"x":1}"#)?
+}
+
+test "Pfade in Objekte und Arrays" {
+    assert hits("=", "3", r#"{"a":{"b":3}}"#, "a.b")?
+    assert hits("=", "2", r#"{"t":[1,2]}"#, "t[]")? && !hits("=", "2", r#"{"t":[1,2]}"#, "t")?
+    assert hits("=", "2", r#"{"t":[{"n":1},{"n":2}]}"#, "t[].n")?
+    assert hits("=", "4", r#"{"t":[[1],[3,4]]}"#, "t[][]")?
+    assert !hits("!=", "2", r#"{"t":[1,2]}"#, "t[]")?
+    // Der Name enthält den Punkt selbst und ist deshalb nicht erreichbar.
+    assert !hits("=", "3", r#"{"a.b":3}"#, "a.b")?
+}
+
+test "Fehlerhafte Abfragen werden abgelehnt" {
+    let c = test_collection()?
+    let bad: Vec<str> = [
+        "[]", "{\"limit\":0}", "{\"limit\":1001}", "{\"limit\":1.5}", "{\"filters\":[]}", "{\"filter\":{}}",
+        "{\"filter\":[{\"path\":\"x\",\"op\":\"~\",\"value\":1}]}", "{\"filter\":[{\"path\":\"x\",\"op\":\"=\"}]}",
+        "{\"filter\":[{\"path\":\"\",\"op\":\"=\",\"value\":1}]}", "{\"filter\":[{\"path\":\"a..b\",\"op\":\"=\",\"value\":1}]}",
+        "{\"filter\":[{\"path\":\"a[0]\",\"op\":\"=\",\"value\":1}]}", "{\"filter\":[{\"path\":\"x\",\"op\":\"=\",\"value\":{}}]}",
+        "{\"filter\":[{\"path\":\"x\",\"op\":\"<\",\"value\":true}]}", "{\"filter\":[{\"path\":\"x\",\"op\":\"contains\",\"value\":1}]}",
+        "{\"order_by\":{\"path\":\"t[]\"}}", "{\"order_by\":{\"path\":\"x\",\"direction\":\"up\"}}",
+        "{\"partition_key\":7}", "{\"partition_key\":\"\"}", "{\"continuation\":\"???\"}", "{\"continuation\":\"AAAA\"}",
+    ]
+    for text in bad { assert (try Query.parse(parse_json(text)?, c)) is .Err(_) }
+}
+
+test "Doppelte Feldnamen und ungültige Dokumente werden abgelehnt" {
+    let c = test_collection()?
+    assert (try parse_json(r#"{"a":1,"a":2}"#)) is .Err(_)
+    assert (try parse_json(r#"{"l":[{"b":1,"c":2,"b":1}]}"#)) is .Err(_)
+    let bad: Vec<str> = [
+        "[]", "{}", r#"{"id":"1"}"#, r#"{"id":1,"pk":"p"}"#, r#"{"id":"","pk":"p"}"#, r#"{"id":"1","pk":7}"#,
+        r#"{"id":"1","pk":""}"#, r#"{"pk":"p"}"#,
+    ]
+    for text in bad { assert (try prepare(parse_json(text)?, c, .None)) is .Err(_) }
+    assert (try prepare(parse_json(r#"{"id":"1","pk":"p"}"#)?, c, .Some("2"))) is .Err(_)
+    assert prepare(parse_json(r#"{"pk":"p"}"#)?, c, .Some("2"))?.text == r#"{"id":"2","pk":"p"}"#
+}
+
+test "Der Plan nutzt den Index, wo es geht" {
+    let c = test_collection(["geheim", "a.b"])?
+    assert index_used(c, filter("=", "1"))? == "x"
+    assert index_used(c, "${filter(">", "1")},${filter("=", "\"a\"", "y")}")? == "y"
+    assert index_used(c, filter("!=", "1"))? == "" && index_used(c, filter("contains", "\"a\""))? == ""
+    assert index_used(c, filter("=", "1", "geheim"))? == "" && index_used(c, filter("=", "1", "geheim[].x"))? == ""
+    assert index_used(c, filter("=", "1", "geheimnis"))? == "geheimnis"
+    assert index_used(c, filter("=", "1", "a.b"))? == "" && index_used(c, filter("=", "1", "a.c"))? == "a.c"
+}
+
+priv fn index_used(c: Collection, filters: str) -> str fails { Fault } {
+    let q = Query.parse(parse_json("{\"filter\":[$filters]}")?, c)?
+    match q.plan(c).index { .Some(p) => p.text.clone(), .None => "" }
+}
+
+priv struct Rng { x: u64 }
+
+priv fn Rng.pick(mut r: Rng, n: u64) -> u64 {
+    r.x = r.x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    (r.x >> 33) % n
+}
+
+/// Werte, die sich an den Grenzen des Index drängen: gleiche Zahlen, Vorzeichen, gekürzte Texte.
+priv fn random_value(mut r: Rng) -> str {
+    match r.pick(12) {
+        0 => "null"
+        1 => "true"
+        2 => "false"
+        3 => "-${r.pick(3)}"
+        4 | 5 | 6 => "${r.pick(6)}"
+        7 => "${r.pick(4)}.5"
+        8 => "\"${std.text.repeat("x", 254 + r.pick(5))}\""
+        9 => "\"a\\u0000${r.pick(2)}\""
+        _ => "\"${std.text.repeat("b", r.pick(3))}\""
+    }
+}
+
+priv fn random_doc(mut r: Rng, id: u64, pk: u64) -> str {
+    let out = "{\"id\":\"$id\",\"pk\":\"p$pk\""
+    if r.pick(5) > 0 { out.push(",\"x\":${random_value(mut r)}") }
+    if r.pick(5) > 0 {
+        out.push(",\"o\":{\"y\":${random_value(mut r)}}")
+    }
+    let items = [random_value(mut r) for _ in 0..r.pick(5)]
+    out.push(",\"t\":[${std.text.join(items, ",")}]}")
+    out
+}
+
+priv fn random_query(mut r: Rng) -> str {
+    let filters: Vec<str> = []
+    for _ in 0..r.pick(4) {
+        let path = (["x", "x", "o.y", "t[]", "id", "pk"])[r.pick(6)].clone()
+        let value = random_value(mut r)
+        let ops: Vec<str> = if value.starts_with("\"") { ["=", "!=", "<", "<=", ">", ">=", "contains"] } else if value.starts_with("n") || value.starts_with("t") || value.starts_with("f") { ["=", "!="] } else { ["=", "!=", "<", "<=", ">", ">="] }
+        if path == "pk" { value = "\"p${r.pick(6)}\"" }
+        if path == "id" { value = "\"${r.pick(40)}\"" }
+        let op = if path == "pk" || path == "id" { "=" } else { ops[r.pick(ops.len())].clone() }
+        filters.push(filter(op, value, path))
+    }
+    let out = "\"filter\":[${std.text.join(filters, ",")}],"
+    if r.pick(2) == 0 { out.push("\"partition_key\":\"p${r.pick(6)}\",") }
+    if r.pick(2) == 0 {
+        let path = (["x", "o.y", "id"])[r.pick(3)].clone()
+        let dir = if r.pick(2) == 0 { "asc" } else { "desc" }
+        out.push("\"order_by\":{\"path\":\"$path\",\"direction\":\"$dir\"},")
+    }
+    out
+}
+
+/// Was ein vollständiger Durchlauf über `docs` liefert, als `Partition Key/ID`.
+priv fn expected(docs: Map<str, str>, c: Collection, body: str) -> Vec<str> fails { Fault } {
+    let q = Query.parse(parse_json("{$body\"limit\":1}")?, c)?
+    let want = text_field(parse_json("{$body\"limit\":1}")?, "partition_key")?
+    let rows: Vec<(Vec<u8>, str)> = []
+    for text in docs.values_view() {
+        let v = parse_json(text)?
+        let pk = text_field(v, "pk")? ?? ""
+        let id = text_field(v, "id")? ?? ""
+        if want is .Some(p) { if p != pk { continue } }
+        if !q.matches(v) { continue }
+        let key = match q.order { .Some(o) => o.key(v, doc_key(c.id, pk, id).view_of()[5..]), .None => [] }
+        rows.push((key, "$pk/$id"))
+    }
+    if q.order is .Some(o) {
+        rows.sort_by { a, b => if o.descending { std.bytes.cmp(b.0, a.0) } else { std.bytes.cmp(a.0, b.0) } }
+    }
+    [r.1.clone() for r in rows]
+}
+
+priv fn paged(e: Engine, body: str, limit: u64) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
+    let c = e.collection("c")?
+    let out: Vec<str> = []
+    let next: str = ""
+    for _ in 0..1000 {
+        let page = e.query(c, Query.parse(parse_json("{$body\"limit\":$limit$next}")?, c)?)?
+        for d in page.documents {
+            let v = parse_json(d)?
+            out.push("${text_field(v, "pk")? ?? ""}/${text_field(v, "id")? ?? ""}")
+        }
+        match page.continuation { .Some(t) => next = ",\"continuation\":\"$t\"", .None => return out }
+    }
+    fail bad_request("Das Blättern endet nicht.")
+}
+
+test "Jede Abfrage liefert über alle Seiten dasselbe wie ein vollständiger Durchlauf" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let e = Engine.open("/db", EngineOptions { partitions: .Some(3), durability: .Async })?
+        defer Engine.close(move e)
+        e.create_collection(CollectionInfo { name: "c", partition_key: "pk", exclude: if seed % 2 == 0 { [] } else { ["o"] } })?
+        let c = e.collection("c")?
+        let r = Rng { x: seed * 1_000_003 + 11 }
+        let docs: Map<str, str> = Map.new()
+        for round in 0..3 {
+            for _ in 0..120 {
+                let id = r.pick(40)
+                let pk = r.pick(6)
+                let key = "p$pk/$id"
+                let gone = r.pick(4) == 0
+                if gone && !docs.contains(key) { continue }
+                let doc: Option<Document> = .None
+                if gone { let _ = docs.remove(key) } else {
+                    let text = random_doc(mut r, id, pk)
+                    doc = .Some(prepare(parse_json(text)?, c, .None)?)
+                    docs.insert(key, text)
+                }
+                let _ = e.write(Write { collection: c.clone(), pk: "p$pk", changes: [Change { action: if gone { .Delete } else { .Upsert }, id: "$id", doc }] })?
+            }
+            // Ein Teil der Daten liegt danach in Tabellen, der Rest im Speicher.
+            if round < 2 { for i in 0..3 { e.lanes[i].part.with { mut p => p.db.flush()? } } }
+            for _ in 0..60 {
+                let body = random_query(mut r)
+                let want = expected(docs, c, body)?
+                let got = paged(e, body, 1 + r.pick(9))?
+                if !body.contains("order_by") {
+                    want.sort()
+                    got.sort()
+                }
+                std.test.assert_eq(body, std.text.join(got, " "), std.text.join(want, " "))
+            }
+        }
+    }
+}
+
+test "Viele Threads schreiben gleichzeitig, jede Änderung zählt genau einmal" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.with_prefix("bloodbank")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let e = Engine.open(dir.path(), EngineOptions { partitions: .Some(2), durability: .Async })?
+        defer Engine.close(move e)
+        e.create_collection(CollectionInfo { name: "c", partition_key: "pk" })?
+        let wins = std.sync.Atomic.new<u64>(0)
+        let failures = std.sync.Atomic.new<u64>(0)
+        std.tasks.par_for([i for i in 0..16]) { worker =>
+            for n in 0..50 {
+                // Alle konkurrieren um dieselben 50 IDs: genau einer darf jede anlegen.
+                match (try race_create(e, n, worker)) {
+                    .Ok(_) => { let _ = wins.fetch_add(1, .AcqRel) }
+                    .Err(f) => if f.status != 409 { let _ = failures.fetch_add(1, .AcqRel) }
+                }
+            }
+        }
+        assert wins.load(.Acquire) == 50
+        assert failures.load(.Acquire) == 0
+        assert paged(e, "", 7)?.len() == 50
+        for i in 0..2 { assert e.lanes[i].part.with({ mut p => p.done.len() }) == 0 }
+    }
+}
+
+priv fn race_create(e: Engine, n: u64, worker: u64) needs { std.sys.Fs } fails { Fault } {
+    let c = e.collection("c")?
+    let doc = prepare(parse_json("{\"id\":\"$n\",\"pk\":\"p${n % 5}\",\"worker\":$worker}")?, c, .None)?
+    let _ = e.write(Write { pk: doc.pk.clone(), changes: [Change { action: .Create, id: doc.id.clone(), doc: .Some(doc) }], collection: c })?
+}

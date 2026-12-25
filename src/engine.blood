@@ -1,0 +1,376 @@
+/// Die Datenbank: Collections, Partitionen und Abfragen darüber. Alle Funktionen dürfen von mehreren
+/// Threads gleichzeitig aufgerufen werden.
+///
+/// Reihenfolge der Sperren: `meta` vor `catalog`, `part` vor `queue`. Nie zwei Partitionen zugleich.
+namespace bloodbank
+
+pub const DEFAULT_PARTITIONS: u64 = 16
+pub const MAX_PARTITIONS: u64 = 1024
+priv const FORMAT: u64 = 1
+/// So viel darf eine sortierte Abfrage höchstens im Speicher halten.
+priv const SORT_BYTES: u64 = 67_108_864
+/// Ab so vielen überschriebenen Bytes räumt die Wartung eine Partition auf.
+pub const RECLAIM_BYTES: u64 = 67_108_864
+
+priv const META_LAYOUT: [u8; 1] = b"v"
+priv const META_NEXT_ID: [u8; 1] = b"n"
+priv const META_COLLECTION: u8 = 'C'
+priv const META_DROPPED: u8 = 'x'
+
+@derive(std.Json)
+priv struct Layout { format: u64, partitions: u64 }
+
+priv struct Queue { next: u64, jobs: Vec<Job> }
+
+/// Eine Partition und die Änderungen, die auf sie warten.
+priv struct Lane {
+    queue: std.sync.Mutex<Queue>
+    part: std.sync.Mutex<Part>
+}
+
+priv linear struct Meta {
+    priv db: kv.KvDb
+    priv next_id: u32
+    /// Gelöschte Collections, deren Daten noch weggeräumt werden müssen.
+    priv dropped: Vec<u32>
+}
+
+/// Nicht `linear`, weil Blood `linear struct` nicht zwischen Threads teilt. Gehört trotzdem mit
+/// [[Engine.close]] geschlossen; das erzwingen die Felder.
+pub struct Engine {
+    priv lanes: Vec<Lane>
+    priv meta: std.sync.Mutex<Meta>
+    priv catalog: std.sync.Mutex<std.SecureMap<str, Collection>>
+}
+
+pub struct EngineOptions {
+    /// `.None` übernimmt die Zahl aus dem Datenordner, bei einem neuen Ordner [[DEFAULT_PARTITIONS]].
+    pub partitions: Option<u64> = .None
+    pub durability: kv.Durability = .Stable
+}
+
+/// Warum sich ein Datenordner nicht öffnen lässt.
+pub struct OpenFault { pub message: str }
+
+priv fn open_fault(what: str, e: kv.Error) -> OpenFault {
+    OpenFault { message: if e == .Locked { "$what ist gerade von einem anderen Prozess geöffnet." } else { "$what lässt sich nicht öffnen ($e)." } }
+}
+
+priv fn id_key(tag: u8, id: u32) -> Vec<u8> { collection_prefix(tag, id).into_vec() }
+
+priv fn name_key(name: str) -> Vec<u8> {
+    let k = std.bytes.Bytes.new()
+    k.push_byte(META_COLLECTION)
+    k.push_str(name)
+    k.into_vec()
+}
+
+priv fn u32_of(raw: [u8]) -> u32 {
+    let n: u32 = 0
+    for i in 0..std.num.min(raw.len(), 4) { n = n << 8 | raw[i].to_u32() }
+    n
+}
+
+/// Liest den Aufbau des Datenordners oder legt ihn fest, bevor es Partitionen gibt.
+priv fn read_layout(mut db: kv.KvDb, wanted: Option<u64>) -> Layout needs { std.sys.Fs } fails { OpenFault, kv.Error } {
+    if db.get(META_LAYOUT)? is .Some(raw) {
+        let layout = try { std.json.decode<Layout>(std.bytes.to_str(raw)?)? } catch {
+            _ => fail OpenFault { message: "Die Angaben zum Datenordner sind beschädigt." }
+        }
+        if layout.format != FORMAT { fail OpenFault { message: "Der Datenordner hat Format ${layout.format}, diese Version kennt nur $FORMAT." } }
+        if wanted is .Some(n) {
+            if n != layout.partitions { fail OpenFault { message: "Der Datenordner hat ${layout.partitions} Partitionen. Die Zahl steht seit dem Anlegen fest." } }
+        }
+        return layout
+    }
+    let n = wanted ?? DEFAULT_PARTITIONS
+    if n == 0 || n > MAX_PARTITIONS { fail OpenFault { message: "Möglich sind 1 bis $MAX_PARTITIONS Partitionen." } }
+    let layout = Layout { format: FORMAT, partitions: n }
+    db.put(META_LAYOUT, std.bytes.of_str(std.json.encode(layout)))?
+    layout
+}
+
+priv fn close_lanes(move lanes: Vec<Lane>) needs { std.sys.Fs } {
+    Vec.drain_with<Lane>(move lanes) { move lane =>
+        let Lane { queue, part } = move lane
+        let _ = std.sync.Mutex.into_inner<Queue>(move queue)
+        Part.close(std.sync.Mutex.into_inner<Part>(move part))
+    }
+}
+
+pub fn Engine.open(dir: str, options: EngineOptions = EngineOptions {}) -> Engine
+    needs { std.sys.Fs, std.sys.Random } fails { OpenFault, std.sys.IoError }
+{
+    let hash_key = std.crypto.SipKey.random() catch { _ => fail OpenFault { message: "Das System liefert keine Zufallszahlen." } }
+    let meta_dir = std.path.join(dir, "meta")
+    std.sys.Fs.make_dir_all(meta_dir)?
+    let db = kv.KvDb.open(meta_dir) catch { e => fail open_fault("Der Datenordner", e) }
+    errdefer kv.KvDb.close_quiet(move db)
+    let catalog: std.SecureMap<str, Collection> = std.SecureMap.with_key(hash_key)
+    let dropped: Vec<u32> = []
+    let next_id: u32 = 1
+    let layout = try {
+        let layout = read_layout(mut db, options.partitions)?
+        if db.get(META_NEXT_ID)? is .Some(raw) { next_id = u32_of(raw) }
+        for entry in db.scan_prefix([META_COLLECTION])? {
+            let text = std.bytes.to_str(entry.value) ?? ""
+            let c = Collection.decode(text) catch { f => fail OpenFault { message: f.message.clone() } }
+            catalog.insert(c.name.clone(), c)
+        }
+        for entry in db.scan_prefix([META_DROPPED])? { dropped.push(u32_of(entry.key.view_of()[1..])) }
+        layout
+    } catch {
+        OpenFault { message } => fail OpenFault { message }
+        e => fail open_fault("Der Datenordner", e)
+    }
+    let lanes = Vec.new_linear<Lane>()
+    errdefer close_lanes(move lanes)
+    for i in 0..layout.partitions {
+        let part_dir = std.path.join(dir, "p$i")
+        std.sys.Fs.make_dir_all(part_dir)?
+        let part = Part.open(part_dir, options.durability, hash_key) catch { e => fail open_fault("Partition $i", e) }
+        lanes.push_linear(Lane {
+            queue: std.sync.Mutex.new<Queue>(Queue { next: 0, jobs: [] })
+            part: std.sync.Mutex.new<Part>(move part)
+        })
+    }
+    Engine {
+        lanes: move lanes
+        meta: std.sync.Mutex.new<Meta>(Meta { db: move db, next_id, dropped })
+        catalog: std.sync.Mutex.new<std.SecureMap<str, Collection>>(catalog)
+    }
+}
+
+pub fn Engine.close(move e: Engine) needs { std.sys.Fs } {
+    let Engine { lanes, meta, catalog } = move e
+    let _ = std.sync.Mutex.into_inner<std.SecureMap<str, Collection>>(move catalog)
+    close_lanes(move lanes)
+    let Meta { db, .. } = std.sync.Mutex.into_inner<Meta>(move meta)
+    kv.KvDb.close_quiet(move db)
+}
+
+pub fn Engine.partitions(e: Engine) -> u64 { e.lanes.len_linear() }
+
+// Collections
+
+pub fn Engine.collection(e: Engine, name: str) -> Collection fails { Fault } {
+    let found = e.catalog.with { mut m => m.get_cloned(name) }
+    match found { .Some(c) => c.clone(), .None => fail no_collection(name) }
+}
+
+pub fn Engine.collections(e: Engine) -> Vec<CollectionInfo> {
+    let all = e.catalog.with { mut m => [c.info() for c in m.values_view()] }
+    all.sort_by { a, b => a.name.cmp(b.name) }
+    all
+}
+
+pub fn Engine.create_collection(e: Engine, info: CollectionInfo) needs { std.sys.Fs } fails { Fault } {
+    e.meta.with { mut m =>
+        let c = Collection.new(m.next_id, info)?
+        if e.catalog.with({ mut all => all.contains(c.name) }) {
+            fail Fault { status: 409, code: "collection_exists", message: "Die Collection \"${c.name}\" gibt es schon." }
+        }
+        if m.next_id == std.u32.MAX { fail bad_request("Es können keine weiteren Collections angelegt werden.") }
+        let batch = kv.WriteBatch.new()
+        let next = std.bytes.Bytes.new()
+        next.push_u32_be(m.next_id + 1)
+        batch.put(META_NEXT_ID, next.view_of())
+        batch.put(name_key(c.name), std.bytes.of_str(c.encode()))
+        m.db.write_batch_with(batch, .Stable) catch { err => fail storage_fault(err) }
+        m.next_id += 1
+        e.catalog.with { mut all => all.insert(c.name.clone(), c.clone()) }
+    }
+}
+
+/// Danach ist die Collection sofort weg. Ihre Daten räumt [[Engine.maintain]] später ab.
+pub fn Engine.drop_collection(e: Engine, name: str) needs { std.sys.Fs } fails { Fault } {
+    let id = e.meta.with { mut m =>
+        let c = e.collection(name)?
+        let batch = kv.WriteBatch.new()
+        batch.delete(name_key(name))
+        batch.put(id_key(META_DROPPED, c.id), b"")
+        m.db.write_batch_with(batch, .Stable) catch { err => fail storage_fault(err) }
+        m.dropped.push(c.id)
+        e.catalog.with { mut all => { let _ = all.remove(name) } }
+        c.id
+    }
+    for i in 0..e.partitions() { e.lanes[i].part.with { mut p => p.drop_collection(id) } }
+}
+
+// Dokumente
+
+pub fn Engine.get(e: Engine, collection: str, pk: str, id: str) -> Stored needs { std.sys.Fs } fails { Fault } {
+    let c = e.collection(collection)?
+    let found = e.lanes[partition_of(pk, e.partitions())].part.with { mut p => p.get(c.id, pk, id)? }
+    match found { .Some(doc) => doc.clone(), .None => fail no_document() }
+}
+
+/// Schreibt und kehrt erst zurück, wenn die Änderung so dauerhaft ist wie eingestellt.
+///
+/// Wer die Partition bekommt, schreibt alles mit, was sich inzwischen angestellt hat. Unter Last teilen
+/// sich so viele Anfragen einen Sync, und niemand wartet länger als auf zwei davon.
+pub fn Engine.write(e: Engine, move w: Write) -> Vec<Written> needs { std.sys.Fs } fails { Fault } {
+    e.lanes[partition_of(w.pk, e.partitions())].write(move w)?
+}
+
+priv fn Lane.write(lane: Lane, move w: Write) -> Vec<Written> needs { std.sys.Fs } fails { Fault } {
+    let ticket = lane.enqueue(move w)
+    let result = lane.part.with { mut p =>
+        let ready = p.take_result(ticket)
+        if ready is .None {
+            p.commit(lane.queue.with { mut q => std.mem.take(mut q.jobs) })
+            ready = p.take_result(ticket)
+        }
+        ready
+    }
+    match move result {
+        .Some(.Ok(written)) => written
+        .Some(.Err(fault)) => fail fault
+        .None => fail storage_fault(.Usage)
+    }
+}
+
+priv fn Lane.enqueue(lane: Lane, move w: Write) -> u64 {
+    lane.queue.with { mut q =>
+        q.next += 1
+        q.jobs.push(Job { ticket: q.next, write: move w })
+        q.next
+    }
+}
+
+// Abfragen
+
+pub struct QueryResult {
+    /// Fertige JSON-Texte.
+    pub documents: Vec<str> = []
+    pub continuation: Option<str> = .None
+    pub index: Option<str> = .None
+    pub keys_read: u64 = 0
+    pub docs_read: u64 = 0
+}
+
+pub fn Engine.query(e: Engine, c: Collection, q: Query) -> QueryResult needs { std.sys.Fs } fails { Fault } {
+    let plan = q.plan(c)
+    let count = e.partitions()
+    let (first, end) = match q.pk {
+        .Some(pk) => { let i = partition_of(pk, count); (i, i + 1) }
+        .None => (0u64, count)
+    }
+    let out = QueryResult { index: if plan.index is .Some(p) { .Some(p.text.clone()) } else { .None } }
+    if q.order is .Some(o) {
+        e.query_sorted(c, q, o, plan, first, end, mut out)?
+        return out
+    }
+    let at = first
+    let from = plan.from.clone()
+    if q.start is .Some(s) {
+        if s.partition < first || s.partition >= end { fail bad_request("\"continuation\" ist ungültig.") }
+        at = s.partition
+        // Nie vor den eigenen Bereich, egal was im Token steht.
+        if std.bytes.cmp(s.key, from) is .Greater { from = s.key.clone() }
+    }
+    let bytes: u64 = 0
+    while at < end {
+        let page = e.lanes[at].part.with { mut p => p.read(q, c, plan, from, q.limit - out.documents.len())? }
+        out.keys_read += page.keys_read
+        out.docs_read += page.docs_read
+        for hit in page.hits {
+            bytes += hit.text.len()
+            out.documents.push(hit.text.clone())
+        }
+        let next: Option<Position> = match page.next {
+            .Some(key) => .Some(Position { partition: at, key: key.clone() })
+            .None => if at + 1 < end { .Some(Position { partition: at + 1, key: plan.from.clone() }) } else { .None }
+        }
+        let .Some(pos) = next else { break }
+        if out.documents.len() >= q.limit || bytes >= PAGE_BYTES {
+            out.continuation = .Some(pos.encode(q.fingerprint))
+            break
+        }
+        at = pos.partition
+        from = pos.key.clone()
+    }
+    out
+}
+
+/// Behält während des Durchlaufs nur, was auf die Seite passt. Jede Seite liest alle Kandidaten neu.
+priv fn Engine.query_sorted(e: Engine, c: Collection, q: Query, o: Order, plan: Plan, first: u64, end: u64, mut out: QueryResult)
+    needs { std.sys.Fs } fails { Fault }
+{
+    let best: Vec<Hit> = []
+    let bytes: u64 = 0
+    // Einer mehr als die Seite, um zu wissen, ob noch etwas folgt.
+    let keep = q.limit + 1
+    for at in first..end {
+        let from = plan.from.clone()
+        loop {
+            let page = e.lanes[at].part.with { mut p => p.read(q, c, plan, from, std.u64.MAX)? }
+            out.keys_read += page.keys_read
+            out.docs_read += page.docs_read
+            for hit in page.hits {
+                if q.start is .Some(s) {
+                    if !(o.cmp(s.key, hit.sort_key) is .Less) { continue }
+                }
+                bytes += hit.text.len()
+                best.push(hit.clone())
+            }
+            if best.len() >= keep * 2 || bytes > SORT_BYTES {
+                bytes = keep_first(mut best, o, keep)
+                if bytes > SORT_BYTES {
+                    fail bad_request("Das Sortieren braucht zu viel Speicher. Grenze die Abfrage ein oder setze \"limit\" herunter.")
+                }
+            }
+            match page.next { .Some(key) => from = key.clone(), .None => break }
+        }
+    }
+    let _ = keep_first(mut best, o, keep)
+    let sent: u64 = 0
+    let last: Vec<u8> = []
+    for hit in best {
+        if out.documents.len() >= q.limit || sent >= PAGE_BYTES {
+            out.continuation = .Some(Position { partition: 0, key: last }.encode(q.fingerprint))
+            return
+        }
+        sent += hit.text.len()
+        last = hit.sort_key.clone()
+        out.documents.push(hit.text.clone())
+    }
+}
+
+priv fn Order.cmp(o: Order, a: [u8], b: [u8]) -> Ordering {
+    if o.descending { std.bytes.cmp(b, a) } else { std.bytes.cmp(a, b) }
+}
+
+/// Sortiert, behält die ersten `keep` und liefert deren Größe.
+priv fn keep_first(mut hits: Vec<Hit>, o: Order, keep: u64) -> u64 {
+    hits.sort_by { a, b => o.cmp(a.sort_key, b.sort_key) }
+    if hits.len() > keep { hits.truncate(keep) }
+    let bytes: u64 = 0
+    for h in hits { bytes += h.text.len() }
+    bytes
+}
+
+// Wartung
+
+/// Räumt Daten gelöschter Collections und überschriebene Dokumente weg. Gibt jede Partition nach
+/// kurzer Arbeit wieder frei und bricht ab, sobald `stop` gesetzt ist; der Rest folgt beim nächsten Mal.
+pub fn Engine.maintain(e: Engine, stop: std.sync.WaitFlag, reclaim_bytes: u64 = RECLAIM_BYTES) needs { std.sys.Fs } fails { kv.Error } {
+    let dropped = e.meta.with { mut m => m.dropped.clone() }
+    for id in dropped {
+        for i in 0..e.partitions() {
+            while e.lanes[i].part.with({ mut p => p.purge(id)? }) { if stop.is_set() { return } }
+            // Erst danach darf der Vermerk weg, sonst blieben nach einem Absturz Reste liegen.
+            e.lanes[i].part.with { mut p => p.sync()? }
+        }
+        e.meta.with { mut m =>
+            let batch = kv.WriteBatch.new()
+            batch.delete(id_key(META_DROPPED, id))
+            m.db.write_batch_with(batch, .Stable)?
+            m.dropped.retain { x => x != id }
+        }
+    }
+    for i in 0..e.partitions() {
+        if stop.is_set() { return }
+        let _ = e.lanes[i].part.with { mut p => p.reclaim(reclaim_bytes)? }
+    }
+}

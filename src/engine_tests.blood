@@ -1,0 +1,226 @@
+/// Prüft die Engine auf einem Dateisystem im Speicher. Ein Neustart ist Schließen und Öffnen.
+namespace bloodbank
+
+priv fn info(name: str, pk: str, exclude: Vec<str> = []) -> CollectionInfo {
+    CollectionInfo { name: name.clone(), partition_key: pk.clone(), exclude: exclude.clone() }
+}
+
+priv fn change(e: Engine, coll: str, action: Action, text: str, guard: Guard = .Always) -> Written
+    needs { std.sys.Fs } fails { Fault }
+{
+    let c = e.collection(coll)?
+    let doc = prepare(parse_json(text)?, c, .None)?
+    let pk = doc.pk.clone()
+    let id = doc.id.clone()
+    let out = e.write(Write { collection: c, pk, changes: [Change { action, id, doc: .Some(doc), guard: guard.clone() }] })?
+    out[0].clone()
+}
+
+priv fn delete(e: Engine, coll: str, pk: str, id: str, guard: Guard = .Always) needs { std.sys.Fs } fails { Fault } {
+    let c = e.collection(coll)?
+    let _ = e.write(Write { collection: c, pk: pk.clone(), changes: [Change { action: .Delete, id: id.clone(), doc: .None, guard: guard.clone() }] })?
+}
+
+priv fn run(e: Engine, coll: str, text: str) -> QueryResult needs { std.sys.Fs } fails { Fault } {
+    let c = e.collection(coll)?
+    let q = Query.parse(parse_json(text)?, c)?
+    e.query(c, q)?
+}
+
+/// Fügt `continuation` an und liest bis zum Ende. Liefert die IDs in der gelieferten Reihenfolge.
+priv fn all_ids(e: Engine, coll: str, body: str, limit: u64) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
+    let ids: Vec<str> = []
+    let next: str = ""
+    for _ in 0..10_000 {
+        let page = run(e, coll, "{$body\"limit\":$limit$next}")?
+        assert page.documents.len() <= limit
+        for d in page.documents { ids.push(id_of(d)) }
+        match page.continuation {
+            .Some(token) => next = ",\"continuation\":\"$token\""
+            .None => return ids
+        }
+    }
+    fail bad_request("Das Blättern endet nicht.")
+}
+
+priv fn id_of(text: str) -> str {
+    let v = std.json.Value.parse(text) ?? std.json.Value.Null
+    match v.get_view("id") { .Some(id) => id.as_str() ?? "", .None => "" }
+}
+
+priv fn status_of_write(r: Result<Written, Fault>) -> u64 {
+    match r { .Ok(w) => if w.created { 201 } else { 200 }, .Err(f) => f.status.to_u64() }
+}
+
+test "Anlegen, lesen, ändern, löschen, auch nach einem Neustart" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let last: u64 = 0
+        {
+            let e = Engine.open("/db", EngineOptions { partitions: .Some(4) })?
+            defer Engine.close(move e)
+            e.create_collection(info("kunden", "stadt"))?
+            let a = change(e, "kunden", .Create, r#"{"id":"1","stadt":"Köln","name":"Ada","_etag":"99"}"#)?
+            assert a.created
+            assert e.get("kunden", "Köln", "1")?.text == r#"{"id":"1","stadt":"Köln","name":"Ada"}"#
+            let b = change(e, "kunden", .Upsert, r#"{"id":"1","stadt":"Köln","name":"Eva"}"#)?
+            assert !b.created && b.etag > a.etag
+            last = b.etag
+        }
+
+        let e2 = Engine.open("/db")?
+        defer Engine.close(move e2)
+        assert e2.partitions() == 4
+        assert e2.collections() == [info("kunden", "stadt")]
+        let again = e2.get("kunden", "Köln", "1")?
+        assert again.etag == last && with_etag(again.text, again.etag).starts_with("{\"_etag\":\"$last\",\"id\"")
+        delete(e2, "kunden", "Köln", "1")?
+        assert (try e2.get("kunden", "Köln", "1")) is .Err(_)
+        // Der Zähler läuft über Löschen und Neuanlegen hinweg weiter.
+        let c = change(e2, "kunden", .Create, r#"{"id":"1","stadt":"Köln"}"#)?
+        assert c.etag > last + 1
+    }
+}
+
+test "Gleiche ID unter verschiedenen Partition Keys sind verschiedene Dokumente" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let e = Engine.open("/db", EngineOptions { partitions: .Some(2) })?
+        defer Engine.close(move e)
+        e.create_collection(info("c", "a.pk"))?
+        for i in 0..20 { let _ = change(e, "c", .Create, "{\"id\":\"x\",\"a\":{\"pk\":\"p$i\"},\"n\":$i}")? }
+        assert all_ids(e, "c", "", 3)?.len() == 20
+        assert run(e, "c", r#"{"partition_key":"p7"}"#)?.documents.len() == 1
+    }
+}
+
+test "ETag-Bedingungen" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let e = Engine.open("/db", EngineOptions { partitions: .Some(1) })?
+        defer Engine.close(move e)
+        e.create_collection(info("c", "pk"))?
+        let doc = r#"{"id":"1","pk":"p"}"#
+        assert status_of_write(try change(e, "c", .Upsert, doc, .Exists)) == 412
+        let a = change(e, "c", .Create, doc)?
+        assert status_of_write(try change(e, "c", .Create, doc)) == 409
+        assert status_of_write(try change(e, "c", .Upsert, doc, .Absent)) == 412
+        assert status_of_write(try change(e, "c", .Upsert, doc, .Etag([a.etag + 1]))) == 412
+        assert status_of_write(try change(e, "c", .Upsert, doc, .Etag([a.etag]))) == 200
+        // Derselbe ETag gilt nach der Änderung nicht mehr.
+        assert status_of_write(try change(e, "c", .Upsert, doc, .Etag([a.etag]))) == 412
+        assert (try delete(e, "c", "p", "1", .Etag([a.etag]))) is .Err(_)
+        delete(e, "c", "p", "1")?
+        assert status_of_write(try change(e, "c", .Replace, doc)) == 404
+        assert status_of_write(try change(e, "c", .Upsert, doc, .Etag([a.etag]))) == 412
+    }
+}
+
+test "Ein gescheiterter Batch ändert nichts, ein gelungener sieht seine eigenen Änderungen" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let e = Engine.open("/db", EngineOptions { partitions: .Some(1) })?
+        defer Engine.close(move e)
+        e.create_collection(info("c", "pk"))?
+        let _ = change(e, "c", .Create, r#"{"id":"alt","pk":"p","n":1}"#)?
+        let c = e.collection("c")?
+        let bad = try e.write(Write { collection: c.clone(), pk: "p", changes: [
+            Change { action: .Upsert, id: "alt", doc: .Some(one(c, "alt", 2)?) },
+            Change { action: .Create, id: "neu", doc: .Some(one(c, "neu", 2)?) },
+            Change { action: .Delete, id: "alt", doc: .None },
+            Change { action: .Create, id: "neu", doc: .Some(one(c, "neu", 3)?) },
+        ] })
+        assert bad is .Err(_)
+        if bad is .Err(f) { assert f.status == 409 && f.operation == .Some(3) }
+        assert all_ids(e, "c", r#""filter":[{"path":"n","op":"=","value":1}],"#, 10)? == ["alt"]
+        assert all_ids(e, "c", r#""filter":[{"path":"n","op":">=","value":2}],"#, 10)?.len() == 0
+
+        let good = e.write(Write { collection: c.clone(), pk: "p", changes: [
+            Change { action: .Create, id: "neu", doc: .Some(one(c, "neu", 5)?) },
+            Change { action: .Replace, id: "neu", doc: .Some(one(c, "neu", 6)?) },
+            Change { action: .Delete, id: "alt", doc: .None },
+        ] })?
+        assert good.len() == 3
+        assert all_ids(e, "c", r#""filter":[{"path":"n","op":">","value":0}],"#, 10)? == ["neu"]
+        assert run(e, "c", r#"{"filter":[{"path":"n","op":"=","value":5}]}"#)?.docs_read == 0
+    }
+}
+
+test "Gelöschte Collections sind sofort weg und werden auch nach einem Neustart aufgeräumt" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        {
+            let e = Engine.open("/db", EngineOptions { partitions: .Some(2) })?
+            defer Engine.close(move e)
+            e.create_collection(info("c", "pk"))?
+            e.create_collection(info("d", "pk"))?
+            for i in 0..50 {
+                let _ = change(e, "c", .Create, "{\"id\":\"$i\",\"pk\":\"p$i\"}")?
+                let _ = change(e, "d", .Create, "{\"id\":\"$i\",\"pk\":\"p$i\"}")?
+        }
+        // Wer die Collection noch kannte, darf nichts mehr hineinschreiben.
+        let stale = e.collection("c")?
+        e.drop_collection("c")?
+        let doc = prepare(parse_json(r#"{"id":"z","pk":"p"}"#)?, stale, .None)?
+        let late = try e.write(Write { collection: stale.clone(), pk: "p", changes: [Change { action: .Create, id: "z", doc: .Some(doc) }] })
+        assert late is .Err(_)
+        e.create_collection(info("c", "pk"))?
+        assert all_ids(e, "c", "", 100)?.len() == 0
+        }
+
+        let e2 = Engine.open("/db")?
+        defer Engine.close(move e2)
+        let stop = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move stop)
+        assert leftover(e2, 1)? > 0
+        e2.maintain(stop)?
+        assert leftover(e2, 1)? == 0
+        assert all_ids(e2, "d", "", 7)?.len() == 50
+        assert e2.meta.with({ mut m => m.dropped.len() }) == 0
+    }
+}
+
+priv fn one(c: Collection, id: str, n: u64) -> Document fails { Fault } {
+    prepare(parse_json("{\"id\":\"$id\",\"pk\":\"p\",\"n\":$n}")?, c, .None)?
+}
+
+priv fn leftover(e: Engine, id: u32) -> u64 needs { std.sys.Fs } fails { kv.Error } {
+    let n: u64 = 0
+    for i in 0..e.partitions() {
+        for tag in [TAG_DOC, TAG_INDEX] {
+            n += e.lanes[i].part.with { mut p => p.db.scan_prefix(collection_prefix(tag, id).view_of())?.len() }
+        }
+    }
+    n
+}
+
+test "Überschriebene große Dokumente werden weggeräumt, die aktuellen bleiben" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let e = Engine.open("/db", EngineOptions { partitions: .Some(1), durability: .Async })?
+        defer Engine.close(move e)
+        e.create_collection(info("c", "pk"))?
+        let fill = std.text.repeat("x", 50_000)
+        for round in 0..20 {
+            for i in 0..5 { let _ = change(e, "c", .Upsert, "{\"id\":\"$i\",\"pk\":\"p\",\"r\":$round,\"t\":\"$fill\"}")? }
+        }
+        let stop = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move stop)
+        e.lanes[0].part.with { mut p => p.db.flush()? }
+        let before = blob_bytes()?
+        e.maintain(stop, 1)?
+        let after = blob_bytes()?
+        assert after < before && after < 5 * 60_000
+        assert all_ids(e, "c", r#""filter":[{"path":"r","op":"=","value":19}],"#, 2)?.len() == 5
+    }
+}
+
+priv fn blob_bytes() -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n: u64 = 0
+    for f in std.sys.Fs.list("/db/p0")? {
+        if f.name.ends_with(".b2b") { n += std.sys.Fs.read("/db/p0/${f.name}")?.len() }
+    }
+    n
+}
+
+test "Partitionszahl steht nach dem Anlegen fest" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        Engine.close(Engine.open("/db", EngineOptions { partitions: .Some(3) })?)
+        let other = try { Engine.close(Engine.open("/db", EngineOptions { partitions: .Some(4) })?); false } catch { OpenFault { .. } => true, _ => ? }
+        assert other
+    }
+}

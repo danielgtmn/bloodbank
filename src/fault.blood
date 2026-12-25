@@ -1,0 +1,35 @@
+/// Der eine Fehler, den die Datenbank nach außen meldet.
+namespace bloodbank
+
+/// `status` ist der HTTP-Status, `code` bleibt für Programme stabil, `message` ist für Menschen.
+/// `operation` nennt bei einem Batch die Stelle, an der er gescheitert ist.
+@derive(Eq, Show)
+pub struct Fault {
+    pub status: u16
+    pub code: str
+    pub message: str
+    pub operation: Option<u64> = .None
+}
+
+pub fn bad_request(message: str) -> Fault { Fault { status: 400, code: "bad_request", message: message.clone() } }
+
+pub fn no_collection(name: str) -> Fault {
+    Fault { status: 404, code: "collection_not_found", message: "Die Collection \"$name\" gibt es nicht." }
+}
+
+pub fn no_document() -> Fault {
+    Fault { status: 404, code: "document_not_found", message: "Unter diesem Partition Key gibt es kein Dokument mit dieser ID." }
+}
+
+/// Fehler des Speichers. Nach `Poisoned` und `CommitUnknown` nimmt die Partition bis zum Neustart
+/// keine Änderungen mehr an, weil offen ist, was auf der Platte steht.
+pub fn storage_fault(e: kv.Error) -> Fault {
+    match e {
+        .Poisoned | .CommitUnknown => Fault {
+            status: 503
+            code: "partition_unavailable"
+            message: "Die Partition nimmt nach einem Schreibfehler bis zum Neustart keine Änderungen an ($e)."
+        }
+        _ => Fault { status: 500, code: "storage_error", message: "Der Speicher hat einen Fehler gemeldet ($e)." }
+    }
+}

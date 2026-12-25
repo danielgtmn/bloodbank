@@ -1,0 +1,51 @@
+namespace bloodbank
+
+pub const MAX_NAME_BYTES: u64 = 128
+
+/// Eine Collection. Partition Key und Ausnahmen stehen seit dem Anlegen fest, darum muss der Index
+/// nie neu aufgebaut werden.
+pub struct Collection {
+    /// Wird nie wiederverwendet: Reste einer gelöschten Collection können so nicht auftauchen.
+    pub id: u32
+    pub name: str
+    pub pk_path: Path
+    pub exclude: Vec<str>
+}
+
+/// Wie eine Collection gespeichert und über HTTP beschrieben wird.
+@derive(std.Json, Eq, Show)
+pub struct CollectionInfo {
+    pub name: str
+    pub partition_key: str
+    pub exclude: Vec<str> = []
+}
+
+@derive(std.Json)
+priv struct CollectionRecord { id: u32, info: CollectionInfo }
+
+pub fn Collection.info(c: Collection) -> CollectionInfo {
+    CollectionInfo { name: c.name.clone(), partition_key: c.pk_path.text.clone(), exclude: c.exclude.clone() }
+}
+
+/// Prüft die Angaben zu einer neuen Collection.
+pub fn Collection.new(id: u32, info: CollectionInfo) -> Collection fails { Fault } {
+    let name = info.name.clone()
+    if name.is_empty() || name.len() > MAX_NAME_BYTES { fail bad_request("Der Name muss 1 bis $MAX_NAME_BYTES Zeichen haben.") }
+    for b in std.bytes.of_str(name) {
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+        if !ok { fail bad_request("Der Name darf nur Buchstaben ohne Umlaute, Ziffern, \"-\" und \"_\" enthalten.") }
+    }
+    let pk_path = Path.parse(info.partition_key)?
+    if pk_path.has_items() { fail bad_request("Der Partition Key darf nicht in einem Array liegen.") }
+    for path in info.exclude { let _ = Path.parse(path)? }
+    Collection { id, name, pk_path, exclude: info.exclude.clone() }
+}
+
+pub fn Collection.encode(c: Collection) -> str { std.json.encode(CollectionRecord { id: c.id, info: c.info() }) }
+
+pub fn Collection.decode(text: str) -> Collection fails { Fault } {
+    let r = std.json.decode<CollectionRecord>(text) catch {
+        _ => fail Fault { status: 500, code: "storage_error", message: "Die Angaben zu einer Collection sind beschädigt." }
+    }
+    Collection.new(r.id, r.info)?
+}
