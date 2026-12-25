@@ -1,0 +1,5 @@
+.blood/
+/bbank
+/data/
+*.o
+.DS_Store
