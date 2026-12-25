@@ -209,7 +209,7 @@ pub fn Engine.get(e: Engine, collection: str, pk: str, id: str) -> Stored needs 
 /// Schreibt und kehrt erst zurück, wenn die Änderung so dauerhaft ist wie eingestellt.
 ///
 /// Wer die Partition bekommt, schreibt alles mit, was sich inzwischen angestellt hat. Unter Last teilen
-/// sich so viele Anfragen einen Sync, und niemand wartet länger als auf zwei davon.
+/// sich so viele Anfragen einen Sync.
 pub fn Engine.write(e: Engine, move w: Write) -> Vec<Written> needs { std.sys.Fs } fails { Fault } {
     e.lanes[partition_of(w.pk, e.partitions())].write(move w)?
 }

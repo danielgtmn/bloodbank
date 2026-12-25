@@ -3,3 +3,4 @@
 /data/
 *.o
 .DS_Store
+/.bench/
