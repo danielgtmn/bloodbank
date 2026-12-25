@@ -1,0 +1,572 @@
+/// A physical partition: one `KvDb` with documents, index and change counter.
+namespace bloodbank
+
+/// From this size on, `kv` keeps values in separate files, which [[Part.reclaim]] cleans up.
+priv const BLOB_BYTES: u64 = 1024
+/// A step reads at most this many keys before it releases the partition again.
+priv const STEP_KEYS: u64 = 256
+priv const STEP_DOCS: u64 = 1000
+/// A cleanup command removes at most this many keys or documents.
+priv const CLEAN_STEP: u64 = 1000
+/// A page ends as soon as its documents are this large.
+pub const PAGE_BYTES: u64 = 8_388_608
+
+@derive(Copy, Eq, Show)
+pub enum Action { Create, Upsert, Replace, Delete }
+
+/// A condition on the current state of a document.
+@derive(Eq, Show)
+pub enum Guard {
+    Always
+    Exists
+    Absent
+    Etag(Vec<u64>)
+}
+
+pub struct Change {
+    pub action: Action
+    pub id: str
+    /// Only missing for deletes.
+    pub doc: Option<Document>
+    pub guard: Guard = .Always
+}
+
+/// Changes within one partition key. Either all of them apply or none.
+pub struct Write {
+    pub collection: Collection
+    pub pk: str
+    pub changes: Vec<Change>
+    /// Milliseconds since 1970, for expiry.
+    pub now: u64
+}
+
+@derive(Eq, Show)
+pub struct Written {
+    pub id: str
+    pub etag: u64
+    pub created: bool
+}
+
+@derive(Eq, Show)
+pub struct Stored {
+    pub etag: u64
+    /// Milliseconds since 1970, 0 means never.
+    pub expires: u64
+    pub text: str
+}
+
+pub fn Stored.is_expired(d: Stored, now: u64) -> bool { d.expires != 0 && d.expires <= now }
+
+/// The last applied log entry.
+@derive(Copy, Eq, Show)
+pub struct Mark { pub index: u64 = 0, pub term: u64 = 0 }
+
+pub linear struct Part {
+    priv db: kv.KvDb
+    priv durability: kv.Durability
+    priv counter: u64
+    priv applied: Mark
+    /// Dropped collections. Writers that still knew them are turned away.
+    priv dropped: Vec<u32>
+    priv dead_bytes: u64
+    priv hash_key: std.crypto.SipKey
+}
+
+/// Documents already changed in the current group. `.None` means deleted.
+priv struct Pending {
+    docs: std.SecureMap<Vec<u8>, Option<Stored>>
+    batch: kv.WriteBatch
+}
+
+priv fn encode_stored(d: Stored) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(16 + d.text.len())
+    b.push_u64_be(d.etag)
+    b.push_u64_be(d.expires)
+    b.push_str(d.text)
+    b
+}
+
+priv fn decode_stored(raw: [u8]) -> Stored fails { Fault } {
+    if raw.len() < 16 { fail storage_fault(.Corrupt) }
+    let text = std.bytes.to_str(raw[16..]) catch { _ => fail storage_fault(.Corrupt) }
+    Stored { etag: u64_of(raw), expires: u64_of(raw[8..]), text }
+}
+
+pub fn Part.config(durability: kv.Durability) -> kv.Config { kv.Config { durability, blob_threshold: BLOB_BYTES } }
+
+pub fn Part.open(dir: str, durability: kv.Durability, hash_key: std.crypto.SipKey) -> Part
+    needs { std.sys.Fs } fails { kv.Error }
+{
+    let db = kv.KvDb.open_with(dir, Part.config(durability))?
+    errdefer kv.KvDb.close_quiet(move db)
+    let counter = match db.get(COUNTER_KEY)? { .Some(raw) => u64_of(raw), .None => 0 }
+    let applied = match db.get(APPLIED_KEY)? {
+        .Some(raw) => Mark { index: u64_of(raw), term: u64_of(raw.view_of()[8..]) }
+        .None => Mark {}
+    }
+    let dropped = [u32_of(entry.key.view_of()[1..]) for entry in db.scan_prefix([TAG_DROPPED])?]
+    Part { db: move db, durability, counter, applied, dropped, dead_bytes: 0, hash_key }
+}
+
+pub fn Part.close(move p: Part) needs { std.sys.Fs } {
+    let Part { db, .. } = move p
+    kv.KvDb.close_quiet(move db)
+}
+
+pub fn Part.applied(p: Part) -> Mark { p.applied }
+pub fn Part.counter(p: Part) -> u64 { p.counter }
+
+pub fn Part.get(mut p: Part, collection: u32, pk: str, id: str, now: u64) -> Option<Stored> needs { std.sys.Fs } fails { Fault } {
+    if p.dropped.contains(collection) { return .None }
+    let found = p.load(doc_key(collection, pk, id))?
+    if found is .Some(d) { if d.is_expired(now) { return .None } }
+    found
+}
+
+priv fn Part.load(mut p: Part, key: [u8]) -> Option<Stored> needs { std.sys.Fs } fails { Fault } {
+    let raw = std.bytes.Bytes.new()
+    let found = p.db.get_into(key, mut raw) catch { e => fail storage_fault(e) }
+    if found { .Some(decode_stored(raw.view_of())?) } else { .None }
+}
+
+/// Runs commands in order and writes them with a single sync if possible. A rejected command does not
+/// affect the others. If writing itself fails, it is unclear how much of it took effect.
+///
+/// In a cluster, `last` is the log entry of the last command; the first one is earlier accordingly.
+pub fn Part.execute(mut p: Part, commands: [Option<Command>], last: Option<Mark>) -> Vec<Result<Outcome, Fault>>
+    needs { std.sys.Fs } fails { kv.Error }
+{
+    let out: Vec<Result<Outcome, Fault>> = Vec.with_capacity(commands.len())
+    let pending = Pending { docs: std.SecureMap.with_key(p.hash_key), batch: kv.WriteBatch.new() }
+    let before = p.counter
+    for i in 0..commands.len() {
+        let mark: Option<Mark> = match last { .Some(m) => .Some(Mark { index: m.index - (commands.len() - 1 - i), term: m.term }), .None => .None }
+        match commands[i] {
+            .None => out.push(.Ok(.Done))
+            .Some(.Write(w)) => out.push(match move (try p.apply(w, mut pending)) { .Ok(all) => .Ok(.Written(all)), .Err(f) => .Err(f) })
+            .Some(other) => {
+                // These commands read the data themselves, so everything before them must be written.
+                p.flush_group(mut pending, .None, before)?
+                before = p.counter
+                let batch = kv.WriteBatch.new()
+                out.push(try p.special(other, mut batch))
+                p.write(mut batch, mark, before)?
+                before = p.counter
+            }
+        }
+    }
+    p.flush_group(mut pending, last, before)?
+    out
+}
+
+priv fn Part.flush_group(mut p: Part, mut pending: Pending, mark: Option<Mark>, before: u64) needs { std.sys.Fs } fails { kv.Error } {
+    let batch = std.mem.replace(mut pending.batch, kv.WriteBatch.new())
+    pending.docs = std.SecureMap.with_key(p.hash_key)
+    p.write(mut batch, mark, before)?
+}
+
+/// Writes `batch` together with counter and mark. If that fails, the counter is `before` again.
+priv fn Part.write(mut p: Part, mut batch: kv.WriteBatch, mark: Option<Mark>, before: u64) needs { std.sys.Fs } fails { kv.Error } {
+    if p.counter != before { batch.put(COUNTER_KEY, u64_bytes(p.counter)) }
+    if mark is .Some(m) {
+        let b = std.bytes.Bytes.new()
+        b.push_u64_be(m.index)
+        b.push_u64_be(m.term)
+        batch.put(APPLIED_KEY, b.view_of())
+    }
+    if batch.is_empty() { return }
+    p.db.write_batch_with(batch, p.durability) catch { e => {
+        p.counter = before
+        fail e
+    } }
+    if mark is .Some(m) { p.applied = m }
+}
+
+priv fn Part.special(mut p: Part, c: Command, mut batch: kv.WriteBatch) -> Outcome needs { std.sys.Fs } fails { Fault } {
+    match c {
+        .Write(_) => .Done
+        .Expire { collection, now } => p.expire(collection, now, mut batch)?
+        .Purge { id } => .More(p.purge(id, mut batch) catch { e => fail storage_fault(e) })
+        .Create(info) => {
+            let next = match (p.db.get(NEXT_ID_KEY) catch { e => fail storage_fault(e) }) { .Some(raw) => u32_of(raw), .None => 1u32 }
+            let made = Collection.new(next, info)?
+            if p.db.contains(name_key(made.name)) catch { e => fail storage_fault(e) } {
+                fail Fault { status: 409, code: "collection_exists", message: "The collection \"${made.name}\" already exists." }
+            }
+            if next == std.u32.MAX { fail bad_request("No more collections can be created.") }
+            let after = std.bytes.Bytes.new()
+            after.push_u32_be(next + 1)
+            batch.put(NEXT_ID_KEY, after.view_of())
+            batch.put(name_key(made.name), std.bytes.of_str(made.encode()))
+            .Created
+        }
+        .Drop { name } => {
+            let .Some(raw) = (p.db.get(name_key(name)) catch { e => fail storage_fault(e) }) else { fail no_collection(name) }
+            let made = Collection.decode(std.bytes.to_str(raw) ?? "")?
+            batch.delete(name_key(name))
+            batch.put(collection_prefix(TAG_UNCLEAN, made.id).view_of(), b"")
+            .Dropped { id: made.id }
+        }
+        .Forget { id } => {
+            batch.delete(collection_prefix(TAG_UNCLEAN, id).view_of())
+            .Done
+        }
+    }
+}
+
+/// All collections. Only in the partition that manages them.
+pub fn Part.collections(mut p: Part) -> Vec<Collection> needs { std.sys.Fs } fails { Fault } {
+    let found = p.db.scan_prefix([TAG_NAME]) catch { e => fail storage_fault(e) }
+    let out: Vec<Collection> = []
+    for entry in found { out.push(Collection.decode(std.bytes.to_str(entry.value) ?? "")?) }
+    out
+}
+
+/// Dropped collections whose data may still be in partitions.
+pub fn Part.unclean(mut p: Part) -> Vec<u32> needs { std.sys.Fs } fails { kv.Error } {
+    [u32_of(entry.key.view_of()[1..]) for entry in p.db.scan_prefix([TAG_UNCLEAN])?]
+}
+
+/// Validates a request and adds it to the group, or leaves the group unchanged.
+priv fn Part.apply(mut p: Part, w: Write, mut pending: Pending) -> Vec<Written> needs { std.sys.Fs } fails { Fault } {
+    if p.dropped.contains(w.collection.id) { fail no_collection(w.collection.name) }
+    let counter = p.counter
+    let batch = kv.WriteBatch.new()
+    let undo: Vec<(Vec<u8>, Option<Option<Stored>>)> = []
+    let out: Vec<Written> = []
+    let dead: u64 = 0
+    for i in 0..w.changes.len() {
+        let step = try p.apply_one(w, w.changes[i], mut pending, mut batch, mut undo, mut dead)
+        match step {
+            .Ok(done) => out.push(done.clone())
+            .Err(fault) => {
+                p.counter = counter
+                while undo.len() > 0 {
+                    let (key, old) = undo.pop() ?? break
+                    match move old {
+                        .Some(doc) => pending.docs.insert(key, doc)
+                        .None => { let _ = pending.docs.remove(key) }
+                    }
+                }
+                fail Fault { operation: .Some(i), ..fault.clone() }
+            }
+        }
+    }
+    pending.batch.append_batch(batch)
+    p.dead_bytes += dead
+    out
+}
+
+priv fn failed_guard() -> Fault {
+    Fault { status: 412, code: "precondition_failed", message: "The document has changed in the meantime." }
+}
+
+priv fn Part.apply_one(
+    mut p: Part, w: Write, change: Change, mut pending: Pending, mut batch: kv.WriteBatch,
+    mut undo: Vec<(Vec<u8>, Option<Option<Stored>>)>, mut dead: u64,
+) -> Written needs { std.sys.Fs } fails { Fault } {
+    let key = doc_key(w.collection.id, w.pk, change.id)
+    let earlier = pending.docs.get_cloned(key)
+    let old: Option<Stored> = match earlier {
+        .Some(doc) => doc.clone()
+        .None => p.load(key)?
+    }
+    // Expired means absent for all conditions. It still has to be cleaned up.
+    let current = old.clone()
+    if old is .Some(doc) { if doc.is_expired(w.now) { current = .None } }
+    if current is .None {
+        if change.action is .Delete | .Replace { fail no_document() }
+    }
+    let allowed = match (change.guard, current) {
+        (.Always, _) => true
+        (.Exists, _) => current is .Some(_)
+        (.Absent, _) => current is .None
+        (.Etag(tags), .Some(doc)) => tags.contains(doc.etag)
+        (.Etag(_), .None) => false
+    }
+    if !allowed { fail failed_guard() }
+    if change.action == .Create && current is .Some(_) {
+        fail Fault { status: 409, code: "document_exists", message: "There already is a document with this id under this partition key." }
+    }
+
+    p.counter += 1
+    let etag = p.counter
+    let tail = key.view_of()[5..]
+    let entries: Vec<Vec<u8>> = []
+    if old is .Some(doc) {
+        entries = index_entries(doc.text, w.collection, w.pk, change.id)
+        dead += unlink(mut batch, w.collection.id, doc, tail)
+    }
+    let next: Option<Stored> = .None
+    match change.doc {
+        .Some(doc) => {
+            let expires = if doc.ttl == 0 { 0 } else { w.now + doc.ttl * 1000 }
+            let made = Stored { etag, expires, text: doc.text.clone() }
+            batch.put(key, encode_stored(made).view_of())
+            replace_entries(mut batch, entries, doc.entries)
+            batch.put(numbered_key(TAG_FEED, w.collection.id, etag, b""), tail)
+            if expires != 0 { batch.put(numbered_key(TAG_EXPIRY, w.collection.id, expires, tail), b"") }
+            next = .Some(made)
+        }
+        .None => {
+            batch.delete(key)
+            replace_entries(mut batch, entries, [])
+        }
+    }
+    undo.push((key.clone(), earlier))
+    let created = current is .None
+    pending.docs.insert(key, next)
+    Written { id: change.id.clone(), etag, created }
+}
+
+/// Removes what refers to `doc` besides document and index. Returns how many bytes in large values
+/// nobody needs any more as a result.
+priv fn unlink(mut batch: kv.WriteBatch, collection: u32, doc: Stored, tail: [u8]) -> u64 {
+    batch.delete(numbered_key(TAG_FEED, collection, doc.etag, b""))
+    if doc.expires != 0 { batch.delete(numbered_key(TAG_EXPIRY, collection, doc.expires, tail)) }
+    if doc.text.len() + 16 >= BLOB_BYTES { doc.text.len() } else { 0 }
+}
+
+/// Both lists are sorted. Only differences are written.
+priv fn replace_entries(mut batch: kv.WriteBatch, old: [Vec<u8>], new: [Vec<u8>]) {
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < old.len() || j < new.len() {
+        let order: Ordering = if i == old.len() { .Greater } else if j == new.len() { .Less } else { std.bytes.cmp(old[i], new[j]) }
+        match order {
+            .Less => { batch.delete(old[i]); i += 1 }
+            .Greater => { batch.put(new[j], b""); j += 1 }
+            .Equal => { i += 1; j += 1 }
+        }
+    }
+}
+
+@derive(Eq, Show)
+pub struct Hit {
+    pub text: str
+    /// Only filled when sorting.
+    pub sort_key: Vec<u8> = []
+}
+
+/// Result of a read step. `next` is missing once the range is exhausted.
+@derive(Eq, Show)
+pub struct Step.Page {
+    pub hits: Vec<Hit> = []
+    pub next: Option<Vec<u8>> = .None
+    pub keys_read: u64 = 0
+    pub docs_read: u64 = 0
+}
+
+/// The hit for a stored value if it matches the query.
+priv fn examine(q: Query, c: Collection, plan: Plan, key: [u8], doc_tail: [u8], raw: [u8], now: u64) -> Option<Hit> fails { Fault } {
+    let doc = decode_stored(raw)?
+    if doc.is_expired(now) { return .None }
+    let sort_key: Vec<u8> = []
+    if q.filters.len() > 0 || q.order is .Some(_) {
+        let v = std.json.Value.parse(doc.text) catch { _ => fail storage_fault(.Corrupt) }
+        if !q.matches(v) || !plan.is_first_entry(c, v, key) { return .None }
+        if q.order is .Some(o) { sort_key = o.key(v, doc_tail) }
+    }
+    .Some(Hit { text: with_etag(doc.text, doc.etag), sort_key })
+}
+
+/// Reads from `from` and stops after `room` hits or a fixed amount of work, so that writers get to the
+/// partition in between.
+pub fn Part.read(mut p: Part, q: Query, c: Collection, plan: Plan, from: [u8], room: u64, now: u64) -> Step.Page
+    needs { std.sys.Fs } fails { Fault }
+{
+    let page = Step.Page {}
+    if !(std.bytes.cmp(from, plan.to) is .Less) || p.dropped.contains(c.id) { return page }
+    if plan.index is .None {
+        let bytes: u64 = 0
+        let broken: Option<Fault> = .None
+        try {
+            let _ = p.db.scan_each_while(.Some(from), .Some(plan.to.view_of())) { key, raw =>
+                page.keys_read += 1
+                page.docs_read += 1
+                match (try examine(q, c, plan, key, key[5..], raw, now)) {
+                    .Ok(.Some(hit)) => {
+                        bytes += hit.text.len()
+                        page.hits.push(hit.clone())
+                    }
+                    .Ok(.None) => {}
+                    .Err(fault) => broken = .Some(fault.clone())
+                }
+                let full = page.hits.len() >= room || bytes >= PAGE_BYTES || page.docs_read >= STEP_DOCS || broken is .Some(_)
+                if full { page.next = .Some(after_key(key)) }
+                !full
+            }?
+        } catch { e => fail storage_fault(e) }
+        if broken is .Some(fault) { fail fault.clone() }
+        return page
+    }
+
+    let keys: Vec<Vec<u8>> = []
+    try {
+        let _ = p.db.scan_each_while(.Some(from), .Some(plan.to.view_of())) { key, _ =>
+            page.keys_read += 1
+            let tail = index_key_tail(key) ?? 0
+            if std.bytes.starts_with(key[tail..], plan.tail) { keys.push(key.to_vec()) }
+            // Other partition keys only cost reading the key, hence the higher limit.
+            let full = keys.len() >= STEP_KEYS || page.keys_read >= STEP_KEYS * 64
+            if full { page.next = .Some(after_key(key)) }
+            !full
+        }?
+    } catch { e => fail storage_fault(e) }
+
+    let raw = std.bytes.Bytes.new()
+    let bytes: u64 = 0
+    for key in keys {
+        let .Some(doc_at) = doc_key_of_index(key) else { fail storage_fault(.Corrupt) }
+        raw.clear()
+        let found = p.db.get_into(doc_at, mut raw) catch { e => fail storage_fault(e) }
+        if !found { fail storage_fault(.Corrupt) }
+        page.docs_read += 1
+        if examine(q, c, plan, key, doc_at.view_of()[5..], raw.view_of(), now)? is .Some(hit) {
+            bytes += hit.text.len()
+            page.hits.push(hit.clone())
+        }
+        if page.hits.len() >= room || bytes >= PAGE_BYTES {
+            page.next = .Some(after_key(key))
+            break
+        }
+    }
+    page
+}
+
+/// Documents whose last change is after `after`, in the order of the changes. `next` is the counter to
+/// continue from.
+pub fn Part.changes(mut p: Part, collection: u32, after: u64, room: u64, now: u64) -> Step.Page needs { std.sys.Fs } fails { Fault } {
+    let page = Step.Page {}
+    if p.dropped.contains(collection) { return page }
+    let found: Vec<(u64, Vec<u8>)> = []
+    let from = numbered_key(TAG_FEED, collection, after.checked_add(1) ?? return page, b"")
+    let to = after_prefix(collection_prefix(TAG_FEED, collection).view_of())
+    let limit = std.num.min(room, STEP_DOCS)
+    try {
+        let _ = p.db.scan_each_while(.Some(from.view_of()), .Some(to.view_of())) { key, tail =>
+            found.push((u64_of(key[5..]), tail.to_vec()))
+            found.len() < limit
+        }?
+    } catch { e => fail storage_fault(e) }
+    let bytes: u64 = 0
+    for one in found {
+        page.keys_read += 1
+        let key = collection_prefix(TAG_DOC, collection)
+        key.push_bytes(one.1)
+        let .Some(doc) = p.load(key.view_of())? else { fail storage_fault(.Corrupt) }
+        // The counter also moves past expired documents, otherwise every call would read them again.
+        page.next = .Some(u64_bytes(one.0))
+        if doc.is_expired(now) { continue }
+        page.docs_read += 1
+        bytes += doc.text.len()
+        page.hits.push(Hit { text: with_etag(doc.text, doc.etag) })
+        if bytes >= PAGE_BYTES { break }
+    }
+    page
+}
+
+priv fn Part.expire(mut p: Part, c: Collection, now: u64, mut batch: kv.WriteBatch) -> Outcome needs { std.sys.Fs } fails { Fault } {
+    let keys: Vec<Vec<u8>> = []
+    if p.dropped.contains(c.id) { return .More(false) }
+    let from = collection_prefix(TAG_EXPIRY, c.id)
+    let to = numbered_key(TAG_EXPIRY, c.id, now.checked_add(1) ?? now, b"")
+    try {
+        let _ = p.db.scan_each_while(.Some(from.view_of()), .Some(to.view_of())) { key, _ =>
+            keys.push(key.to_vec())
+            keys.len() < CLEAN_STEP
+        }?
+    } catch { e => fail storage_fault(e) }
+    for key in keys {
+        let tail = key.view_of()[13..]
+        let at = collection_prefix(TAG_DOC, c.id)
+        at.push_bytes(tail)
+        let .Some(doc) = p.load(at.view_of())? else { fail storage_fault(.Corrupt) }
+        let v = std.json.Value.parse(doc.text) ?? std.json.Value.Null
+        let pk = single_text(v, c.pk_path) ?? ""
+        let id = text_field(v, "id")? ?? ""
+        batch.delete(at.view_of())
+        replace_entries(mut batch, index_entries(doc.text, c, pk, id), [])
+        p.dead_bytes += unlink(mut batch, c.id, doc, tail)
+    }
+    .More(keys.len() >= CLEAN_STEP)
+}
+
+/// Whether there is anything to expire in this collection.
+pub fn Part.has_expired(mut p: Part, collection: u32, now: u64) -> bool needs { std.sys.Fs } fails { kv.Error } {
+    let to = numbered_key(TAG_EXPIRY, collection, now.checked_add(1) ?? now, b"")
+    p.db.scan_each_while(.Some(collection_prefix(TAG_EXPIRY, collection).view_of()), .Some(to.view_of())) { _, _ => false }?.rows > 0
+}
+
+priv fn Part.purge(mut p: Part, id: u32, mut batch: kv.WriteBatch) -> bool needs { std.sys.Fs } fails { kv.Error } {
+    if !p.dropped.contains(id) {
+        p.dropped.push(id)
+        batch.put(collection_prefix(TAG_DROPPED, id).view_of(), b"")
+    }
+    let n: u64 = 0
+    let dead: u64 = 0
+    for tag in [TAG_DOC, TAG_INDEX, TAG_FEED, TAG_EXPIRY] {
+        if n >= CLEAN_STEP { break }
+        let _ = p.db.scan_prefix_each_while(collection_prefix(tag, id).view_of()) { key, raw =>
+            batch.delete(key)
+            if raw.len() >= BLOB_BYTES { dead += raw.len() }
+            n += 1
+            n < CLEAN_STEP
+        }?
+    }
+    p.dead_bytes += dead
+    n >= CLEAN_STEP
+}
+
+/// Makes everything written so far durable, including what was written without a sync.
+pub fn Part.sync(mut p: Part) needs { std.sys.Fs } fails { kv.Error } {
+    let batch = kv.WriteBatch.new()
+    batch.put(COUNTER_KEY, u64_bytes(p.counter))
+    p.db.write_batch_with(batch, .Stable)?
+}
+
+/// Pins the current state so it can be copied at leisure. [[Part.unpin]] follows afterwards.
+pub fn Part.pin(mut p: Part) -> (kv.Snapshot, Mark) { (p.db.snapshot(), p.applied) }
+
+pub fn Part.unpin(mut p: Part, move snap: kv.Snapshot) {
+    // If the data was swapped in the meantime, the pin belongs to the old data, which is about to close.
+    match move p.db.release_snapshot(move snap) {
+        .Ok(_) => {}
+        .Err(foreign) => wait_for_close(move foreign)
+    }
+}
+
+priv fn wait_for_close(move snap: kv.Snapshot) {
+    if move kv.Snapshot.release_closed(move snap) is .Err(open) { wait_for_close(move open) }
+}
+
+/// A piece of the pinned state starting at `from`, and where the next one begins.
+pub fn Part.read_pinned(mut p: Part, snap: kv.Snapshot, from: [u8], max_entries: u64, max_bytes: u64) -> (Vec<(Vec<u8>, Vec<u8>)>, Option<Vec<u8>>)
+    needs { std.sys.Fs } fails { kv.Error }
+{
+    // The pinned state can only be read with an end point. The current state, which is usually almost the
+    // same, provides a suitable one.
+    let end: Option<Vec<u8>> = .None
+    let n: u64 = 0
+    let bytes: u64 = 0
+    let _ = p.db.scan_each_while(.Some(from), .None) { key, value =>
+        n += 1
+        bytes += key.len() + value.len()
+        let full = n >= max_entries || bytes >= max_bytes
+        if full { end = .Some(after_key(key)) }
+        !full
+    }?
+    let to: Option<[u8]> = match end { .Some(k) => .Some(k.view_of()), .None => .None }
+    let out: Vec<(Vec<u8>, Vec<u8>)> = []
+    for e in p.db.scan_at(.Some(from), to, snap)? { out.push((e.key.clone(), e.value.clone())) }
+    (out, end)
+}
+
+/// Cleans up overwritten large documents once at least `min_dead` bytes have accumulated.
+pub fn Part.reclaim(mut p: Part, min_dead: u64) -> u64 needs { std.sys.Fs } fails { kv.Error } {
+    if p.dead_bytes < min_dead { return 0 }
+    // Only after compaction does the storage notice that nobody needs the old values any more.
+    p.db.compact()?
+    p.dead_bytes = 0
+    p.db.blob_gc(30)?
+}

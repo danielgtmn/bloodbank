@@ -1,0 +1,318 @@
+/// Tests the engine on an in-memory file system. A restart is closing and opening.
+namespace bloodbank
+
+priv fn info(name: str, pk: str, exclude: Vec<str> = []) -> CollectionInfo {
+    CollectionInfo { name: name.clone(), partition_key: pk.clone(), exclude: exclude.clone() }
+}
+
+priv fn change(e: Engine, coll: str, action: Action, text: str, guard: Guard = .Always) -> Written
+    needs { std.sys.Fs, std.sys.Clock } fails { Fault }
+{
+    let c = e.collection(coll)?
+    let doc = prepare(parse_json(text)?, c, .None)?
+    let pk = doc.pk.clone()
+    let id = doc.id.clone()
+    let out = e.write(Write { collection: c, pk, changes: [Change { action, id, doc: .Some(doc), guard: guard.clone() }], now: wall_ms() })?
+    out[0].clone()
+}
+
+priv fn delete(e: Engine, coll: str, pk: str, id: str, guard: Guard = .Always) needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let c = e.collection(coll)?
+    let _ = e.write(Write { collection: c, pk: pk.clone(), changes: [Change { action: .Delete, id: id.clone(), doc: .None, guard: guard.clone() }], now: wall_ms() })?
+}
+
+priv fn run(e: Engine, coll: str, text: str) -> QueryResult needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let c = e.collection(coll)?
+    let q = Query.parse(parse_json(text)?, c)?
+    e.query(c, q)?
+}
+
+/// Adds `continuation` and reads to the end. Returns the ids in the order they were delivered.
+priv fn all_ids(e: Engine, coll: str, body: str, limit: u64) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let ids: Vec<str> = []
+    let next: str = ""
+    for _ in 0..10_000 {
+        let page = run(e, coll, "{$body\"limit\":$limit$next}")?
+        assert page.documents.len() <= limit
+        for d in page.documents { ids.push(id_of(d)) }
+        match page.continuation {
+            .Some(token) => next = ",\"continuation\":\"$token\""
+            .None => return ids
+        }
+    }
+    fail bad_request("Paging does not end.")
+}
+
+priv fn id_of(text: str) -> str {
+    let v = std.json.Value.parse(text) ?? std.json.Value.Null
+    match v.get_view("id") { .Some(id) => id.as_str() ?? "", .None => "" }
+}
+
+priv fn status_of_write(r: Result<Written, Fault>) -> u64 {
+    match r { .Ok(w) => if w.created { 201 } else { 200 }, .Err(f) => f.status.to_u64() }
+}
+
+test "create, read, update and delete, also after a restart" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
+        let last: u64 = 0
+        {
+            let e = Engine.open("/db", EngineOptions { partitions: .Some(4) })?
+            defer Engine.close(move e)
+            e.create_collection(info("customers", "city"))?
+            let a = change(e, "customers", .Create, r#"{"id":"1","city":"Zürich","name":"Ada","_etag":"99"}"#)?
+            assert a.created
+            assert e.get("customers", "Zürich", "1")?.0.text == r#"{"id":"1","city":"Zürich","name":"Ada"}"#
+            let b = change(e, "customers", .Upsert, r#"{"id":"1","city":"Zürich","name":"Eva"}"#)?
+            assert !b.created && b.etag > a.etag
+            last = b.etag
+        }
+
+        let e2 = Engine.open("/db")?
+        defer Engine.close(move e2)
+        assert e2.partitions() == 4
+        assert e2.collections()? == [info("customers", "city")]
+        let (again, _) = e2.get("customers", "Zürich", "1")?
+        assert again.etag == last && with_etag(again.text, again.etag).starts_with("{\"_etag\":\"$last\",\"id\"")
+        delete(e2, "customers", "Zürich", "1")?
+        assert (try e2.get("customers", "Zürich", "1")) is .Err(_)
+        // The counter keeps going across deleting and recreating.
+        let c = change(e2, "customers", .Create, r#"{"id":"1","city":"Zürich"}"#)?
+        assert c.etag > last + 1
+    }
+}
+
+test "the same id under different partition keys means different documents" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
+        let e = Engine.open("/db", EngineOptions { partitions: .Some(2) })?
+        defer Engine.close(move e)
+        e.create_collection(info("c", "a.pk"))?
+        for i in 0..20 { let _ = change(e, "c", .Create, "{\"id\":\"x\",\"a\":{\"pk\":\"p$i\"},\"n\":$i}")? }
+        assert all_ids(e, "c", "", 3)?.len() == 20
+        assert run(e, "c", r#"{"partition_key":"p7"}"#)?.documents.len() == 1
+    }
+}
+
+test "ETag conditions" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
+        let e = Engine.open("/db", EngineOptions { partitions: .Some(1) })?
+        defer Engine.close(move e)
+        e.create_collection(info("c", "pk"))?
+        let doc = r#"{"id":"1","pk":"p"}"#
+        assert status_of_write(try change(e, "c", .Upsert, doc, .Exists)) == 412
+        let a = change(e, "c", .Create, doc)?
+        assert status_of_write(try change(e, "c", .Create, doc)) == 409
+        assert status_of_write(try change(e, "c", .Upsert, doc, .Absent)) == 412
+        assert status_of_write(try change(e, "c", .Upsert, doc, .Etag([a.etag + 1]))) == 412
+        assert status_of_write(try change(e, "c", .Upsert, doc, .Etag([a.etag]))) == 200
+        // The same ETag no longer holds after the change.
+        assert status_of_write(try change(e, "c", .Upsert, doc, .Etag([a.etag]))) == 412
+        assert (try delete(e, "c", "p", "1", .Etag([a.etag]))) is .Err(_)
+        delete(e, "c", "p", "1")?
+        assert status_of_write(try change(e, "c", .Replace, doc)) == 404
+        assert status_of_write(try change(e, "c", .Upsert, doc, .Etag([a.etag]))) == 412
+    }
+}
+
+test "a failed batch changes nothing, a successful one sees its own changes" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
+        let e = Engine.open("/db", EngineOptions { partitions: .Some(1) })?
+        defer Engine.close(move e)
+        e.create_collection(info("c", "pk"))?
+        let _ = change(e, "c", .Create, r#"{"id":"old","pk":"p","n":1}"#)?
+        let c = e.collection("c")?
+        let bad = try e.write(Write { collection: c.clone(), pk: "p", changes: [
+            Change { action: .Upsert, id: "old", doc: .Some(one(c, "old", 2)?) },
+            Change { action: .Create, id: "new", doc: .Some(one(c, "new", 2)?) },
+            Change { action: .Delete, id: "old", doc: .None },
+            Change { action: .Create, id: "new", doc: .Some(one(c, "new", 3)?) },
+        ], now: 0 })
+        assert bad is .Err(_)
+        if bad is .Err(f) { assert f.status == 409 && f.operation == .Some(3) }
+        assert all_ids(e, "c", r#""filter":[{"path":"n","op":"=","value":1}],"#, 10)? == ["old"]
+        assert all_ids(e, "c", r#""filter":[{"path":"n","op":">=","value":2}],"#, 10)?.len() == 0
+
+        let good = e.write(Write { collection: c.clone(), pk: "p", changes: [
+            Change { action: .Create, id: "new", doc: .Some(one(c, "new", 5)?) },
+            Change { action: .Replace, id: "new", doc: .Some(one(c, "new", 6)?) },
+            Change { action: .Delete, id: "old", doc: .None },
+        ], now: 0 })?
+        assert good.len() == 3
+        assert all_ids(e, "c", r#""filter":[{"path":"n","op":">","value":0}],"#, 10)? == ["new"]
+        assert run(e, "c", r#"{"filter":[{"path":"n","op":"=","value":5}]}"#)?.docs_read == 0
+    }
+}
+
+test "dropped collections are gone at once and are cleaned up even after a restart" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
+        {
+            let e = Engine.open("/db", EngineOptions { partitions: .Some(2) })?
+            defer Engine.close(move e)
+            e.create_collection(info("c", "pk"))?
+            e.create_collection(info("d", "pk"))?
+            for i in 0..50 {
+                let _ = change(e, "c", .Create, "{\"id\":\"$i\",\"pk\":\"p$i\"}")?
+                let _ = change(e, "d", .Create, "{\"id\":\"$i\",\"pk\":\"p$i\"}")?
+        }
+        // Whoever still knew the collection must not write into it any more.
+        let stale = e.collection("c")?
+        // Like right after a crash: noted, but not cleaned up everywhere yet.
+        let _ = e.run(e.meta(), .Drop { name: "c" })?
+        let _ = e.run(e.partition_of("p"), .Purge { id: stale.id })?
+        let doc = prepare(parse_json(r#"{"id":"z","pk":"p"}"#)?, stale, .None)?
+        let late = try e.write(Write { collection: stale.clone(), pk: "p", changes: [Change { action: .Create, id: "z", doc: .Some(doc) }], now: 0 })
+        assert late is .Err(_)
+        e.create_collection(info("c", "pk"))?
+        assert all_ids(e, "c", "", 100)?.len() == 0
+        }
+
+        let e2 = Engine.open("/db")?
+        defer Engine.close(move e2)
+        let stop = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move stop)
+        assert leftover(e2, 1)? > 0
+        e2.maintain(stop)?
+        assert leftover(e2, 1)? == 0
+        assert all_ids(e2, "d", "", 7)?.len() == 50
+        assert e2.lanes[e2.meta()].part.with({ mut p => p.unclean()? }).len() == 0
+    }
+}
+
+priv fn one(c: Collection, id: str, n: u64) -> Document fails { Fault } {
+    prepare(parse_json("{\"id\":\"$id\",\"pk\":\"p\",\"n\":$n}")?, c, .None)?
+}
+
+priv fn leftover(e: Engine, id: u32) -> u64 needs { std.sys.Fs } fails { kv.Error } {
+    let n: u64 = 0
+    for i in 0..e.partitions() {
+        for tag in [TAG_DOC, TAG_INDEX] {
+            n += e.lanes[i].part.with { mut p => p.db.scan_prefix(collection_prefix(tag, id).view_of())?.len() }
+        }
+    }
+    n
+}
+
+test "overwritten large documents are cleaned up, current ones stay" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
+        let e = Engine.open("/db", EngineOptions { partitions: .Some(1), durability: .Async })?
+        defer Engine.close(move e)
+        e.create_collection(info("c", "pk"))?
+        let fill = std.text.repeat("x", 50_000)
+        for round in 0..20 {
+            for i in 0..5 { let _ = change(e, "c", .Upsert, "{\"id\":\"$i\",\"pk\":\"p\",\"r\":$round,\"t\":\"$fill\"}")? }
+        }
+        let stop = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move stop)
+        e.lanes[0].part.with { mut p => p.db.flush()? }
+        let before = blob_bytes()?
+        e.maintain(stop, 1)?
+        let after = blob_bytes()?
+        assert after < before && after < 5 * 60_000
+        assert all_ids(e, "c", r#""filter":[{"path":"r","op":"=","value":19}],"#, 2)?.len() == 5
+    }
+}
+
+priv fn blob_bytes() -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n: u64 = 0
+    for f in std.sys.Fs.list("/db/p0/state-0")? {
+        if f.name.ends_with(".b2b") { n += std.sys.Fs.read("/db/p0/state-0/${f.name}")?.len() }
+    }
+    n
+}
+
+test "the number of partitions is fixed after creation" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
+        Engine.close(Engine.open("/db", EngineOptions { partitions: .Some(3) })?)
+        let other = try { Engine.close(Engine.open("/db", EngineOptions { partitions: .Some(4) })?); false } catch { OpenFault { .. } => true, _ => ? }
+        assert other
+    }
+}
+
+priv fn entries(p: Part, tag: u8) -> u64 needs { std.sys.Fs } fails { kv.Error } { p.db.scan_prefix(collection_prefix(tag, 1).view_of())?.len() }
+
+test "in a write group, every request only sees successful changes of the others" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let c = Collection.new(1, info("c", "pk"))?
+        let p = Part.open("/p", .Async, std.crypto.SipKey.random()?)?
+        defer Part.close(move p)
+        let first: Vec<Change> = [Change { action: .Create, id: "a", doc: .Some(one(c, "a", 1)?) }]
+        // Changes a, creates b and then fails.
+        let second: Vec<Change> = [
+            Change { action: .Replace, id: "a", doc: .Some(one(c, "a", 2)?) },
+            Change { action: .Create, id: "b", doc: .Some(one(c, "b", 2)?) },
+            Change { action: .Delete, id: "missing", doc: .None },
+        ]
+        // Only succeeds if a is still in state 1 and b does not exist.
+        let third: Vec<Change> = [
+            Change { action: .Replace, id: "a", doc: .Some(one(c, "a", 3)?), guard: .Etag([1]) },
+            Change { action: .Create, id: "b", doc: .Some(one(c, "b", 3)?) },
+        ]
+        let commands: Vec<Option<Command>> = [
+            .Some(.Write(Write { collection: c.clone(), pk: "p", changes: first, now: 0 })),
+            .Some(.Write(Write { collection: c.clone(), pk: "p", changes: second, now: 0 })),
+            .Some(.Write(Write { collection: c.clone(), pk: "p", changes: third, now: 0 })),
+        ]
+        let out = p.execute(commands, .Some(Mark { index: 9, term: 2 }))?
+        assert out[0] is .Ok(_) && out[1] is .Err(_)
+        assert out[2] is .Ok(.Written(_))
+        if out[2] is .Ok(.Written(w)) { assert w[0].etag == 2 && w[1].etag == 3 && w[1].created }
+        assert p.applied() == Mark { index: 9, term: 2 } && p.counter() == 3
+        let a = p.get(1, "p", "a", 0)?
+        assert a is .Some(_)
+        if a is .Some(doc) { assert doc.etag == 2 && doc.text == r#"{"id":"a","pk":"p","n":3}"# }
+        // The index has exactly one entry per document and field: id, pk, n. The change feed has one per document.
+        assert entries(p, TAG_INDEX)? == 6 && entries(p, TAG_FEED)? == 2
+    }
+}
+
+test "documents expire: first invisible, then removed" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
+        let e = Engine.open("/db", EngineOptions { partitions: .Some(2) })?
+        defer Engine.close(move e)
+        e.create_collection(CollectionInfo { name: "c", partition_key: "pk", ttl: 10 })?
+        let _ = change(e, "c", .Create, r#"{"id":"short","pk":"p","ttl":2}"#)?
+        let _ = change(e, "c", .Create, r#"{"id":"normal","pk":"p"}"#)?
+        let _ = change(e, "c", .Create, r#"{"id":"forever","pk":"p","ttl":-1}"#)?
+        assert (try change(e, "c", .Create, r#"{"id":"x","pk":"p","ttl":0}"#)) is .Err(_)
+        std.sys.Clock.TestControl.advance(std.time.seconds(3))
+        assert (try e.get("c", "p", "short")) is .Err(_)
+        assert all_ids(e, "c", r#""filter":[{"path":"id","op":"=","value":"short"}],"#, 5)?.len() == 0
+        assert all_ids(e, "c", "", 5)?.len() == 2
+        // The id is free again, and the new time to live counts from now. Changing a document extends it.
+        assert change(e, "c", .Create, r#"{"id":"short","pk":"p","ttl":5}"#)?.created
+        let _ = change(e, "c", .Upsert, r#"{"id":"normal","pk":"p"}"#)?
+        std.sys.Clock.TestControl.advance(std.time.seconds(9))
+        assert all_ids(e, "c", "", 5)?.len() == 2
+        std.sys.Clock.TestControl.advance(std.time.seconds(2))
+        let stop = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move stop)
+        e.maintain(stop)?
+        assert all_ids(e, "c", "", 5)? == ["forever"]
+        // Four fields, one document left: id, pk and ttl in the index.
+        let left = e.lanes[e.partition_of("p")].part.with { mut p => (entries(p, TAG_DOC)?, entries(p, TAG_INDEX)?, entries(p, TAG_FEED)?, entries(p, TAG_EXPIRY)?) }
+        assert left.0 == 1 && left.1 == 3 && left.2 == 1 && left.3 == 0
+    }
+}
+
+test "the change feed returns every document with its last change" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
+        let e = Engine.open("/db", EngineOptions { partitions: .Some(3) })?
+        defer Engine.close(move e)
+        e.create_collection(info("c", "pk"))?
+        for i in 0..30 { let _ = change(e, "c", .Create, "{\"id\":\"$i\",\"pk\":\"p$i\",\"n\":0}")? }
+        let _ = change(e, "c", .Upsert, r#"{"id":"3","pk":"p3","n":1}"#)?
+        delete(e, "c", "p4", "4")?
+        let c = e.collection("c")?
+        let at = Session.parse("", 3)?
+        let seen: Vec<str> = []
+        for _ in 0..10 { for d in e.changes(c, mut at, 7)?.documents { seen.push(id_of(d)) } }
+        assert seen.len() == 29 && seen.contains("3") && !seen.contains("4")
+        seen.sort()
+        for i in 1..seen.len() { assert seen[i] != seen[i - 1] }
+        // After that only new changes arrive, also when using the token as text.
+        let again = Session.parse(at.text(), 3)?
+        assert e.changes(c, mut again, 7)?.documents.len() == 0
+        let _ = change(e, "c", .Upsert, r#"{"id":"9","pk":"p9","n":2}"#)?
+        let fresh = e.changes(c, mut again, 7)?.documents
+        assert fresh.len() == 1 && id_of(fresh[0]) == "9"
+    }
+}

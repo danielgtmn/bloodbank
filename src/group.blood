@@ -1,0 +1,401 @@
+/// One Raft group per partition, driven by its own thread: it collects what has arrived, lets Raft
+/// decide, stores, sends and applies what is committed. Under load, many changes share one sync and one
+/// message this way.
+namespace bloodbank
+
+priv const TICK_MS: u64 = 50
+priv const EVENTS_PER_TURN: u64 = 1024
+priv const APPLY_PER_TURN: u64 = 512
+/// The log is compacted from this many entries or bytes on.
+priv const LOG_ENTRIES: u64 = 8192
+priv const LOG_BYTES: u64 = 67_108_864
+/// This many entries are kept for servers that are slightly behind.
+priv const LOG_KEEP: u64 = 2048
+priv const CHUNK_ENTRIES: u64 = 5000
+priv const CHUNK_BYTES: u64 = 2_097_152
+
+pub enum Event {
+    Peer(raft.Message)
+    Propose { command: Vec<u8>, ticket: Ticket }
+    /// Answers once a read would see everything that is committed now.
+    Barrier { ticket: Ticket }
+    /// Transferred data is complete in `state`.
+    Installed { state: u64, mark: Mark, ticket: Ticket }
+    /// The transfer to this member is over, successful or not.
+    Shipped { member: u64 }
+}
+
+/// A request to send a member all the data.
+@derive(Copy)
+pub struct Shipment { pub partition: u64, pub member: u64 }
+
+/// Data that is currently arriving.
+pub linear struct Incoming {
+    priv transfer: u64
+    priv chunks: u64
+    priv db: Option<kv.KvDb>
+}
+
+pub fn Incoming.none() -> Incoming { Incoming { transfer: 0, chunks: 0, db: .None } }
+
+pub fn Incoming.close(move i: Incoming) needs { std.sys.Fs } {
+    let Incoming { db, .. } = move i
+    if move db is .Some(open) { kv.KvDb.close_quiet(move open) }
+}
+
+/// Puts the data in place. There is none before.
+priv fn Incoming.keep(mut i: Incoming, move db: kv.KvDb) needs { std.sys.Fs } {
+    if move std.mem.replace<Option<kv.KvDb>>(mut i.db, .Some(move db)) is .Some(old) { kv.KvDb.close_quiet(move old) }
+}
+
+/// A proposed command whose result somebody is waiting for.
+@derive(Copy)
+priv struct Promised { index: u64, term: u64, ticket: Ticket }
+
+/// Reads that wait for the same confirmation or the same entry.
+priv struct Readers { at: u64, tickets: Vec<Ticket> }
+
+/// What the thread of a group needs to know besides [[raft.Raft]].
+priv struct Desk {
+    partition: u64
+    members: Vec<u64>
+    pending: Vec<Promised> = []
+    barriers: Vec<Ticket> = []
+    /// By the number of the read in Raft.
+    asked: Vec<Readers> = []
+    /// By the entry that must have been applied.
+    confirmed: Vec<Readers> = []
+    shipping: Vec<bool>
+    applied_bytes: u64 = 0
+}
+
+priv fn Engine.answer_all(e: Engine, mut tickets: Vec<Ticket>, reply: Reply) {
+    for t in tickets { e.waiters.answer(t, reply.clone()) }
+    tickets.clear()
+}
+
+/// Drives the group until the scope is cancelled. If storing fails, the whole server stops: it might
+/// have forgotten whatever it would still confirm after that.
+pub fn Engine.run_group(e: Engine, partition: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    try { e.drive(partition)? } catch {
+        err => e.fail_stop("Partition $partition can no longer be stored ($err).")
+    }
+    e.lanes[partition].set_leader(.None)
+}
+
+priv fn roll() -> u64 needs { std.sys.Random } { u64_of(std.sys.Random.bytes(8) ?? []) }
+
+priv fn Engine.drive(e: Engine, partition: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { kv.Error } {
+    let members = e.members(partition)
+    let me = members.find_index { s => s == e.cluster.me } ?? return
+    let (journal, saved) = Journal.open(e.ledger, partition)?
+    let r = raft.Raft.new(me, members.len(), saved, e.vote_count())
+    let d = Desk { partition, members, shipping: Vec.filled(members.len(), false) }
+    let pace = raft.Pace.new(roll())
+    let tick_at = now_ms() + TICK_MS
+    let events: Vec<Event> = []
+    while !std.tasks.scope_cancelled() {
+        let now = now_ms()
+        if now < tick_at {
+            match move e.lanes[partition].events.recv_timeout((tick_at - now) * 1_000_000) {
+                .Ok(first) => events.push(first)
+                .Err(_) => {}
+            }
+        }
+        while events.len() < EVENTS_PER_TURN {
+            match move e.lanes[partition].events.try_recv() { .Ok(more) => events.push(more), .Err(_) => break }
+        }
+        e.take_events(mut d, mut r, mut journal, mut events)?
+        if now_ms() >= tick_at {
+            tick_at = now_ms() + TICK_MS
+            pace.tick(mut r, roll())
+        }
+        // The order matters: store first, then send. The only exception are new entries of a leader. The
+        // followers may store them while this server does; a reply is not looked at before the next
+        // turn, so the own copy never counts before it is durable.
+        let later: Vec<raft.Message> = []
+        for m in std.mem.take(mut r.outbox) {
+            if m.body is .Append { .. } && journal.term() == r.term { e.peers.send(d.members[m.to], .Raft { partition, message: m.clone() }) } else { later.push(m.clone()) }
+        }
+        journal.save(e.ledger, mut r, journal.state())?
+        for m in later { e.peers.send(d.members[m.to], .Raft { partition, message: m.clone() }) }
+        e.lanes[partition].set_leader(server_of(d, r.leader))
+        e.lanes[partition].set_term(r.term)
+        e.apply(mut d, r)?
+        e.release_readers(mut d, mut r)
+        e.ship_and_compact(mut d, mut r, mut journal)?
+    }
+}
+
+priv fn Engine.take_events(e: Engine, mut d: Desk, mut r: raft.Raft, mut journal: Journal, mut events: Vec<Event>)
+    needs { std.sys.Fs } fails { kv.Error }
+{
+    let commands: Vec<Vec<u8>> = []
+    let tickets: Vec<Ticket> = []
+    for ev in move std.mem.take(mut events) {
+        match move ev {
+            .Peer(m) => r.receive(m)
+            .Propose { command, ticket } => {
+                commands.push(command)
+                tickets.push(ticket)
+            }
+            .Barrier { ticket } => d.barriers.push(ticket)
+            .Installed { state, mark, ticket } => {
+                e.install(mut d, mut r, mut journal, state, mark)?
+                e.waiters.answer(ticket, .Ready)
+            }
+            .Shipped { member } => {
+                d.shipping[member] = false
+                // If something is still missing, the next reply will say so.
+                r.needs_snapshot[member] = false
+            }
+        }
+    }
+    let leader = server_of(d, r.leader)
+    match r.propose(move commands) {
+        .Some(first) => for i in 0..tickets.len() { d.pending.push(Promised { index: first + i, term: r.term, ticket: tickets[i] }) }
+        .None => e.answer_all(mut tickets, .NotLeader(leader))
+    }
+    if r.role != .Leader {
+        e.answer_all(mut d.barriers, .NotLeader(leader))
+        for a in mut d.asked { e.answer_all(mut a.tickets, .NotLeader(leader)) }
+        d.asked.clear()
+    } else if d.barriers.len() > 0 {
+        // A fresh leader may only read once something from its own term is committed. Until then they wait.
+        if r.read() is .Some(id) { d.asked.push(Readers { at: id, tickets: std.mem.take(mut d.barriers) }) }
+    }
+}
+
+priv fn server_of(d: Desk, member: Option<u64>) -> Option<u64> { match member { .Some(m) => .Some(d.members[m]), .None => .None } }
+
+/// Applies what is committed and passes on the results.
+priv fn Engine.apply(e: Engine, mut d: Desk, r: raft.Raft) needs { std.sys.Fs } fails { kv.Error } {
+    let lane = d.partition
+    let applied = e.lanes[lane].part.with { mut p => p.applied().index }
+    while applied < r.commit {
+        let end = std.num.min(r.commit, applied + APPLY_PER_TURN)
+        let commands: Vec<Option<Command>> = []
+        for i in applied + 1..=end {
+            let entry = r.entry(i)
+            d.applied_bytes += entry.data.len()
+            commands.push(if entry.data.is_empty() { .None } else {
+                .Some(Command.decode(entry.data) catch { _ => fail kv.Error.Corrupt })
+            })
+        }
+        let mark = Mark { index: end, term: r.term_at(end) }
+        let results = e.lanes[lane].part.with { mut p => p.execute(commands, .Some(mark))? }
+        if lane == e.meta() { e.reload_catalog() }
+        let kept: Vec<Promised> = []
+        for w in d.pending {
+            if w.index > end { kept.push(w); continue }
+            // A different term means the proposal was replaced and definitely did not take effect.
+            e.waiters.answer(w.ticket, if r.term_at(w.index) != w.term { .NotLeader(server_of(d, r.leader)) } else {
+                match results[w.index - applied - 1] { .Ok(o) => .Outcome(o.clone()), .Err(f) => .Failed(f.clone()) }
+            })
+        }
+        d.pending = kept
+        applied = end
+    }
+}
+
+/// Lets reads proceed whose state is confirmed and applied.
+priv fn Engine.release_readers(e: Engine, mut d: Desk, mut r: raft.Raft) {
+    let applied = e.lanes[d.partition].part.with { mut p => p.applied().index }
+    for ready in std.mem.take(mut r.ready_reads) {
+        for a in mut d.asked { if a.at == ready.id { d.confirmed.push(Readers { at: ready.index, tickets: std.mem.take(mut a.tickets) }) } }
+    }
+    d.asked.retain { a => a.tickets.len() > 0 }
+    for c in mut d.confirmed { if c.at <= applied { e.answer_all(mut c.tickets, .Ready) } }
+    d.confirmed.retain { c => c.tickets.len() > 0 }
+}
+
+/// Starts missing data transfers and compacts the log.
+priv fn Engine.ship_and_compact(e: Engine, mut d: Desk, mut r: raft.Raft, mut journal: Journal) needs { std.sys.Fs } fails { kv.Error } {
+    let busy = false
+    for m in 0..d.members.len() {
+        if r.role == .Leader && r.needs_snapshot[m] && !d.shipping[m] {
+            if e.shipments.try_send(Shipment { partition: d.partition, member: m }) is .Ok(_) { d.shipping[m] = true }
+        }
+        if d.shipping[m] { busy = true }
+    }
+    // After the data, the receiver needs the entries that arrive in the meantime.
+    if busy || (r.log.len() < LOG_ENTRIES && d.applied_bytes < LOG_BYTES) { return }
+    // Whatever disappears from the log must be durable in the data.
+    let applied = e.lanes[d.partition].part.with { mut p => p.sync()?; p.applied().index }
+    let keep = if d.applied_bytes >= LOG_BYTES { 0 } else { LOG_KEEP }
+    d.applied_bytes = 0
+    if applied > keep { r.compact(applied - keep) }
+    journal.save(e.ledger, mut r, journal.state())?
+}
+
+/// Swaps the own data for transferred data.
+priv fn Engine.install(e: Engine, mut d: Desk, mut r: raft.Raft, mut journal: Journal, state: u64, mark: Mark)
+    needs { std.sys.Fs } fails { kv.Error }
+{
+    let path = state_dir(e.dir, d.partition, state)
+    if !r.install(mark.index, mark.term) {
+        std.sys.Fs.remove_tree(path) ?? ()
+        return
+    }
+    let old = journal.state()
+    let fresh = Part.open(path, .Async, e.hash_key)?
+    // From here on, the new data counts after a crash.
+    try { journal.save(e.ledger, mut r, state)? } catch { err => {
+        Part.close(move fresh)
+        fail err
+    } }
+    let before = e.lanes[d.partition].part.with { mut p => std.mem.replace<Part>(mut p, move fresh) }
+    Part.close(move before)
+    std.sys.Fs.remove_tree(state_dir(e.dir, d.partition, old)) ?? ()
+    if d.partition == e.meta() { e.reload_catalog() }
+    // There is no way to tell here whether these proposals are part of the new data.
+    for w in d.pending { if w.index <= mark.index { e.waiters.answer(w.ticket, .Failed(unknown_outcome())) } }
+    d.pending.retain { w => w.index > mark.index }
+}
+
+// Transferring data
+
+/// Sends data to servers that have fallen behind, one after the other.
+pub fn Engine.run_shipper(e: Engine) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    while !std.tasks.scope_cancelled() {
+        let next = e.shipments.recv_timeout(200_000_000)
+        let .Ok(s) = next else { continue }
+        // If the transfer fails, the receiver asks for a new one with its next reply.
+        e.ship(s) ?? ()
+        while e.lanes[s.partition].events.try_send(.Shipped { member: s.member }) is .Err(_) {
+            if std.tasks.scope_cancelled() { return }
+            std.sys.Clock.sleep(std.time.millis(20))
+        }
+    }
+}
+
+priv fn Engine.ship(e: Engine, s: Shipment) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Fault } {
+    let to = e.members(s.partition)[s.member]
+    let transfer = roll() | 1
+    let (snap, mark) = e.lanes[s.partition].part.with { mut p => p.pin() }
+    defer e.unpin(s.partition, move snap)
+    let from: Option<Vec<u8>> = .Some([])
+    let seq: u64 = 0
+    while from is .Some(at) {
+        let (entries, next) = e.read_chunk(s.partition, snap, at) catch { err => fail storage_fault(err) }
+        e.expect_ready(to, .Chunk { partition: s.partition, transfer, seq, entries })?
+        seq += 1
+        from = next
+    }
+    e.expect_ready(to, .Finish { partition: s.partition, transfer, chunks: seq, mark })?
+}
+
+priv fn Engine.read_chunk(e: Engine, partition: u64, snap: kv.Snapshot, from: [u8]) -> (Vec<(Vec<u8>, Vec<u8>)>, Option<Vec<u8>>)
+    needs { std.sys.Fs } fails { kv.Error }
+{
+    e.lanes[partition].part.with { mut p => p.read_pinned(snap, from, CHUNK_ENTRIES, CHUNK_BYTES)? }
+}
+
+priv fn Engine.unpin(e: Engine, partition: u64, move snap: kv.Snapshot) { e.lanes[partition].part.with { mut p => p.unpin(move snap) } }
+
+priv fn Engine.expect_ready(e: Engine, to: u64, q: Request) needs { std.sys.Clock } fails { Fault } {
+    if !(e.call(to, q, { => false })? is .Some(.Ready)) { fail unknown_outcome() }
+}
+
+/// Accepts a piece of data. It is built up in its own folder and only counts at the very end.
+pub fn Engine.receive_chunk(e: Engine, partition: u64, transfer: u64, seq: u64, entries: Vec<(Vec<u8>, Vec<u8>)>) -> Reply needs { std.sys.Fs } {
+    if partition >= e.lanes.len_linear() || !e.hosts(partition) || transfer == 0 { return .NotLeader(.None) }
+    match (try e.store_chunk(partition, transfer, seq, entries)) { .Ok(_) => .Ready, .Err(err) => .Failed(storage_fault(err)) }
+}
+
+priv fn Engine.store_chunk(e: Engine, partition: u64, transfer: u64, seq: u64, entries: Vec<(Vec<u8>, Vec<u8>)>) needs { std.sys.Fs } fails { kv.Error } {
+    e.lanes[partition].incoming.with { mut i =>
+        if seq == 0 {
+            e.discard(partition, mut i)
+            let path = state_dir(e.dir, partition, transfer)
+            std.sys.Fs.make_dir_all(path) catch { _ => fail kv.Error.Io }
+            i.keep(kv.KvDb.open_with(path, Part.config(.Async))?)
+            i.transfer = transfer
+            i.chunks = 0
+        }
+        if i.transfer != transfer || i.chunks != seq { fail kv.Error.Usage }
+        let batch = kv.WriteBatch.new()
+        for one in entries { batch.put(one.0, one.1) }
+        let taken = std.mem.replace<Option<kv.KvDb>>(mut i.db, .None)
+        let .Some(db) = move taken else { fail kv.Error.Usage }
+        let wrote = try db.write_batch_with(batch, .Async)
+        i.keep(move db)
+        if wrote is .Err(err) { fail err }
+        i.chunks += 1
+    }
+}
+
+priv fn Engine.discard(e: Engine, partition: u64, mut i: Incoming) needs { std.sys.Fs } {
+    let old = std.mem.replace<Option<kv.KvDb>>(mut i.db, .None)
+    if move old is .Some(db) {
+        kv.KvDb.close_quiet(move db)
+        std.sys.Fs.remove_tree(state_dir(e.dir, partition, i.transfer)) ?? ()
+    }
+}
+
+pub fn Engine.receive_finish(e: Engine, partition: u64, transfer: u64, chunks: u64, mark: Mark) -> Reply needs { std.sys.Fs, std.sys.Clock } {
+    if partition >= e.lanes.len_linear() || !e.hosts(partition) { return .NotLeader(.None) }
+    let done = try e.complete_transfer(partition, transfer, chunks)
+    if done is .Err(err) { return .Failed(storage_fault(err)) }
+    e.submit(partition, { ticket => .Installed { state: transfer, mark, ticket } }) ?? .Failed(unknown_outcome())
+}
+
+priv fn Engine.complete_transfer(e: Engine, partition: u64, transfer: u64, chunks: u64) needs { std.sys.Fs } fails { kv.Error } {
+    e.lanes[partition].incoming.with { mut i =>
+        if i.transfer != transfer || i.chunks != chunks { fail kv.Error.Usage }
+        let taken = std.mem.replace<Option<kv.KvDb>>(mut i.db, .None)
+        i.transfer = 0
+        let .Some(db) = move taken else { fail kv.Error.Usage }
+        // Closing makes everything written durable.
+        kv.KvDb.close(move db)?
+    }
+}
+
+// Connecting to the other servers
+
+/// Distributes what arrives from `from`. Must not wait, otherwise the connection stalls.
+pub fn Engine.on_frame(e: Engine, from: u64, f: Frame) {
+    match f {
+        .Raft { partition, message } => {
+            if partition >= e.lanes.len_linear() || !e.hosts(partition) { return }
+            let members = e.members(partition)
+            // Otherwise a misconfigured server could vote on behalf of another one.
+            if message.from >= members.len() || message.to >= members.len() { return }
+            if members[message.from] != from || members[message.to] != e.cluster.me || message.from == message.to { return }
+            let _ = e.lanes[partition].events.try_send(.Peer(message.clone()))
+        }
+        .Request { ticket, request } => if e.inbound.try_send(Inbound { from, ticket, request: request.clone() }) is .Err(_) {
+            e.peers.send(from, .Reply { ticket, reply: .Failed(busy()) })
+        }
+        .Reply { ticket, reply } => e.waiters.answer(ticket, reply.clone())
+        .Hello { .. } | .Ping => {}
+    }
+}
+
+/// Handles requests from other servers.
+pub fn Engine.run_inbound(e: Engine) needs { std.sys.Fs, std.sys.Clock } {
+    while !std.tasks.scope_cancelled() {
+        if e.inbound.recv_timeout(200_000_000) is .Ok(job) {
+            let reply = e.serve(job.request)
+            e.peers.send(job.from, .Reply { ticket: job.ticket, reply })
+        }
+    }
+}
+
+/// This many threads answer requests from other servers.
+pub const INBOUND_WORKERS: u64 = 32
+
+/// Everything that runs in the background of a cluster. Ends when the scope is cancelled.
+pub fn Engine.run_cluster(e: Engine, listener: std.os.Fd)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Dns, std.tasks.Tasks }
+{
+    scope {
+        let running = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for i in 0..=e.partitions { if e.hosts(i) { running.push_linear(fork { e.run_group(i) }) } }
+        for to in 0..e.cluster.servers.len() { if to != e.cluster.me { running.push_linear(fork { e.peers.run_sender(to) }) } }
+        for _ in 0..INBOUND_WORKERS { running.push_linear(fork { e.run_inbound() }) }
+        running.push_linear(fork { e.run_shipper() })
+        e.peers.run_listener(listener, { from, f => e.on_frame(from, f) })
+        for t in move running { std.tasks.Task.join_ok<()>(move t) }
+    }
+}

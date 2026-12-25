@@ -1,0 +1,343 @@
+"""Tests a cluster of three real processes while servers are killed, frozen and cut off.
+
+    python3 tests/chaos.py ./bbank [seconds]
+
+Every key has exactly one writer with increasing numbers. For every strong read this determines the lowest
+and highest value it may see, no matter which server answers.
+"""
+import http.client
+import json
+import os
+import random
+import select
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+from e2e import free_port, request
+
+BINARY = os.path.abspath(sys.argv[1])
+SECONDS = float(sys.argv[2]) if len(sys.argv) > 2 else 30
+
+
+class Network:
+    """Relays between the servers and can cut one off from the others without breaking a connection."""
+
+    def __init__(self, size):
+        self.cut = None
+        self.listeners = [socket.create_server(("127.0.0.1", 0)) for _ in range(size)]
+        self.ports = [s.getsockname()[1] for s in self.listeners]
+        self.real = [free_port() for _ in range(size)]
+        for to in range(size):
+            threading.Thread(target=self.accept, args=(to,), daemon=True).start()
+
+    def accept(self, to):
+        while True:
+            conn, _ = self.listeners[to].accept()
+            threading.Thread(target=self.forward, args=(conn, to), daemon=True).start()
+
+    def forward(self, conn, to):
+        try:
+            with conn, socket.create_connection(("127.0.0.1", self.real[to]), timeout=2) as out:
+                # The first frame names the sender: length, checksum, kind, key, number.
+                head = b""
+                while len(head) < 13 or len(head) < 21 + int.from_bytes(head[9:13], "big"):
+                    part = conn.recv(4096)
+                    if not part:
+                        return
+                    head += part
+                at = 13 + int.from_bytes(head[9:13], "big")
+                sender = int.from_bytes(head[at:at + 8], "big")
+                pending = head
+                while True:
+                    while self.cut in (sender, to):
+                        if self.gone(conn):
+                            return
+                        time.sleep(0.02)
+                    out.sendall(pending)
+                    pending = conn.recv(262144)
+                    if not pending:
+                        return
+        except OSError:
+            pass
+
+    def gone(self, conn):
+        ready, _, _ = select.select([conn], [], [], 0)
+        return bool(ready) and conn.recv(1, socket.MSG_PEEK) == b""
+
+
+class Cluster:
+    def __init__(self, partitions=4, size=3, read_only=0):
+        self.folder = tempfile.mkdtemp(prefix="bbank-chaos-")
+        self.ports = [free_port() for _ in range(size)]
+        self.network = Network(size)
+        self.peers = ",".join(f"127.0.0.1:{p}" + ("/read" if i >= size - read_only else "") for i, p in enumerate(self.network.ports))
+        self.partitions = partitions
+        self.running = [None] * size
+        self.log = open(os.path.join(self.folder, "log"), "a")
+        for i in range(size):
+            self.start(i)
+
+    def start(self, i):
+        self.running[i] = subprocess.Popen(
+            [BINARY, "--data", f"{self.folder}/d{i}", "--port", str(self.ports[i]), "--peers", self.peers, "--id", str(i), "--peer-port", str(self.network.real[i]), "--partitions", str(self.partitions)],
+            stderr=self.log, env={**os.environ, "BLOODBANK_KEY": "secret"})
+
+    def signal(self, i, sig):
+        self.running[i].send_signal(sig)
+
+    def call(self, i, *args, timeout=12, headers=None, **kw):
+        conn = http.client.HTTPConnection("127.0.0.1", self.ports[i], timeout=timeout)
+        try:
+            return request(conn, *args, headers={"Authorization": "Bearer secret", **(headers or {})}, **kw)
+        finally:
+            conn.close()
+
+    def until(self, what, check, seconds=30):
+        end = time.time() + seconds
+        last = None
+        while time.time() < end:
+            try:
+                last = check()
+                if last is True:
+                    return
+            except (OSError, http.client.HTTPException) as e:
+                last = repr(e)
+            time.sleep(0.1)
+        raise SystemExit(f"ERROR: {what} not reached after {seconds} s: {last}")
+
+    def close(self):
+        for p in self.running:
+            if p and p.poll() is None:
+                p.send_signal(signal.SIGCONT)
+                p.terminate()
+        codes = [p.wait(20) for p in self.running]
+        if any(codes):
+            raise SystemExit(f"ERROR: servers exit with {codes}, see {self.folder}/log")
+
+
+def everything(cluster, i, level, coll="c"):
+    docs, token = {}, None
+    while True:
+        status, data, _ = cluster.call(i, "POST", f"/collections/{coll}/query", {"limit": 1000, "continuation": token}, headers={"Consistency": level})
+        if status != 200:
+            return status, data
+        for d in data["documents"]:
+            docs[d["pk"], d["id"]] = d
+        token = data["continuation"]
+        if token is None:
+            return docs
+
+
+def failures():
+    """Kill, freeze and cut off servers in turn, never two at once."""
+    c = Cluster()
+    c.until("Start", lambda: c.call(0, "POST", "/collections", {"name": "c", "partition_key": "pk"})[0] in (201, 409))
+    stop = time.time() + SECONDS
+    lock = threading.Lock()
+    acked, tried, problems = {}, {}, []
+    counts = {"written": 0, "read": 0, "unknown": 0, "refused": 0}
+    keys = [(f"p{w}", str(k)) for w in range(12) for k in range(3)]
+
+    def writer(w):
+        n = 0
+        while time.time() < stop and not problems:
+            n += 1
+            key = (f"p{w}", str(n % 3))
+            with lock:
+                tried[key] = n
+            try:
+                # Writers avoid a cut off server, otherwise they would all soon be stuck there.
+                status = c.call(random.choice([i for i in range(3) if i != c.network.cut]), "PUT", f"/collections/c/docs/{key[1]}?pk={key[0]}", {"id": key[1], "pk": key[0], "n": n})[0]
+            except (OSError, http.client.HTTPException):
+                status = 504
+            with lock:
+                if status in (200, 201):
+                    acked[key] = n
+                    counts["written"] += 1
+                elif status == 504:
+                    counts["unknown"] += 1
+                elif status == 503:
+                    counts["refused"] += 1
+                else:
+                    problems.append(f"write returns {status}")
+
+    def reader():
+        while time.time() < stop and not problems:
+            key = random.choice(keys)
+            with lock:
+                low = acked.get(key, 0)
+            try:
+                status, data, _ = c.call(random.randrange(3), "GET", f"/collections/c/docs/{key[1]}?pk={key[0]}")
+            except (OSError, http.client.HTTPException):
+                continue
+            if status not in (200, 404):
+                continue
+            seen = data["n"] if status == 200 else 0
+            with lock:
+                counts["read"] += 1
+                if not low <= seen <= tried.get(key, 0):
+                    problems.append(f"{key}: read {seen}, confirmed was {low}, attempted {tried.get(key, 0)}")
+
+    threads = [threading.Thread(target=writer, args=(w,)) for w in range(12)] + [threading.Thread(target=reader) for _ in range(8)]
+    for t in threads:
+        t.start()
+    rounds = 0
+    while time.time() < stop - 4 and not problems:
+        victim = random.randrange(3)
+        if rounds % 3 == 0:
+            c.signal(victim, signal.SIGKILL)
+            c.running[victim].wait()
+            time.sleep(random.uniform(0.2, 2.5))
+            c.start(victim)
+        elif rounds % 3 == 1:
+            c.signal(victim, signal.SIGSTOP)
+            time.sleep(random.uniform(1, 4))
+            c.signal(victim, signal.SIGCONT)
+        else:
+            # Clients still reach it, and it may still believe it is in charge.
+            c.network.cut = victim
+            time.sleep(random.uniform(4, 5))
+            c.network.cut = None
+        rounds += 1
+        time.sleep(random.uniform(0.5, 2))
+    for t in threads:
+        t.join()
+    if problems:
+        raise SystemExit(f"ERROR: {problems[:3]}")
+
+    c.until("strong reads after the end", lambda: isinstance(everything(c, 0, "strong"), dict))
+    final = everything(c, 0, "strong")
+    for key, n in acked.items():
+        seen = final.get(key, {"n": 0})["n"]
+        if not n <= seen <= tried[key]:
+            raise SystemExit(f"ERROR: {key} ends with {seen}, confirmed was {n}")
+    for i in range(3):
+        c.until(f"server {i} in the same state", lambda: everything(c, i, "eventual") == final)
+    c.close()
+    if counts["written"] < 100 or counts["read"] < 100 or rounds < 4:
+        raise SystemExit(f"ERROR: too little happened: {counts}, {rounds} failures")
+    return f"{rounds} failures, {counts}"
+
+
+def left_behind():
+    """A server is missing for so long that the log has been compacted. It needs all the data."""
+    c = Cluster(partitions=2)
+    c.until("Start", lambda: c.call(0, "POST", "/collections", {"name": "c", "partition_key": "pk"})[0] in (201, 409))
+    c.call(0, "PUT", "/collections/c/docs/old?pk=p", {"id": "old", "pk": "p"})
+    c.until("all have the beginning", lambda: ("p", "old") in everything(c, 2, "eventual"))
+    c.signal(2, signal.SIGKILL)
+    c.running[2].wait()
+    fill = "x" * 1_000_000
+    for i in range(90):
+        c.until("writing with two servers", lambda: c.call(i % 2, "PUT", f"/collections/c/docs/d{i % 30}?pk=p", {"id": f"d{i % 30}", "pk": "p", "n": i, "t": fill})[0] in (200, 201))
+    c.call(0, "DELETE", "/collections/c/docs/old?pk=p")
+    c.start(2)
+    final = everything(c, 0, "strong")
+    if len(final) != 30:
+        raise SystemExit(f"ERROR: {len(final)} instead of 30 documents")
+    c.until("straggler in the same state", lambda: everything(c, 2, "eventual") == final)
+    states = [f for p in range(2) for f in os.listdir(f"{c.folder}/d2/p{p}") if f.startswith("state-")]
+    if all(s == "state-0" for s in states):
+        raise SystemExit("ERROR: no data was transferred, the test checks nothing")
+    # Afterwards it can also lead and write.
+    c.signal(0, signal.SIGKILL)
+    c.running[0].wait()
+    c.until("writing after the change", lambda: c.call(2, "PUT", "/collections/c/docs/new?pk=p", {"id": "new", "pk": "p"})[0] in (200, 201))
+    c.start(0)
+    c.until("complete again", lambda: ("p", "new") in everything(c, 0, "eventual"))
+    c.close()
+
+
+def sessions_and_minority():
+    """Read levels, and no confirmation without a majority."""
+    c = Cluster(partitions=3)
+    c.until("Start", lambda: c.call(1, "POST", "/collections", {"name": "c", "partition_key": "pk"})[0] in (201, 409))
+    token = ""
+    for n in range(300):
+        i = n % 3
+        status, _, headers = c.call(i, "PUT", f"/collections/c/docs/a?pk=p{n % 7}", {"id": "a", "pk": f"p{n % 7}", "n": n}, headers={"Session-Token": token})
+        if status not in (200, 201):
+            raise SystemExit(f"ERROR: write returns {status}")
+        token = headers["Session-Token"]
+        status, doc, headers = c.call((n + 1) % 3, "GET", f"/collections/c/docs/a?pk=p{n % 7}", headers={"Consistency": "session", "Session-Token": token})
+        if status != 200 or doc["n"] != n:
+            raise SystemExit(f"ERROR: session sees {doc} instead of {n}")
+        token = headers["Session-Token"]
+    if c.call(0, "GET", "/collections", headers={"Authorization": "Bearer wrong"})[0] != 401:
+        raise SystemExit("ERROR: wrong key accepted")
+    # Collections are valid everywhere at once.
+    for n in range(10):
+        if c.call(n % 3, "POST", "/collections", {"name": f"x{n}", "partition_key": "pk"})[0] != 201:
+            raise SystemExit("ERROR: creating a collection")
+        if c.call((n + 1) % 3, "POST", f"/collections/x{n}/docs", {"id": "1", "pk": "p"})[0] != 201:
+            raise SystemExit("ERROR: collection unknown on another server")
+        if c.call((n + 2) % 3, "DELETE", f"/collections/x{n}")[0] != 204:
+            raise SystemExit("ERROR: dropping a collection")
+    for i in (0, 1):
+        c.signal(i, signal.SIGKILL)
+        c.running[i].wait()
+    status, doc, _ = c.call(2, "GET", "/collections/c/docs/a?pk=p1", headers={"Consistency": "eventual"})
+    if status != 200:
+        raise SystemExit(f"ERROR: an eventual read without a majority returns {status}")
+    results = [c.call(2, "PUT", "/collections/c/docs/b?pk=p1", {"id": "b", "pk": "p1"}, timeout=20)[0], c.call(2, "GET", "/collections/c/docs/a?pk=p1", timeout=20)[0]]
+    if any(s not in (503, 504) for s in results):
+        raise SystemExit(f"ERROR: confirmed without a majority: {results}")
+    c.start(0)
+    c.until("majority again", lambda: c.call(2, "PUT", "/collections/c/docs/b?pk=p1", {"id": "b", "pk": "p1"})[0] in (200, 201))
+    c.start(1)
+    c.until("all ready", lambda: c.call(1, "GET", "/health")[0] == 200)
+    c.close()
+
+
+def many_servers():
+    """Five servers with a vote, each partition on three of them, plus a read-only copy of everything."""
+    c = Cluster(partitions=5, size=6, read_only=1)
+    c.until("start", lambda: c.call(5, "POST", "/collections", {"name": "c", "partition_key": "pk"})[0] in (201, 409))
+    for n in range(120):
+        status = c.call(n % 6, "PUT", f"/collections/c/docs/{n}?pk=p{n % 40}", {"id": str(n), "pk": f"p{n % 40}", "n": n})[0]
+        if status != 201:
+            raise SystemExit(f"ERROR: write returns {status}, terms {c.call(0, 'GET', '/status')[1]['terms']}")
+    for i in range(6):
+        if len(everything(c, i, "strong")) != 120:
+            raise SystemExit(f"ERROR: server {i} does not see everything")
+    c.signal(0, signal.SIGKILL)
+    c.running[0].wait()
+    c.until("all partitions after a failure", lambda: len(everything(c, 3, "strong")) == 120)
+    # The read-only server answers from its own copy, even when it is cut off.
+    c.until("copy complete", lambda: len(everything(c, 5, "eventual")) == 120)
+    c.network.cut = 5
+    if len(everything(c, 5, "eventual")) != 120:
+        raise SystemExit("ERROR: read-only server needs the others")
+    c.until("writes without the copy", lambda: c.call(2, "PUT", "/collections/c/docs/x?pk=p1", {"id": "x", "pk": "p1"})[0] in (200, 201))
+    c.network.cut = None
+    c.until("copy catches up", lambda: ("p1", "x") in everything(c, 5, "eventual"))
+    leaders = c.call(5, "GET", "/status")[1]["leaders"]
+    if 5 in leaders:
+        raise SystemExit(f"ERROR: a read-only server leads: {leaders}")
+    c.start(0)
+    c.until("all ready", lambda: c.call(0, "GET", "/health")[0] == 200)
+    c.close()
+
+
+if __name__ == "__main__":
+    failed = []
+
+    def guarded(name, job):
+        try:
+            print(name, "ok", job() or "", flush=True)
+        except BaseException as e:
+            failed.append(name)
+            print(name, "FAILED:", repr(e), flush=True)
+
+    jobs = [("failures", failures), ("straggler", left_behind), ("sessions and majority", sessions_and_minority), ("many servers", many_servers)]
+    threads = [threading.Thread(target=guarded, args=j) for j in jobs]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    sys.exit(1 if failed else 0)

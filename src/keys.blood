@@ -1,0 +1,180 @@
+/// Keys inside a partition. The bytes of a key sort exactly like the thing the key describes;
+/// range queries and paging rely on that.
+///
+///   c                                            counter of the last change
+///   d · collection · partition key · id          document
+///   i · collection · path · value · partition key · id   index entry
+///   f · collection · counter                     change feed: the last change of each document
+///   e · collection · expiry · partition key · id  documents that expire
+///   x · collection                               collection has been dropped
+///   a                                            last applied log entry
+/// Only in the partition that manages the collections:
+///   C · name    n    q · collection              definition, next id, still to be cleaned up
+namespace bloodbank
+
+pub const COUNTER_KEY: [u8; 1] = b"c"
+pub const TAG_DOC: u8 = 'd'
+pub const TAG_INDEX: u8 = 'i'
+pub const TAG_FEED: u8 = 'f'
+pub const TAG_EXPIRY: u8 = 'e'
+pub const TAG_DROPPED: u8 = 'x'
+pub const APPLIED_KEY: [u8; 1] = b"a"
+pub const TAG_NAME: u8 = 'C'
+pub const NEXT_ID_KEY: [u8; 1] = b"n"
+pub const TAG_UNCLEAN: u8 = 'q'
+
+/// The index keeps no more of a text than this. Filters therefore always re-check the document.
+pub const INDEX_TEXT_BYTES: u64 = 256
+
+priv const KIND_NULL: u8 = 0x10
+priv const KIND_FALSE: u8 = 0x20
+priv const KIND_TRUE: u8 = 0x30
+priv const KIND_NUMBER: u8 = 0x40
+priv const KIND_TEXT: u8 = 0x50
+
+/// A value that can be filtered and sorted by. Objects and arrays are not among them.
+@derive(Eq, Show)
+pub enum Scalar {
+    Null
+    Bool(bool)
+    Num(f64)
+    Text(str)
+}
+
+/// Appends `raw` so that its order is preserved: `00` becomes `00 FF`, the end is `00 01`.
+pub fn push_text_key(mut k: std.bytes.Bytes, raw: [u8]) {
+    for b in raw {
+        k.push_byte(b)
+        if b == 0 { k.push_byte(0xff) }
+    }
+    k.push_byte(0)
+    k.push_byte(1)
+}
+
+/// The position after the text starting at `at`, or `.None` if its end is missing.
+pub fn skip_text_key(k: [u8], at: u64) -> Option<u64> {
+    let i = at
+    while i + 1 < k.len() {
+        if k[i] != 0 {
+            i += 1
+        } else if k[i + 1] == 1 {
+            return .Some(i + 2)
+        } else {
+            i += 2
+        }
+    }
+    .None
+}
+
+/// An `f64` as eight bytes that sort like the numbers do. `-0` becomes `0`.
+priv fn sortable_bits(x: f64) -> u64 {
+    let bits = (if x == 0.0 { 0.0 } else { x }).to_bits()
+    let sign: u64 = 0x8000_0000_0000_0000
+    if bits & sign == 0 { bits | sign } else { ~bits }
+}
+
+/// Appends `s` with a type byte, texts cut to `max_text` bytes.
+pub fn push_scalar_key(mut k: std.bytes.Bytes, s: Scalar, max_text: u64) {
+    match s {
+        .Null => k.push_byte(KIND_NULL)
+        .Bool(b) => k.push_byte(if b { KIND_TRUE } else { KIND_FALSE })
+        .Num(x) => {
+            k.push_byte(KIND_NUMBER)
+            k.push_u64_be(sortable_bits(x))
+        }
+        .Text(t) => {
+            k.push_byte(KIND_TEXT)
+            let raw = std.bytes.of_str(t)
+            push_text_key(mut k, raw.view_of()[0..std.num.min(raw.len(), max_text)])
+        }
+    }
+}
+
+priv fn skip_scalar_key(k: [u8], at: u64) -> Option<u64> {
+    if at >= k.len() { return .None }
+    match k[at] {
+        0x40 => if at + 9 <= k.len() { .Some(at + 9) } else { .None }
+        0x50 => skip_text_key(k, at + 1)
+        _ => .Some(at + 1)
+    }
+}
+
+/// `tag` and collection id, the common start of all keys of a collection.
+pub fn collection_prefix(tag: u8, collection: u32) -> std.bytes.Bytes {
+    let k = std.bytes.Bytes.with_capacity(64)
+    k.push_byte(tag)
+    k.push_u32_be(collection)
+    k
+}
+
+pub fn doc_key(collection: u32, pk: str, id: str) -> Vec<u8> {
+    let k = collection_prefix(TAG_DOC, collection)
+    push_text_key(mut k, pk)
+    push_text_key(mut k, id)
+    k.into_vec()
+}
+
+/// Start of all index entries for `path`.
+pub fn index_path_prefix(collection: u32, path: str) -> std.bytes.Bytes {
+    let k = collection_prefix(TAG_INDEX, collection)
+    push_text_key(mut k, path)
+    k
+}
+
+/// Where the partition key and id begin inside an index key.
+pub fn index_key_tail(k: [u8]) -> Option<u64> {
+    let .Some(value_at) = skip_text_key(k, 5) else { return .None }
+    skip_scalar_key(k, value_at)
+}
+
+/// The document key for an index key; both end the same way.
+pub fn doc_key_of_index(k: [u8]) -> Option<Vec<u8>> {
+    let .Some(tail) = index_key_tail(k) else { return .None }
+    let out = std.bytes.Bytes.with_capacity(k.len())
+    out.push_byte(TAG_DOC)
+    out.push_bytes(k[1..5])
+    out.push_bytes(k[tail..])
+    .Some(out.into_vec())
+}
+
+/// The smallest key after all keys that start with `prefix`.
+pub fn after_prefix(prefix: [u8]) -> Vec<u8> {
+    let out = prefix.to_vec()
+    while out.len() > 0 {
+        let last = out.len() - 1
+        if out[last] < 0xff {
+            out[last] = out[last] + 1
+            return out
+        }
+        out.truncate(last)
+    }
+    // Only `FF` bytes: does not happen with our keys, they start with a letter.
+    out.push(0xff)
+    out
+}
+
+/// The smallest key greater than `k`.
+pub fn after_key(k: [u8]) -> Vec<u8> {
+    let out = k.to_vec()
+    out.push(0)
+    out
+}
+
+pub fn name_key(name: str) -> Vec<u8> {
+    let k = std.bytes.Bytes.new()
+    k.push_byte(TAG_NAME)
+    k.push_str(name)
+    k.into_vec()
+}
+
+/// `tag` · collection · `number`, followed by `tail`.
+pub fn numbered_key(tag: u8, collection: u32, number: u64, tail: [u8]) -> Vec<u8> {
+    let k = collection_prefix(tag, collection)
+    k.push_u64_be(number)
+    k.push_bytes(tail)
+    k.into_vec()
+}
+
+/// Which of the `count` partitions a partition key belongs to. Must never change: it decides where
+/// existing documents are found.
+pub fn partition_of(pk: str, count: u64) -> u64 { std.hash.fnv1a(pk) % count }

@@ -1,0 +1,139 @@
+/// Everything that changes the data. In a cluster, every server applies the same commands in the same
+/// order and must get the same result. That is why the time is part of the command.
+namespace bloodbank
+
+pub enum Command {
+    Write(Write)
+    /// Removes some of the expired documents.
+    Expire { collection: Collection, now: u64 }
+    /// Locks a dropped collection and removes some of its data.
+    Purge { id: u32 }
+    // Only in the partition that manages the collections.
+    Create(CollectionInfo)
+    Drop { name: str }
+    /// All data of the dropped collection is gone.
+    Forget { id: u32 }
+}
+
+@derive(Eq, Show)
+pub enum Outcome {
+    Written(Vec<Written>)
+    /// Whether there is more to remove.
+    More(bool)
+    Created
+    Dropped { id: u32 }
+    Done
+}
+
+priv const MAX_CHANGES: u64 = 100_000
+
+priv fn put_guard(mut b: std.bytes.Bytes, g: Guard) {
+    match g {
+        .Always => b.push_byte(0)
+        .Exists => b.push_byte(1)
+        .Absent => b.push_byte(2)
+        .Etag(tags) => {
+            b.push_byte(3)
+            b.push_u32_be(tags.len().to_u32())
+            for t in tags { b.push_u64_be(t) }
+        }
+    }
+}
+
+priv fn read_guard(mut r: Reader) -> Guard fails { std.Malformed } {
+    match r.u8()? {
+        0 => .Always
+        1 => .Exists
+        2 => .Absent
+        3 => {
+            let n = r.count(MAX_CHANGES)?
+            .Etag([r.u64()? for _ in 0..n])
+        }
+        _ => fail std.Malformed { at: 0 }
+    }
+}
+
+priv fn action_code(a: Action) -> u8 { match a { .Create => 0, .Upsert => 1, .Replace => 2, .Delete => 3 } }
+
+priv fn read_action(mut r: Reader) -> Action fails { std.Malformed } {
+    match r.u8()? { 0 => .Create, 1 => .Upsert, 2 => .Replace, 3 => .Delete, _ => fail std.Malformed { at: 0 } }
+}
+
+priv fn read_collection(mut r: Reader) -> Collection fails { std.Malformed } {
+    Collection.decode(r.text()?) catch { _ => fail std.Malformed { at: 0 } }
+}
+
+pub fn Command.encode(c: Command) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    match c {
+        .Write(w) => {
+            b.push_byte(0)
+            put_bytes(mut b, w.collection.encode())
+            put_bytes(mut b, w.pk)
+            b.push_u64_be(w.now)
+            b.push_u32_be(w.changes.len().to_u32())
+            for ch in w.changes {
+                b.push_byte(action_code(ch.action))
+                put_bytes(mut b, ch.id)
+                put_guard(mut b, ch.guard)
+                match ch.doc {
+                    .Some(d) => {
+                        b.push_byte(1)
+                        b.push_u64_be(d.ttl)
+                        put_bytes(mut b, d.text)
+                    }
+                    .None => b.push_byte(0)
+                }
+            }
+        }
+        .Expire { collection, now } => {
+            b.push_byte(1)
+            put_bytes(mut b, collection.encode())
+            b.push_u64_be(now)
+        }
+        .Purge { id } => { b.push_byte(2); b.push_u32_be(id) }
+        .Create(info) => { b.push_byte(3); put_bytes(mut b, std.json.encode(info)) }
+        .Drop { name } => { b.push_byte(4); put_bytes(mut b, name) }
+        .Forget { id } => { b.push_byte(5); b.push_u32_be(id) }
+    }
+    b.into_vec()
+}
+
+pub fn Command.decode(raw: [u8]) -> Command fails { std.Malformed } {
+    let r = Reader.new(raw)
+    let out: Command = match r.u8()? {
+        0 => {
+            let c = read_collection(mut r)?
+            let pk = r.text()?
+            let now = r.u64()?
+            let n = r.count(MAX_CHANGES)?
+            let changes: Vec<Change> = []
+            for _ in 0..n {
+                let action = read_action(mut r)?
+                let id = r.text()?
+                let guard = read_guard(mut r)?
+                let doc: Option<Document> = .None
+                if r.bool()? {
+                    let ttl = r.u64()?
+                    let text = r.text()?
+                    // The index is computed here instead of being sent along: fewer bytes, same result.
+                    let entries = index_entries(text, c, pk, id)
+                    doc = .Some(Document { id: id.clone(), pk: pk.clone(), ttl, text, entries })
+                }
+                changes.push(Change { action, id, doc, guard })
+            }
+            .Write(Write { collection: c, pk, changes, now })
+        }
+        1 => {
+            let collection = read_collection(mut r)?
+            .Expire { collection, now: r.u64()? }
+        }
+        2 => .Purge { id: r.u32()? }
+        3 => .Create(std.json.decode<CollectionInfo>(r.text()?) catch { _ => fail std.Malformed { at: 0 } })
+        4 => .Drop { name: r.text()? }
+        5 => .Forget { id: r.u32()? }
+        _ => fail std.Malformed { at: 0 }
+    }
+    r.end()?
+    out
+}

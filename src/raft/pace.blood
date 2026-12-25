@@ -1,0 +1,37 @@
+namespace bloodbank.raft
+
+/// A server waits at least this many ticks without a leader before it starts an election.
+pub const ELECTION_TICKS: u64 = 10
+
+/// Turns regular ticks into elections and heartbeats. Time does not matter for the safety of [[Raft]],
+/// only for whether it makes progress.
+@derive(Copy, Eq, Show)
+pub struct Pace {
+    priv waited: u64
+    priv limit: u64
+}
+
+priv fn wait_for(roll: u64) -> u64 { ELECTION_TICKS + roll % ELECTION_TICKS }
+
+pub fn Pace.new(roll: u64) -> Pace { Pace { waited: 0, limit: wait_for(roll) } }
+
+/// One tick has passed. `roll` is a random number; different waiting times keep candidates from
+/// splitting the vote over and over.
+pub fn Pace.tick(mut p: Pace, mut r: Raft, roll: u64) {
+    if r.role == .Leader {
+        p.waited = 0
+        r.heard = false
+        r.heartbeat()
+        return
+    }
+    if r.heard {
+        r.heard = false
+        p.waited = 0
+    }
+    p.waited += 1
+    if p.waited >= p.limit {
+        p.waited = 0
+        p.limit = wait_for(roll)
+        r.campaign()
+    }
+}

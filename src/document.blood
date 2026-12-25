@@ -1,0 +1,255 @@
+/// Documents: validate them, extract partition key and id, find the fields for index and filters.
+///
+/// [[index_entries]] and [[resolve]] must see the same values, otherwise a query using the index would
+/// find something else than a full scan.
+namespace bloodbank
+
+pub const MAX_ID_BYTES: u64 = 255
+pub const MAX_PK_BYTES: u64 = 1024
+pub const MAX_DOC_BYTES: u64 = 1_048_576
+/// Deeper paths are stored but not indexed.
+pub const MAX_INDEX_PATH_BYTES: u64 = 512
+pub const MAX_INDEX_ENTRIES: u64 = 20_000
+
+/// One step of a path like `items[].name`.
+@derive(Eq, Show)
+pub enum Step {
+    Field(str)
+    Items
+}
+
+/// A path as used by filters and collections, together with its steps.
+@derive(Eq, Show)
+pub struct Path {
+    pub text: str
+    pub steps: Vec<Step>
+}
+
+/// Fields with other names cannot be reached by a path and are not indexed.
+priv fn addressable(name: str) -> bool {
+    !(name.is_empty() || name.contains(".") || name.contains("[") || name.contains("]"))
+}
+
+/// Reads `a.b`, `tags[]`, `items[].name`.
+pub fn Path.parse(text: str) -> Path fails { Fault } {
+    let steps: Vec<Step> = []
+    for part in text.split(".") {
+        let name = part.clone()
+        let lists: u64 = 0
+        while name.ends_with("[]") {
+            name = name[0..name.len() - 2].clone()
+            lists += 1
+        }
+        if !addressable(name) { fail bad_request("The path \"$text\" is invalid. Use forms like \"a.b\" and \"tags[]\".") }
+        steps.push(.Field(name))
+        for _ in 0..lists { steps.push(.Items) }
+    }
+    Path { text: text.clone(), steps }
+}
+
+pub fn Path.has_items(p: Path) -> bool { p.steps.contains(.Items) }
+
+/// The comparable value, or `.None` for objects, arrays and numbers outside the range of `f64`.
+pub fn scalar_of(v: std.json.Value) -> Option<Scalar> {
+    match v {
+        .Null => .Some(.Null)
+        .Bool { value } => .Some(.Bool(value))
+        .Str { value } => .Some(.Text(value.clone()))
+        .Number { .. } => if v.as_f64() is .Some(x) { .Some(.Num(x)) } else { .None }
+        .List { .. } | .Object { .. } => .None
+    }
+}
+
+/// Collects all values that `steps[at..]` reaches in `v`. With `[]` there can be several.
+pub fn resolve(v: std.json.Value, steps: [Step], at: u64, mut out: Vec<Scalar>) {
+    if at == steps.len() {
+        if scalar_of(v) is .Some(s) { out.push(s) }
+        return
+    }
+    match steps[at] {
+        .Field(name) => if v.get_view(name) is .Some(inner) { resolve(inner, steps, at + 1, mut out) }
+        .Items => for i in 0..v.len() {
+            if v.at_view(i) is .Some(item) { resolve(item, steps, at + 1, mut out) }
+        }
+    }
+}
+
+/// Whether `path` or something above it is excluded from the index.
+pub fn is_excluded(path: str, exclude: [str]) -> bool {
+    for ex in exclude {
+        if path == ex { return true }
+        if path.starts_with(ex) {
+            let next = path.byte(ex.len())
+            if next == '.' || next == '[' { return true }
+        }
+    }
+    false
+}
+
+/// A document that may be written.
+pub struct Document {
+    pub id: str
+    pub pk: str
+    /// Compact JSON without `_etag`. Always has at least one field.
+    pub text: str
+    /// Seconds until it expires, 0 means never.
+    pub ttl: u64
+    /// All index keys, sorted and without duplicates.
+    pub entries: Vec<Vec<u8>>
+}
+
+priv fn check_text(what: str, value: str, max: u64) fails { Fault } {
+    if value.is_empty() { fail bad_request("$what must not be empty.") }
+    if value.len() > max { fail bad_request("$what must be at most $max bytes long.") }
+}
+
+/// Only allows ids that can appear in a URL. `http` rejects the others even when encoded; such
+/// documents could be created but never be read or deleted again.
+pub fn check_id(id: str) fails { Fault } {
+    check_text("The id", id, MAX_ID_BYTES)?
+    for b in std.bytes.of_str(id) {
+        if b < 0x20 || b == 0x7f || b == '/' || b == '\\' || b == '?' || b == '#' {
+            fail bad_request("The id must not contain control characters or any of / \\ ? #.")
+        }
+    }
+    if id.ends_with(".") || id.ends_with(" ") { fail bad_request("The id must not end with a dot or a space.") }
+}
+pub fn check_pk(pk: str) fails { Fault } { check_text("The partition key", pk, MAX_PK_BYTES)? }
+
+/// Rejects objects that contain the same field name twice: readers would disagree about which value
+/// counts, and the index would contain both.
+priv fn check_names(v: std.json.Value) fails { Fault } {
+    match v {
+        .Object { keys, values } => {
+            let names: Vec<str> = Vec.with_capacity(keys.len())
+            for i in 0..keys.len() { names.push(keys.get(i).clone()) }
+            names.sort()
+            for i in 1..names.len() {
+                if names[i - 1] == names[i] { fail bad_request("The field \"${names[i]}\" appears more than once in an object.") }
+            }
+            for i in 0..values.len() { check_names(values.get(i))? }
+        }
+        .List { items } => for i in 0..items.len() { check_names(items.get(i))? }
+        _ => {}
+    }
+}
+
+/// Reads JSON from a request and rejects duplicate field names.
+pub fn parse_json(bytes: [u8]) -> std.json.Value fails { Fault } {
+    let v = std.json.Value.parse_bytes(bytes) catch {
+        _ => fail bad_request("The body is not valid JSON.")
+    }
+    check_names(v)?
+    v
+}
+
+priv fn single_text(v: std.json.Value, path: Path) -> Option<str> {
+    let found: Vec<Scalar> = []
+    resolve(v, path.steps, 0, mut found)
+    if found.len() != 1 { return .None }
+    if found[0] is .Text(t) { .Some(t.clone()) } else { .None }
+}
+
+/// Validates `v` and prepares it for writing. `id` fills in a missing id in the document and must match
+/// it otherwise. An `_etag` sent along is dropped.
+pub fn prepare(v: std.json.Value, c: Collection, id: Option<str>) -> Document fails { Fault } {
+    let .Object { keys, values } = v else { fail bad_request("A document must be a JSON object.") }
+    let doc_id: str = match v.get_view("id") {
+        .Some(found) => {
+            let .Some(text) = found.as_str() else { fail bad_request("The field \"id\" must be a string.") }
+            if id is .Some(want) {
+                if want != text { fail bad_request("The id in the document does not match the given id.") }
+            }
+            text
+        }
+        .None => {
+            let .Some(want) = id else { fail bad_request("The document has no \"id\" field.") }
+            want.clone()
+        }
+    }
+    check_id(doc_id)?
+    let .Some(pk) = single_text(v, c.pk_path) else {
+        fail bad_request("The document has no partition key: \"${c.pk_path.text}\" must be a string.")
+    }
+    check_pk(pk)?
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if v.get_view("id") is .None {
+        w.key("id")
+        w.str(doc_id)
+    }
+    for i in 0..keys.len() {
+        if keys.get(i) == "_etag" { continue }
+        w.key(keys.get(i))
+        w.value(values.get(i))
+    }
+    w.end_object()
+    let text = w.finish()
+    if text.len() > MAX_DOC_BYTES {
+        fail Fault { status: 413, code: "document_too_large", message: "A document must be at most $MAX_DOC_BYTES bytes." }
+    }
+    let entries = index_entries(text, c, pk, doc_id)
+    if entries.len() > MAX_INDEX_ENTRIES {
+        fail bad_request("The document has more than $MAX_INDEX_ENTRIES indexed values. Exclude large fields from the index.")
+    }
+    Document { id: doc_id, pk, text, ttl: ttl_of(v, c)?, entries }
+}
+
+/// The time to live in seconds. The document field `ttl` only counts if the collection allows expiry.
+priv fn ttl_of(v: std.json.Value, c: Collection) -> u64 fails { Fault } {
+    if c.ttl == 0 { return 0 }
+    let seconds = c.ttl
+    if v.get_view("ttl") is .Some(own) {
+        let .Some(n) = own.as_i64() else { fail bad_request("\"ttl\" must be a whole number of seconds, or -1 for never.") }
+        if n == 0 || n < -1 || n > MAX_TTL_SECONDS { fail bad_request("\"ttl\" must be -1 or a number from 1 to $MAX_TTL_SECONDS.") }
+        seconds = n
+    }
+    if seconds < 0 { 0 } else { seconds.to_u64() }
+}
+
+/// The index keys for a stored document, sorted and without duplicates.
+pub fn index_entries(text: str, c: Collection, pk: str, id: str) -> Vec<Vec<u8>> {
+    let found: Vec<Vec<u8>> = []
+    let v = std.json.Value.parse(text) ?? std.json.Value.Null
+    let tail = std.bytes.Bytes.new()
+    push_text_key(mut tail, pk)
+    push_text_key(mut tail, id)
+    collect_entries(v, "", c, tail.view_of(), mut found)
+    found.sort_by { a, b => std.bytes.cmp(a, b) }
+    let out: Vec<Vec<u8>> = Vec.with_capacity(found.len())
+    for k in move found {
+        if out.len() > 0 && out[out.len() - 1] == k { continue }
+        out.push(k)
+    }
+    out
+}
+
+priv fn collect_entries(v: std.json.Value, path: str, c: Collection, tail: [u8], mut out: Vec<Vec<u8>>) {
+    if path.len() > MAX_INDEX_PATH_BYTES || is_excluded(path, c.exclude) { return }
+    match v {
+        .Object { keys, values } => for i in 0..keys.len() {
+            let name = keys.get(i)
+            if !addressable(name) { continue }
+            let inner = if path.is_empty() { name.clone() } else { "$path.$name" }
+            collect_entries(values.get(i), inner, c, tail, mut out)
+        }
+        .List { items } => {
+            let inner = "$path[]"
+            for i in 0..items.len() { collect_entries(items.get(i), inner, c, tail, mut out) }
+        }
+        _ => if scalar_of(v) is .Some(s) {
+            let k = index_path_prefix(c.id, path)
+            push_scalar_key(mut k, s, INDEX_TEXT_BYTES)
+            k.push_bytes(tail)
+            out.push(k.into_vec())
+        }
+    }
+}
+
+/// The stored document with its current `_etag`, the way readers get it.
+pub fn with_etag(text: str, etag: u64) -> str {
+    let out = "{\"_etag\":\"$etag\","
+    out.push(text[1..])
+    out
+}

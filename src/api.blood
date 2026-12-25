@@ -1,0 +1,371 @@
+/// The HTTP interface. The reactor accepts requests, worker threads answer them, because each one may
+/// have to wait for the disk.
+namespace bloodbank
+
+/// Large enough for a batch; a single document has a tighter limit.
+pub const MAX_BODY_BYTES: u64 = 8_388_608
+priv const MAX_OPERATIONS: u64 = 1000
+
+priv const ROUTE_HEALTH: u32 = 1
+priv const ROUTE_LIST: u32 = 2
+priv const ROUTE_CREATE: u32 = 3
+priv const ROUTE_INFO: u32 = 4
+priv const ROUTE_DROP: u32 = 5
+priv const ROUTE_INSERT: u32 = 6
+priv const ROUTE_GET: u32 = 7
+priv const ROUTE_PUT: u32 = 8
+priv const ROUTE_DELETE: u32 = 9
+priv const ROUTE_BATCH: u32 = 10
+priv const ROUTE_QUERY: u32 = 11
+priv const ROUTE_CHANGES: u32 = 12
+priv const ROUTE_STATUS: u32 = 13
+
+pub layer Exchange.Api: http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_with_plan(.Get, "/health", ROUTE_HEALTH, .Discard)?
+        b.add_with_plan(.Get, "/collections", ROUTE_LIST, .Worker {})?
+        b.add_with_plan(.Post, "/collections", ROUTE_CREATE, .Worker {})?
+        b.add_with_plan(.Get, "/collections/{c}", ROUTE_INFO, .Worker {})?
+        b.add_with_plan(.Delete, "/collections/{c}", ROUTE_DROP, .Worker {})?
+        b.add_with_plan(.Post, "/collections/{c}/docs", ROUTE_INSERT, .Worker {})?
+        b.add_with_plan(.Get, "/collections/{c}/docs/{id}", ROUTE_GET, .Worker {})?
+        b.add_with_plan(.Put, "/collections/{c}/docs/{id}", ROUTE_PUT, .Worker {})?
+        b.add_with_plan(.Delete, "/collections/{c}/docs/{id}", ROUTE_DELETE, .Worker {})?
+        b.add_with_plan(.Post, "/collections/{c}/batch", ROUTE_BATCH, .Worker {})?
+        b.add_with_plan(.Post, "/collections/{c}/query", ROUTE_QUERY, .Worker {})?
+        b.add_with_plan(.Post, "/collections/{c}/changes", ROUTE_CHANGES, .Worker {})?
+        b.add_with_plan(.Get, "/status", ROUTE_STATUS, .Worker {})?
+    }
+
+    /// Runs on the reactor: only the health check and everything without a route.
+    fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        .Reply(if meta.route_id == ROUTE_HEALTH { json(200, "{\"status\":\"ok\"}") } else {
+            fault_response(if meta.match_status == 405 {
+                Fault { status: 405, code: "method_not_allowed", message: "This method is not available here." }
+            } else {
+                Fault { status: 404, code: "route_not_found", message: "This address does not exist." }
+            })
+        })
+    }
+}
+
+/// Who may do what.
+pub struct Access {
+    /// Rejects requests that arrive under a foreign host name. Without a key, a website in the browser
+    /// could otherwise reach the database through DNS rebinding.
+    pub local_only: bool
+    /// Empty means no authentication.
+    pub key: str
+}
+
+pub layer WorkerHandler.Api(engine: Engine, access: Access): http.WorkerHandler needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        .Reply(try {
+            if access.local_only { check_host(req.header("Host") ?? "")? }
+            if !access.key.is_empty() { check_key(access.key, req.bearer() ?? "")? }
+            answer(engine, req)?
+        } catch { fault => fault_response(fault) })
+    }
+}
+
+priv fn check_key(want: str, got: str) fails { Fault } {
+    // Constant-time comparison, otherwise the key could be guessed character by character.
+    if !std.crypto.ct_eq(std.bytes.of_str(want), std.bytes.of_str(got)) {
+        fail Fault { status: 401, code: "unauthorized", message: "The key is missing or wrong. Send it with \"Authorization: Bearer …\"." }
+    }
+}
+
+/// How up to date the answer should be, from `Consistency` and `Session-Token`.
+priv fn freshness(req: http.Request, e: Engine) -> Freshness fails { Fault } {
+    let want = req.header("Consistency") ?? "strong"
+    if want == "strong" { return .Strong }
+    if want == "eventual" { return .Any }
+    if want == "session" { return .Session(Session.parse(req.header("Session-Token") ?? "", e.partitions())?) }
+    fail bad_request("\"Consistency\" must be strong, session or eventual.")
+}
+
+/// Adds to the token of the request what this response has seen.
+priv fn with_session(move r: http.Response, req: http.Request, e: Engine, seen: [(u64, u64)]) -> http.Response {
+    let s = Session.parse(req.header("Session-Token") ?? "", e.partitions()) ?? Session {}
+    for one in seen { s.raise(one.0, one.1) }
+    r.with_header("Session-Token", s.text())
+}
+
+priv fn check_host(host: str) fails { Fault } {
+    let name = if host.ends_with("]") { host.clone() } else {
+        let parts = host.split(":")
+        if parts.len() == 2 { parts[0].clone() } else if host.starts_with("[::1]:") { "[::1]" } else { host.clone() }
+    }
+    if name != "localhost" && name != "127.0.0.1" && name != "[::1]" {
+        fail Fault { status: 403, code: "host_not_allowed", message: "The database only answers under localhost and 127.0.0.1." }
+    }
+}
+
+priv fn json(status: u16, move text: str) -> http.Response {
+    http.Response.text(status, move text).with_content_type("application/json")
+}
+
+priv fn fault_response(f: Fault) -> http.Response {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("error")
+    w.begin_object()
+    w.key("code")
+    w.str(f.code)
+    w.key("message")
+    w.str(f.message)
+    if f.operation is .Some(i) {
+        w.key("operation")
+        w.u64(i)
+    }
+    w.end_object()
+    w.end_object()
+    json(f.status, w.finish())
+}
+
+/// A part of the address without percent encoding.
+priv fn segment(req: http.Request, i: u64) -> str {
+    let out = ""
+    std.enc.push_percent_decode_lossy(mut out, req.param(i) ?? "")
+    out
+}
+
+/// The partition key from `?pk=…`.
+priv fn query_pk(req: http.Request) -> Option<str> fails { Fault } {
+    let raw = std.bytes.to_str(req.query()) ?? ""
+    let found: Option<str> = .None
+    for part in raw.split("&") {
+        if part.is_empty() { continue }
+        if !part.starts_with("pk=") { fail bad_request("After the question mark, only \"pk\" is allowed.") }
+        if found is .Some(_) { fail bad_request("\"pk\" may only appear once.") }
+        let text = ""
+        std.enc.push_percent_decode_form_lossy(mut text, part[3..])
+        found = .Some(text)
+    }
+    found
+}
+
+priv fn required_pk(req: http.Request) -> str fails { Fault } {
+    let .Some(pk) = query_pk(req)? else { fail bad_request("The partition key is missing. Add ?pk=… to the address.") }
+    check_pk(pk)?
+    pk
+}
+
+/// Requires `application/json`. Browsers ask for permission first, which they never get here, so
+/// foreign websites cannot write anything.
+priv fn body(req: http.Request) -> std.json.Value fails { Fault } {
+    let kind = req.header("Content-Type") ?? ""
+    if !kind.lower().starts_with("application/json") {
+        fail Fault { status: 415, code: "json_required", message: "Send the body with \"Content-Type: application/json\"." }
+    }
+    parse_json(req.body_bytes())?
+}
+
+/// The counters from a list like `"12", "13"`. Foreign and weak tags never match.
+priv fn etag_list(text: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for part in text.split(",") {
+        let t = part.trim()
+        if t.len() > 2 && t.starts_with("\"") && t.ends_with("\"") {
+            let n: Option<u64> = try std.num.parse_u64(t[1..t.len() - 1])
+            if n is .Some(tag) { out.push(tag) }
+        }
+    }
+    out
+}
+
+priv fn guard_of(req: http.Request) -> Guard fails { Fault } {
+    let none = req.header("If-None-Match")
+    if req.header("If-Match") is .Some(tags) {
+        if none is .Some(_) { fail bad_request("If-Match and If-None-Match cannot be combined.") }
+        return if tags.trim() == "*" { .Exists } else { .Etag(etag_list(tags)) }
+    }
+    if none is .Some(tags) {
+        if tags.trim() != "*" { fail bad_request("For writes, only \"If-None-Match: *\" is possible.") }
+        return .Absent
+    }
+    .Always
+}
+
+priv fn new_id() -> str needs { std.sys.Random } fails { Fault } {
+    let id = std.Uuid.v4() catch { _ => fail Fault { status: 500, code: "random_unavailable", message: "The system provides no random numbers." } }
+    id.text()
+}
+
+priv fn push_written(mut w: std.json.Writer, one: Written, deleted: bool) {
+    w.begin_object()
+    w.key("id")
+    w.str(one.id)
+    if !deleted {
+        w.key("_etag")
+        w.str("${one.etag}")
+    }
+    w.end_object()
+}
+
+priv fn written_response(req: http.Request, e: Engine, status: u16, pk: str, one: Written) -> http.Response {
+    let w = std.json.Writer.new()
+    push_written(mut w, one, false)
+    with_session(json(status, w.finish()).with_header("ETag", "\"${one.etag}\""), req, e, [(e.partition_of(pk), one.etag)])
+}
+
+priv fn answer(e: Engine, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Fault } {
+    match req.route_id() {
+        ROUTE_LIST => json(200, "{\"collections\":${std.json.encode(e.collections()?)}}")
+        ROUTE_CREATE => {
+            let v = body(req)?
+            check_fields(v, "A collection", ["name", "partition_key", "exclude", "ttl"])?
+            let info = std.json.decode<CollectionInfo>(v.encode()) catch {
+                _ => fail bad_request("A collection needs \"name\" and \"partition_key\" as strings; \"exclude\" is a list of paths, \"ttl\" a number of seconds.")
+            }
+            e.create_collection(info)?
+            json(201, std.json.encode(info))
+        }
+        ROUTE_INFO => json(200, std.json.encode(e.collection(segment(req, 0))?.info()))
+        ROUTE_DROP => {
+            e.drop_collection(segment(req, 0))?
+            http.Response.no_content()
+        }
+        ROUTE_INSERT => {
+            let c = e.collection(segment(req, 0))?
+            let v = body(req)?
+            let doc = prepare(v, c, if v.get_view("id") is .None { .Some(new_id()?) } else { .None })?
+            written_response(req, e, 201, doc.pk.clone(), write_one(e, c, .Create, doc, .Always)?)
+        }
+        ROUTE_GET => get_document(e, req)?
+        ROUTE_PUT => {
+            let c = e.collection(segment(req, 0))?
+            let doc = prepare(body(req)?, c, .Some(segment(req, 1)))?
+            if query_pk(req)? is .Some(pk) {
+                if pk != doc.pk { fail bad_request("The partition key in the address does not match the document.") }
+            }
+            let pk = doc.pk.clone()
+            let one = write_one(e, c, .Upsert, doc, guard_of(req)?)?
+            written_response(req, e, if one.created { 201 } else { 200 }, pk, one)
+        }
+        ROUTE_DELETE => {
+            let c = e.collection(segment(req, 0))?
+            let change = Change { action: .Delete, id: segment(req, 1), doc: .None, guard: guard_of(req)? }
+            check_id(change.id)?
+            let pk = required_pk(req)?
+            let gone = e.write(Write { collection: c, pk: pk.clone(), changes: [change], now: wall_ms() })?
+            with_session(http.Response.no_content(), req, e, [(e.partition_of(pk), gone[0].etag)])
+        }
+        ROUTE_BATCH => batch(e, req, e.collection(segment(req, 0))?, body(req)?)?
+        ROUTE_QUERY => query(e, req, e.collection(segment(req, 0))?, body(req)?)?
+        ROUTE_CHANGES => changes(e, e.collection(segment(req, 0))?, body(req)?)?
+        _ => json(200, e.status())
+    }
+}
+
+priv fn write_one(e: Engine, c: Collection, action: Action, move doc: Document, move guard: Guard) -> Written
+    needs { std.sys.Fs, std.sys.Clock } fails { Fault }
+{
+    let pk = doc.pk.clone()
+    let id = doc.id.clone()
+    let written = try e.write(Write { collection: c.clone(), pk, changes: [Change { action, id, doc: .Some(doc), guard }], now: wall_ms() })
+    match move written {
+        .Ok(all) => all[0].clone()
+        // The position in the batch means nothing for a single change.
+        .Err(fault) => fail Fault { operation: .None, ..fault }
+    }
+}
+
+priv fn get_document(e: Engine, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let pk = required_pk(req)?
+    let at = e.partition_of(pk)
+    let (doc, counter) = e.get(segment(req, 0), pk, segment(req, 1), freshness(req, e)?.level(at))?
+    let etag = "\"${doc.etag}\""
+    if req.header("If-None-Match") is .Some(tags) {
+        if tags.trim() == "*" || etag_list(tags).contains(doc.etag) { return with_session(http.Response.empty(304).with_header("ETag", etag), req, e, [(at, counter)]) }
+    }
+    with_session(json(200, with_etag(doc.text, doc.etag)).with_header("ETag", etag), req, e, [(at, counter)])
+}
+
+priv fn batch(e: Engine, req: http.Request, c: Collection, v: std.json.Value) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Fault } {
+    check_fields(v, "A batch", ["partition_key", "operations"])?
+    let .Some(pk) = text_field(v, "partition_key")? else { fail bad_request("A batch has no \"partition_key\".") }
+    check_pk(pk)?
+    let .Some(list) = v.get_view("operations") else { fail bad_request("A batch has no \"operations\".") }
+    if !list.is_array() || list.len() == 0 || list.len() > MAX_OPERATIONS {
+        fail bad_request("\"operations\" must be a list with 1 to $MAX_OPERATIONS entries.")
+    }
+    let changes: Vec<Change> = Vec.with_capacity(list.len())
+    for i in 0..list.len() {
+        if list.at_view(i) is .Some(item) {
+            match move (try parse_operation(item, c, pk)) {
+                .Ok(change) => changes.push(change)
+                .Err(fault) => fail Fault { operation: .Some(i), ..fault }
+            }
+        }
+    }
+    let deleted = [ch.action is .Delete for ch in changes]
+    let at = e.partition_of(pk)
+    let written = e.write(Write { collection: c.clone(), pk, changes, now: wall_ms() })?
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("results")
+    w.begin_array()
+    for i in 0..written.len() { push_written(mut w, written[i], deleted[i]) }
+    w.end_array()
+    w.end_object()
+    with_session(json(200, w.finish()), req, e, [(at, written[written.len() - 1].etag)])
+}
+
+priv fn parse_operation(v: std.json.Value, c: Collection, pk: str) -> Change needs { std.sys.Random } fails { Fault } {
+    check_fields(v, "A change", ["op", "id", "document", "if_match"])?
+    let op = text_field(v, "op")? ?? ""
+    let guard: Guard = match text_field(v, "if_match")? {
+        .Some(tag) => {
+            let n: Option<u64> = try std.num.parse_u64(tag)
+            .Etag(match n { .Some(x) => [x], .None => [] })
+        }
+        .None => .Always
+    }
+    let id = text_field(v, "id")?
+    if op == "delete" {
+        let .Some(gone) = id else { fail bad_request("A delete needs an \"id\".") }
+        check_id(gone)?
+        return Change { action: .Delete, id: gone, doc: .None, guard }
+    }
+    let action: Action = if op == "create" { .Create } else if op == "upsert" { .Upsert } else if op == "replace" { .Replace } else {
+        fail bad_request("\"op\" must be create, upsert, replace or delete.")
+    }
+    let .Some(raw) = v.get_view("document") else { fail bad_request("A change has no \"document\".") }
+    if id is .None && raw.get_view("id") is .None && action == .Create { id = .Some(new_id()?) }
+    let doc = prepare(raw, c, id)?
+    if doc.pk != pk { fail bad_request("All documents of a batch must have the same partition key.") }
+    Change { action, id: doc.id.clone(), doc: .Some(doc), guard }
+}
+
+priv fn push_documents(mut out: std.bytes.Bytes, documents: Vec<str>) {
+    out.push_str("{\"documents\":[")
+    for i in 0..documents.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(documents[i])
+    }
+    out.push_str("],\"continuation\":")
+}
+
+priv fn query(e: Engine, req: http.Request, c: Collection, v: std.json.Value) -> http.Response needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let r = e.query(c, Query.parse(v, c)?, freshness(req, e)?)?
+    let out = std.bytes.Bytes.new()
+    push_documents(mut out, r.documents)
+    out.push_str(std.json.encode(r.continuation))
+    out.push_str(",\"stats\":{\"index\":")
+    out.push_str(std.json.encode(r.index))
+    out.push_str(",\"keys_read\":${r.keys_read},\"documents_read\":${r.docs_read}}}")
+    with_session(json(200, out.to_str() catch { _ => fail storage_fault(.Corrupt) }), req, e, r.seen)
+}
+
+/// The continuation is always included, even if there is nothing new: it is used to ask again later.
+priv fn changes(e: Engine, c: Collection, v: std.json.Value) -> http.Response needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+    check_fields(v, "A request for changes", ["continuation", "limit"])?
+    let at = Session.parse(text_field(v, "continuation")? ?? "", e.partitions())?
+    let r = e.changes(c, mut at, limit_field(v)?)?
+    let out = std.bytes.Bytes.new()
+    push_documents(mut out, r.documents)
+    out.push_str(std.json.encode(at.text()))
+    out.push_byte('}')
+    json(200, out.to_str() catch { _ => fail storage_fault(.Corrupt) })
+}

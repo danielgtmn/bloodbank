@@ -1,0 +1,158 @@
+/// Stores what [[raft.Raft]] has to remember across a crash: term, vote and log.
+///
+/// All partitions of a server share one [[Ledger]]. The disk can only do so many syncs per second, and
+/// this way the groups share them instead of competing for them.
+namespace bloodbank
+
+priv const TAG_HEAD: u8 = 'h'
+priv const TAG_ENTRY: u8 = 'l'
+/// Compaction runs while everybody waits, so it should be rare.
+priv const LEDGER_MEMORY: u64 = 67_108_864
+
+priv struct Waiting { next: u64 = 0, batches: Vec<(u64, kv.WriteBatch)> = [], done: Map<u64, Option<kv.Error>> = Map.new() }
+
+/// The log file of a server.
+pub struct Ledger {
+    priv db: std.sync.Mutex<Option<kv.KvDb>>
+    priv queue: std.sync.Mutex<Waiting>
+}
+
+/// `.None` as folder means that this server needs no log.
+pub fn Ledger.open(dir: Option<str>) -> Ledger needs { std.sys.Fs } fails { kv.Error } {
+    let db: Option<kv.KvDb> = match dir {
+        // Entries are short-lived. Separate files for large values would only mean cleanup work.
+        .Some(path) => .Some(kv.KvDb.open_with(path, kv.Config { durability: .Stable, blob_threshold: 0, memtable_bytes: LEDGER_MEMORY })?)
+        .None => .None
+    }
+    Ledger { db: std.sync.Mutex.new<Option<kv.KvDb>>(move db), queue: std.sync.Mutex.new<Waiting>(Waiting {}) }
+}
+
+pub fn Ledger.close(move l: Ledger) needs { std.sys.Fs } {
+    let Ledger { db, queue } = move l
+    let _ = std.sync.Mutex.into_inner<Waiting>(move queue)
+    if move std.sync.Mutex.into_inner<Option<kv.KvDb>>(move db) is .Some(open) { kv.KvDb.close_quiet(move open) }
+}
+
+/// Writes `batch` durably, together with whatever other partitions are writing right now.
+priv fn Ledger.write(l: Ledger, move batch: kv.WriteBatch) needs { std.sys.Fs } fails { kv.Error } {
+    let ticket = l.queue.with { mut q =>
+        q.next += 1
+        q.batches.push((q.next, move batch))
+        q.next
+    }
+    let failed = l.db.with { mut db =>
+        let ready = l.queue.with { mut q => q.done.remove(ticket) }
+        if ready is .None {
+            let taken = l.queue.with { mut q => std.mem.take(mut q.batches) }
+            let whole = kv.WriteBatch.new()
+            for one in taken { whole.append_batch(one.1) }
+            let error = write_whole(mut db, whole)
+            l.queue.with { mut q =>
+                for one in taken { q.done.insert(one.0, error) }
+                ready = q.done.remove(ticket)
+            }
+        }
+        ready ?? .Some(kv.Error.Usage)
+    }
+    if failed is .Some(e) { fail e }
+}
+
+priv fn write_whole(mut db: Option<kv.KvDb>, batch: kv.WriteBatch) -> Option<kv.Error> needs { std.sys.Fs } {
+    let taken = std.mem.replace<Option<kv.KvDb>>(mut db, .None)
+    let .Some(open) = move taken else { return .Some(kv.Error.Usage) }
+    let wrote = try open.write_batch_with(batch, .Stable)
+    put_back(mut db, move open)
+    match wrote { .Ok(_) => .None, .Err(e) => .Some(e) }
+}
+
+priv fn put_back(mut db: Option<kv.KvDb>, move open: kv.KvDb) needs { std.sys.Fs } {
+    if move std.mem.replace<Option<kv.KvDb>>(mut db, .Some(move open)) is .Some(old) { kv.KvDb.close_quiet(move old) }
+}
+
+priv fn Ledger.scan(l: Ledger, prefix: [u8]) -> Vec<kv.Entry> needs { std.sys.Fs } fails { kv.Error } {
+    l.db.with { mut db => if db is .Some(open) { open.scan_prefix(prefix)? } else { fail kv.Error.Usage } }
+}
+
+@derive(Copy, Eq)
+priv struct Head {
+    term: u64 = 0
+    /// Server plus 1, 0 means no vote given.
+    vote: u64 = 0
+    base: u64 = 0
+    base_term: u64 = 0
+    /// Which folder holds the data.
+    state: u64 = 0
+}
+
+/// The log of one partition.
+pub struct Journal {
+    priv partition: u64
+    priv head: Head
+    /// Last stored entry.
+    priv last: u64
+}
+
+priv fn partition_prefix(tag: u8, partition: u64) -> std.bytes.Bytes {
+    let k = std.bytes.Bytes.with_capacity(11)
+    k.push_byte(tag)
+    k.push_u16_be(partition.to_u16())
+    k
+}
+
+priv fn entry_key(partition: u64, index: u64) -> Vec<u8> {
+    let k = partition_prefix(TAG_ENTRY, partition)
+    k.push_u64_be(index)
+    k.into_vec()
+}
+
+/// Opens the log and returns what Raft continues with.
+pub fn Journal.open(l: Ledger, partition: u64) -> (Journal, raft.Saved) needs { std.sys.Fs } fails { kv.Error } {
+    let head = Head {}
+    for found in l.scan(partition_prefix(TAG_HEAD, partition).view_of())? {
+        let v = found.value.view_of()
+        if v.len() != 40 { fail kv.Error.Corrupt }
+        head = Head { term: u64_of(v), vote: u64_of(v[8..]), base: u64_of(v[16..]), base_term: u64_of(v[24..]), state: u64_of(v[32..]) }
+    }
+    let log: Vec<raft.Entry> = []
+    for e in l.scan(partition_prefix(TAG_ENTRY, partition).view_of())? {
+        let index = u64_of(e.key.view_of()[3..])
+        if index != head.base + log.len() + 1 || e.value.len() < 8 { fail kv.Error.Corrupt }
+        log.push(raft.Entry { term: u64_of(e.value), data: e.value.view_of()[8..].to_vec() })
+    }
+    let voted_for: Option<u64> = if head.vote == 0 { .None } else { .Some(head.vote - 1) }
+    let last = head.base + log.len()
+    (Journal { partition, head, last }, raft.Saved { term: head.term, voted_for, base: head.base, base_term: head.base_term, log })
+}
+
+pub fn Journal.state(j: Journal) -> u64 { j.head.state }
+/// The durably stored term.
+pub fn Journal.term(j: Journal) -> u64 { j.head.term }
+
+/// Stores everything that changed since the last time, with a single sync. `state` is the folder that
+/// matches `r.base`.
+pub fn Journal.save(mut j: Journal, l: Ledger, mut r: raft.Raft, state: u64) needs { std.sys.Fs } fails { kv.Error } {
+    let vote: u64 = match r.voted_for { .Some(v) => v + 1, .None => 0 }
+    let head = Head { term: r.term, vote, base: r.base, base_term: r.base_term, state }
+    let last = r.last_index()
+    let batch = kv.WriteBatch.new()
+    if head != j.head {
+        let b = std.bytes.Bytes.with_capacity(40)
+        for n in [head.term, head.vote, head.base, head.base_term, head.state] { b.push_u64_be(n) }
+        batch.put(partition_prefix(TAG_HEAD, j.partition).view_of(), b.view_of())
+    }
+    for i in j.head.base + 1..=std.num.min(j.last, r.base) { batch.delete(entry_key(j.partition, i)) }
+    for i in std.num.max(last, j.head.base) + 1..=j.last { if i > r.base { batch.delete(entry_key(j.partition, i)) } }
+    if r.unsaved_from != 0 {
+        for i in std.num.max(r.unsaved_from, r.base + 1)..=last {
+            let e = r.entry(i)
+            let b = std.bytes.Bytes.with_capacity(8 + e.data.len())
+            b.push_u64_be(e.term)
+            b.push_bytes(e.data)
+            batch.put(entry_key(j.partition, i), b.view_of())
+        }
+    }
+    if !batch.is_empty() { l.write(move batch)? }
+    r.unsaved_from = 0
+    j.head = head
+    j.last = last
+}

@@ -1,0 +1,198 @@
+# Architecture
+
+How Bloodbank works, why it is built this way, and what it does not do. For usage see the [README](../README.md).
+
+## Decisions
+
+- **Blood** as the language, because this is an experiment. For real data, Rust would have been the recommendation:
+  Blood has no backwards compatibility before 1.0 and its ownership checker has known gaps.
+- **Cosmos DB as the model.** A partition key is mandatory from the start, because distribution, transactions and
+  parallelism all build on it.
+- **Storage is Blood's `kv` package**, an LSM tree with a write-ahead log and snapshots. `KvDb.get` needs exclusive
+  access, so every partition has its own `KvDb`.
+- **Not planned:** writes in several regions at once, request units, compatibility with the Cosmos SDKs.
+
+## Files
+
+| File | Content |
+|---|---|
+| `src/keys.blood` | Key encoding, assignment to partitions |
+| `src/document.blood`, `src/collection.blood` | Validation, finding the fields for index and filters |
+| `src/query.blood` | Parsing queries, choosing an access path, comparing |
+| `src/command.blood`, `src/partition.blood` | Commands that change data, and one partition that executes them |
+| `src/engine.blood` | All partitions, collections, routing, paging, maintenance |
+| `src/raft/` | Raft as pure logic, without clock, network or disk |
+| `src/group.blood`, `src/journal.blood` | Drives a Raft group, stores its log, transfers data |
+| `src/peers.blood`, `src/messages.blood`, `src/wire.blood` | Connections and messages between servers |
+| `src/api.blood`, `src/main.blood` | HTTP and program start |
+
+## Threads
+
+One reactor accepts HTTP requests and a worker pool answers them. All workers share one `Engine`. In a cluster every
+Raft group has a thread of its own, plus threads for connections and for requests from other servers.
+
+## Data in a partition
+
+The number of partitions is fixed when the data folder is created. A document belongs to partition
+`fnv1a(partition key) mod count`. One more partition holds the collections.
+
+| Key | Value |
+|---|---|
+| `d` · collection · partition key · id | counter, expiry, document as JSON |
+| `i` · collection · path · value · partition key · id | empty (index entry) |
+| `f` · collection · counter | partition key · id (change feed) |
+| `e` · collection · expiry · partition key · id | empty (documents that expire) |
+| `x` · collection | empty (collection is dropped) |
+| `c`, `a` | change counter, last applied log entry |
+
+- Keys sort like what they describe. In texts, `00` becomes `00 FF` and the end is `00 01`. Numbers are stored as f64
+  with flipped bits so that they sort correctly.
+- Document, index, feed and counter are written in one atomic batch.
+- **The counter is the ETag.** It only grows, even across deleting and recreating a document, and it orders the change
+  feed. Every partition counts for itself.
+- Collection ids are never reused, so leftovers of a dropped collection cannot reappear.
+
+## Index and queries
+
+- All scalar fields are indexed: nested ones as `a.b`, array elements as `tags[]`. Paths can be excluded per
+  collection, including whole subtrees.
+- The index only yields candidates; every filter is checked again on the document. Texts are cut to 256 bytes in the
+  index.
+- `=` with a partition key reads an exact range. Ranges such as `<` with a partition key also read index keys of other
+  partition keys, but not their documents. `!=` and `contains` use no index.
+- If a range matches several elements of an array, only the smallest matching index key counts. A document therefore
+  appears once, even across pages.
+- `order_by` reads all candidates for every page and only keeps the page in memory (limit 64 MiB).
+- Pages are not a snapshot: changes between two pages can become visible.
+- Numbers compare as f64, so whole numbers above 2^53 can count as equal. Field names with `.`, `[` or `]` are stored
+  but cannot be queried.
+
+## Writing
+
+**Single server.** Every partition has a queue in front of its lock. Whoever gets the lock writes everything that is
+waiting with one sync. A rejected change does not affect the others; if writing itself fails, all of them fail.
+
+**Cluster.** Every partition is a Raft group of three servers. A change is confirmed once two of them have stored it
+durably. The log contains the request, not its effect: every server executes the same commands in the same order and
+gets the same result, which is why the time is part of the command.
+
+- All groups of a server share one log file and its syncs. Followers store new entries while the leader still does.
+- The data itself is written without a sync, because it can be rebuilt from the log. Before the log is compacted
+  (8,192 entries or 64 MiB), the data is synced.
+- A server that has fallen too far behind gets a copy of the partition from a pinned snapshot. It is built up in a
+  separate folder and replaces the old data atomically.
+- If storing fails, the server stops instead of confirming something it might forget.
+
+With more than three voting servers, partition `p` lives on servers `p`, `p+1` and `p+2` (modulo the count). Read-only
+servers hold a copy of every partition, do not vote and never lead.
+
+## Reading in a cluster
+
+| `Consistency` | Answered by | Guarantee |
+|---|---|---|
+| `strong` (default) | leader, after a majority confirms that it still leads | everything confirmed before |
+| `session` | this server, once it has reached the `Session-Token` | your own writes, never backwards |
+| `eventual` | this server at once | some earlier state |
+
+Strong reads do not rely on clocks. Many reads share one round of confirmation.
+
+## Connections between servers
+
+Every server dials every other one and only sends on its own connections. Each message has a length and a checksum. The
+first one carries the shared key and the server list; a server with a different list is refused, because it would count
+different majorities. Whatever cannot be delivered is dropped, Raft and the timeouts deal with it. Traffic is **not
+encrypted**, so the servers belong in a trusted network.
+
+## Maintenance
+
+Once per second: expire documents, remove data of dropped collections, and compact a partition once 64 MiB of large
+documents have been overwritten. The partition pauses during that last step; up to 250 ms were measured.
+
+## Tests
+
+- **`blood test`**: key order, index maintenance, ETags, batches, expiry, change feed, broken network messages. Random
+  queries across all pages are compared with a full scan. Two partitions that get the same commands in different
+  portions must end up byte-identical.
+- **Raft model checking**: all orders and losses of messages for small cases with three servers, about 2 million states.
+  The checker drives the real code, not a separate model. Larger cases are only covered by random simulation, with loss,
+  duplication, reordering, partitions, crashes, compaction and data transfer.
+- **`tests/chaos.py`**: real processes that are killed, frozen and cut off while clients read and write. Every key has
+  one writer with increasing numbers, which determines what each strong read may return.
+- **`tests/e2e.py`**: the HTTP interface, and `kill -9` in the middle of writing.
+- **`tests/mutants.py`**: plants 26 bugs and demands that the tests find every one.
+
+Not tested: power loss, full or failing disks, x86-64, data larger than memory, long-term operation.
+
+## Comparison with MongoDB
+
+MongoDB 8.3.18, everything in Linux arm64 containers (Docker on an Apple M4 Max), one database at a time. 100,000
+documents of about 350 bytes, 1,000 partition keys. Operations per second as the median of four rounds (slowest–fastest
+round), p99 latency as the median. Run it with `bench/run.sh`.
+
+**One server**, 8 CPUs and 4 GB, writes confirmed after a sync (`stable`, `{w: 1, j: true}`):
+
+| Workload | Clients | Bloodbank | MongoDB, all fields indexed | MongoDB, only needed indexes |
+|---|---|---|---|---|
+| Load, batches of 100 (documents/s) | 16 | 358,118 (334,072–377,422) | 195,604 (158,455–198,111) | 404,898 (395,938–434,518) |
+| Read one document | 1 | 19,295 (18,575–20,686), p99 0.1 ms | 34,760 (34,605–35,074), p99 < 0.1 ms | 34,682 (31,518–36,114), p99 < 0.1 ms |
+| Read one document | 64 | 151,456 (142,331–159,260), p99 0.9 ms | 171,342 (168,631–192,471), p99 2.7 ms | 169,332 (162,251–172,820), p99 2.5 ms |
+| `=` across all partitions, 20 matches | 1 | 5,122 (4,649–5,647), p99 0.3 ms | 15,070 (14,630–17,852), p99 0.1 ms | 15,818 (14,098–15,870), p99 0.1 ms |
+| `=` across all partitions, 20 matches | 64 | 57,986 (51,287–60,330), p99 4.0 ms | 83,652 (80,445–85,048), p99 2.6 ms | 82,745 (78,777–88,357), p99 2.7 ms |
+| Range within a partition key, 20 matches | 1 | 8,706 (8,396–9,710), p99 0.2 ms | 14,760 (11,910–18,641), p99 0.1 ms | 15,988 (12,385–17,674), p99 0.1 ms |
+| Range within a partition key, 20 matches | 64 | 90,658 (90,017–93,772), p99 1.5 ms | 84,476 (77,952–89,432), p99 2.6 ms | 81,219 (79,918–84,227), p99 2.7 ms |
+| Update | 1 | 1,894 (1,596–2,111), p99 1.3 ms | 1,540 (471–1,861), p99 1.3 ms | 1,751 (836–2,182), p99 2.3 ms |
+| Update | 64 | 19,666 (11,686–21,700), p99 6.9 ms | 37,338 (16,539–42,347), p99 7.4 ms | 47,206 (39,182–49,808), p99 2.0 ms |
+| Insert | 1 | 1,888 (1,441–2,029), p99 0.9 ms | 1,784 (1,301–2,238), p99 1.8 ms | 2,098 (1,556–2,169), p99 0.7 ms |
+| Insert | 64 | 16,044 (11,581–18,836), p99 9.3 ms | 42,074 (32,234–45,720), p99 4.3 ms | 47,814 (39,844–49,617), p99 2.3 ms |
+
+**Three servers**, 4 CPUs and 3 GB each, writes confirmed by a majority after a sync (`{w: "majority", j: true}`), MongoDB
+with an index on all fields:
+
+| Workload | Clients | Bloodbank | MongoDB |
+|---|---|---|---|
+| Load, batches of 100 (documents/s) | 16 | 152,286 (133,640–157,595) | 104,412 (97,235–111,890) |
+| Read one document | 1 | 3,551 (3,088–3,678), p99 0.5 ms | 31,237 (29,211–33,020), p99 0.1 ms |
+| Read one document | 64 | 80,305 (62,640–83,734), p99 1.7 ms | 85,362 (83,353–87,492), p99 4.7 ms |
+| `=` across all partitions, 20 matches | 1 | 1,676 (1,539–1,710), p99 1.3 ms | 14,234 (11,595–14,905), p99 0.1 ms |
+| `=` across all partitions, 20 matches | 64 | 11,366 (5,829–12,814), p99 9.3 ms | 65,445 (52,163–69,723), p99 4.4 ms |
+| Range within a partition key, 20 matches | 1 | 2,809 (1,984–2,924), p99 0.5 ms | 13,456 (12,415–13,998), p99 0.2 ms |
+| Range within a partition key, 20 matches | 64 | 49,210 (36,661–51,602), p99 2.9 ms | 67,906 (63,657–69,228), p99 4.2 ms |
+| Update | 1 | 660 (234–990), p99 4.5 ms | 566 (286–861), p99 7.3 ms |
+| Update | 64 | 4,978 (4,445–5,564), p99 52.0 ms | 18,166 (12,661–21,022), p99 9.8 ms |
+| Insert | 1 | 864 (337–947), p99 1.7 ms | 882 (642–948), p99 3.3 ms |
+| Insert | 64 | 5,026 (3,072–5,685), p99 39.8 ms | 20,662 (18,179–21,921), p99 7.1 ms |
+
+- **MongoDB is faster in most cases**, most clearly for durable writes under load and for queries across all partitions
+  in a cluster. Bloodbank is ahead when loading batches with all fields indexed, and roughly level with one writer.
+- **Reads in the cluster are not equivalent.** Bloodbank confirms with a majority that the leader still leads. MongoDB
+  reads from its primary with the default read concern, which does not.
+- **Durable writes under load are limited by syncs.** Measured in a cluster with 64 clients, a group thread spent 88 % of
+  its time waiting for the log to be synced, about 5 ms per sync compared to 0.6 ms with one client. `kv` grows its log
+  file with every write. A preallocated log file would probably help, but has not been tried.
+- **Caveats.** All three servers share one virtual disk, and syncs in the Docker VM vary a lot and may not reach the
+  physical disk; that applies to both databases. All data fits into memory. The client only counts responses instead of
+  decoding them, because its garbage collector had slowed MongoDB down considerably in an earlier run.
+
+## Known limits
+
+- **Partitions cannot be split or moved.** Their number and the list of servers are fixed when a cluster is created.
+  Changing them means loading the data into a new cluster, for example through the change feed.
+- A single server cannot be turned into a cluster.
+- Transactions only work within one partition key.
+- No joins, aggregates or SQL.
+- After a write error on disk, a partition of a single server accepts no changes until a restart.
+- A runtime trap ends the whole server. Run it under something that restarts it.
+- Without pre-vote, a server that returns after a network partition can trigger one unnecessary election.
+
+## Notes on Blood 0.0.23
+
+- A `linear struct` is not `Shareable`. To share one between workers, put it in a `Mutex` inside an ordinary struct. A
+  layer takes that struct as a plain parameter, not as a `view` or `Shared`.
+- A `fork` cannot take over a linear value such as a socket. A `Channel` can hand it over.
+- `priv fn Type.method` is only visible in its own file, and so are methods of a `priv struct`.
+- `http` rejects `%2F`, control characters and trailing dots in a path segment with a bare 400. That is why ids must not
+  contain them.
+- `ab -k` (HTTP/1.0) ran into its timeout against the `http` server. The cause is unknown; HTTP/1.1 clients are fine.
+- In a fresh container, run `blood pkg fetch` before `blood build`. Cross-compiling for Linux on a Mac fails at the
+  linker; building in a container works.
+- Runtime traps in an HTTP handler end the whole process. Use `get_view`, `checked_add` and `parse_*` for request data.
