@@ -301,7 +301,7 @@ def many_servers():
     for n in range(120):
         status = c.call(n % 6, "PUT", f"/collections/c/docs/{n}?pk=p{n % 40}", {"id": str(n), "pk": f"p{n % 40}", "n": n})[0]
         if status != 201:
-            raise SystemExit(f"ERROR: write returns {status}")
+            raise SystemExit(f"ERROR: write returns {status}, terms {c.call(0, 'GET', '/status')[1]['terms']}")
     for i in range(6):
         if len(everything(c, i, "strong")) != 120:
             raise SystemExit(f"ERROR: server {i} does not see everything")

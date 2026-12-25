@@ -47,29 +47,39 @@ priv struct Link {
     out: std.sync.Channel<Vec<u8>>
     /// When the other side was last heard, in milliseconds.
     heard: std.sync.Atomic<u64>
+    /// Whether the own connection to the other side is open.
+    open: std.sync.Atomic<bool>
 }
 
 priv fn Link.last_heard(l: Link) -> u64 { l.heard.load(.Relaxed) }
+priv fn Link.is_open(l: Link) -> bool { l.open.load(.Acquire) }
+priv fn Link.mark_open(l: Link, open: bool) { l.open.store(open, .Release) }
 priv fn Link.mark_heard(l: Link, at: u64) { l.heard.store(at, .Relaxed) }
 
 pub struct Peers { priv links: Vec<Link>, priv cluster: Cluster }
 
 pub fn Peers.new(cluster: Cluster) -> Peers {
     let links = Vec.new_linear<Link>()
-    for _ in cluster.servers { links.push_linear(Link { out: std.sync.Channel.new<Vec<u8>>(OUTBOX_FRAMES), heard: std.sync.Atomic.new<u64>(0) }) }
+    for _ in cluster.servers { links.push_linear(Link { out: std.sync.Channel.new<Vec<u8>>(OUTBOX_FRAMES), heard: std.sync.Atomic.new<u64>(0), open: std.sync.Atomic.new<bool>(false) }) }
     Peers { links: move links, cluster: cluster.clone() }
 }
 
 pub fn Peers.close(move p: Peers) {
     let Peers { links, .. } = move p
     Vec.drain_with<Link>(move links) { move l =>
-        let Link { out, heard: _ } = move l
+        let Link { out, heard: _, open: _ } = move l
         std.sync.Channel.release<Vec<u8>>(move out)
     }
 }
 
 /// Queues the frame. It is lost if the queue is full.
 pub fn Peers.send(p: Peers, to: u64, f: Frame) { let _ = p.links[to].out.try_send(f.encode()) }
+
+/// Whether a request can reach `to` and its reply can come back. Without this check, a request would be
+/// dropped silently and its sender would have to assume that it might have arrived.
+pub fn Peers.is_reachable(p: Peers, to: u64) -> bool needs { std.sys.Clock } {
+    p.links[to].is_open() && now_ms() < p.links[to].last_heard() + SILENCE_MS
+}
 
 /// Milliseconds since 1970, for expiry times.
 pub fn wall_ms() -> u64 needs { std.sys.Clock } { (std.num.max(std.sys.Clock.wall().ns, 0) / 1_000_000).to_u64() }
@@ -81,6 +91,7 @@ priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_00
 pub fn Peers.run_sender(p: Peers, to: u64) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.tasks.Tasks } {
     while !std.tasks.scope_cancelled() {
         p.send_until_broken(to) ?? ()
+        p.links[to].mark_open(false)
         // Whatever has piled up is stale by the next attempt.
         let stale: Vec<Vec<u8>> = []
         let _ = p.links[to].out.drain(mut stale)
@@ -119,6 +130,8 @@ priv fn Peers.send_until_broken(p: Peers, to: u64)
         }
         with_timeout(std.time.millis(SILENCE_MS.to_i64())) { std.sys.Net.send(fd, buffer.view_of())? }
         buffer.clear()
+        // Only after the greeting has been sent.
+        p.links[to].mark_open(true)
         // After a network partition, TCP would otherwise wait on the old connection for minutes.
         let heard = std.num.max(p.links[to].last_heard(), since)
         if now_ms() > heard + SILENCE_MS { return }

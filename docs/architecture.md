@@ -123,7 +123,55 @@ documents have been overwritten. The partition pauses during that last step; up 
 
 Not tested: power loss, full or failing disks, x86-64, data larger than memory, long-term operation.
 
-@@BENCH@@
+## Comparison with MongoDB
+
+MongoDB 8.3.18, everything in Linux arm64 containers (Docker on an Apple M4 Max), one database at a time. 100,000
+documents of about 350 bytes, 1,000 partition keys. Operations per second as the median of four rounds (slowest–fastest
+round), p99 latency as the median. Run it with `bench/run.sh`.
+
+**One server**, 8 CPUs and 4 GB, writes confirmed after a sync (`stable`, `{w: 1, j: true}`):
+
+| Workload | Clients | Bloodbank | MongoDB, all fields indexed | MongoDB, only needed indexes |
+|---|---|---|---|---|
+| Load, batches of 100 (documents/s) | 16 | 358,118 (334,072–377,422) | 195,604 (158,455–198,111) | 404,898 (395,938–434,518) |
+| Read one document | 1 | 19,295 (18,575–20,686), p99 0.1 ms | 34,760 (34,605–35,074), p99 < 0.1 ms | 34,682 (31,518–36,114), p99 < 0.1 ms |
+| Read one document | 64 | 151,456 (142,331–159,260), p99 0.9 ms | 171,342 (168,631–192,471), p99 2.7 ms | 169,332 (162,251–172,820), p99 2.5 ms |
+| `=` across all partitions, 20 matches | 1 | 5,122 (4,649–5,647), p99 0.3 ms | 15,070 (14,630–17,852), p99 0.1 ms | 15,818 (14,098–15,870), p99 0.1 ms |
+| `=` across all partitions, 20 matches | 64 | 57,986 (51,287–60,330), p99 4.0 ms | 83,652 (80,445–85,048), p99 2.6 ms | 82,745 (78,777–88,357), p99 2.7 ms |
+| Range within a partition key, 20 matches | 1 | 8,706 (8,396–9,710), p99 0.2 ms | 14,760 (11,910–18,641), p99 0.1 ms | 15,988 (12,385–17,674), p99 0.1 ms |
+| Range within a partition key, 20 matches | 64 | 90,658 (90,017–93,772), p99 1.5 ms | 84,476 (77,952–89,432), p99 2.6 ms | 81,219 (79,918–84,227), p99 2.7 ms |
+| Update | 1 | 1,894 (1,596–2,111), p99 1.3 ms | 1,540 (471–1,861), p99 1.3 ms | 1,751 (836–2,182), p99 2.3 ms |
+| Update | 64 | 19,666 (11,686–21,700), p99 6.9 ms | 37,338 (16,539–42,347), p99 7.4 ms | 47,206 (39,182–49,808), p99 2.0 ms |
+| Insert | 1 | 1,888 (1,441–2,029), p99 0.9 ms | 1,784 (1,301–2,238), p99 1.8 ms | 2,098 (1,556–2,169), p99 0.7 ms |
+| Insert | 64 | 16,044 (11,581–18,836), p99 9.3 ms | 42,074 (32,234–45,720), p99 4.3 ms | 47,814 (39,844–49,617), p99 2.3 ms |
+
+**Three servers**, 4 CPUs and 3 GB each, writes confirmed by a majority after a sync (`{w: "majority", j: true}`), MongoDB
+with an index on all fields:
+
+| Workload | Clients | Bloodbank | MongoDB |
+|---|---|---|---|
+| Load, batches of 100 (documents/s) | 16 | 152,286 (133,640–157,595) | 104,412 (97,235–111,890) |
+| Read one document | 1 | 3,551 (3,088–3,678), p99 0.5 ms | 31,237 (29,211–33,020), p99 0.1 ms |
+| Read one document | 64 | 80,305 (62,640–83,734), p99 1.7 ms | 85,362 (83,353–87,492), p99 4.7 ms |
+| `=` across all partitions, 20 matches | 1 | 1,676 (1,539–1,710), p99 1.3 ms | 14,234 (11,595–14,905), p99 0.1 ms |
+| `=` across all partitions, 20 matches | 64 | 11,366 (5,829–12,814), p99 9.3 ms | 65,445 (52,163–69,723), p99 4.4 ms |
+| Range within a partition key, 20 matches | 1 | 2,809 (1,984–2,924), p99 0.5 ms | 13,456 (12,415–13,998), p99 0.2 ms |
+| Range within a partition key, 20 matches | 64 | 49,210 (36,661–51,602), p99 2.9 ms | 67,906 (63,657–69,228), p99 4.2 ms |
+| Update | 1 | 660 (234–990), p99 4.5 ms | 566 (286–861), p99 7.3 ms |
+| Update | 64 | 4,978 (4,445–5,564), p99 52.0 ms | 18,166 (12,661–21,022), p99 9.8 ms |
+| Insert | 1 | 864 (337–947), p99 1.7 ms | 882 (642–948), p99 3.3 ms |
+| Insert | 64 | 5,026 (3,072–5,685), p99 39.8 ms | 20,662 (18,179–21,921), p99 7.1 ms |
+
+- **MongoDB is faster in most cases**, most clearly for durable writes under load and for queries across all partitions
+  in a cluster. Bloodbank is ahead when loading batches with all fields indexed, and roughly level with one writer.
+- **Reads in the cluster are not equivalent.** Bloodbank confirms with a majority that the leader still leads. MongoDB
+  reads from its primary with the default read concern, which does not.
+- **Durable writes under load are limited by syncs.** Measured in a cluster with 64 clients, a group thread spent 88 % of
+  its time waiting for the log to be synced, about 5 ms per sync compared to 0.6 ms with one client. `kv` grows its log
+  file with every write. A preallocated log file would probably help, but has not been tried.
+- **Caveats.** All three servers share one virtual disk, and syncs in the Docker VM vary a lot and may not reach the
+  physical disk; that applies to both databases. All data fits into memory. The client only counts responses instead of
+  decoding them, because its garbage collector had slowed MongoDB down considerably in an earlier run.
 
 ## Known limits
 

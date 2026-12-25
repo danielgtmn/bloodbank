@@ -1,4 +1,7 @@
-"""Summarises the CSV of bench/run.sh as a Markdown table: median (slowest to fastest run), median p99."""
+"""Summarises the CSV of bench/run.sh as a Markdown table: median (slowest to fastest run), median p99.
+
+    python3 bench/table.py result.csv [targets…]
+"""
 import collections
 import statistics
 import sys
@@ -7,7 +10,7 @@ runs = collections.defaultdict(list)
 for line in open(sys.argv[1]):
     target, work, clients, *numbers = line.strip().split(",")
     runs[work, int(clients), target].append([float(n) for n in numbers])
-targets = ["blood", "mongo-wildcard", "mongo"]
+targets = sys.argv[2:] or list(dict.fromkeys(t for _, _, t in runs))
 print("| Workload | Clients | " + " | ".join(targets) + " |")
 print("|---|---|" + "---|" * len(targets))
 fmt = lambda n: f"{n:,.0f}"

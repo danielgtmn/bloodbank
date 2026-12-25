@@ -298,9 +298,10 @@ priv fn Engine.route(e: Engine, partition: u64, q: Request) -> Reply needs { std
             turn += 1
             members[turn % e.vote_count()]
         }
-        let reply: Option<Reply> = if to == e.cluster.me { .Some(e.serve(q)) } else {
-            // Once another leader is known, the old one will not answer any more.
-            e.call(to, q, { => { let now = e.lanes[partition].leader_now(); now != NO_LEADER && now != to } })?
+        let reply: Option<Reply> = if to == e.cluster.me { .Some(e.serve(q)) } else if !e.peers.is_reachable(to) { .Some(.NotLeader(.None)) } else {
+            // Once a new leader appears, the old one will not answer any more. What counts is a change
+            // since the start: `to` may come from a server that knows more than this one.
+            e.call(to, q, { => { let now = e.lanes[partition].leader_now(); now != known && now != NO_LEADER && now != to } })?
         }
         match move reply {
             .None => {
