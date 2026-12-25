@@ -1,8 +1,8 @@
-/// Der eine Fehler, den die Datenbank nach außen meldet.
+/// The one error type the database reports to the outside.
 namespace bloodbank
 
-/// `status` ist der HTTP-Status, `code` bleibt für Programme stabil, `message` ist für Menschen.
-/// `operation` nennt bei einem Batch die Stelle, an der er gescheitert ist.
+/// `status` is the HTTP status, `code` stays stable for programs, `message` is for people.
+/// `operation` names the position inside a batch that failed.
 @derive(Eq, Show)
 pub struct Fault {
     pub status: u16
@@ -14,22 +14,22 @@ pub struct Fault {
 pub fn bad_request(message: str) -> Fault { Fault { status: 400, code: "bad_request", message: message.clone() } }
 
 pub fn no_collection(name: str) -> Fault {
-    Fault { status: 404, code: "collection_not_found", message: "Die Collection \"$name\" gibt es nicht." }
+    Fault { status: 404, code: "collection_not_found", message: "There is no collection \"$name\"." }
 }
 
 pub fn no_document() -> Fault {
-    Fault { status: 404, code: "document_not_found", message: "Unter diesem Partition Key gibt es kein Dokument mit dieser ID." }
+    Fault { status: 404, code: "document_not_found", message: "There is no document with this id under this partition key." }
 }
 
-/// Fehler des Speichers. Nach `Poisoned` und `CommitUnknown` nimmt die Partition bis zum Neustart
-/// keine Änderungen mehr an, weil offen ist, was auf der Platte steht.
+/// Errors from the storage layer. After `Poisoned` and `CommitUnknown` the partition accepts no more
+/// changes until a restart, because it is unclear what is on disk.
 pub fn storage_fault(e: kv.Error) -> Fault {
     match e {
         .Poisoned | .CommitUnknown => Fault {
             status: 503
             code: "partition_unavailable"
-            message: "Die Partition nimmt nach einem Schreibfehler bis zum Neustart keine Änderungen an ($e)."
+            message: "After a write error this partition accepts no changes until the server restarts ($e)."
         }
-        _ => Fault { status: 500, code: "storage_error", message: "Der Speicher hat einen Fehler gemeldet ($e)." }
+        _ => Fault { status: 500, code: "storage_error", message: "The storage reported an error ($e)." }
     }
 }

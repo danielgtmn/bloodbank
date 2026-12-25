@@ -1,20 +1,23 @@
-/// Startet den Server.
+/// Starts the server. Reads the key for requests and the cluster from `BLOODBANK_KEY`.
 namespace bloodbank
 
 @derive(cli.Command)
 priv struct Cli {
-    @cli.Command(last_wins: true, default: "data", value_name: "ORDNER", help: "Datenordner, wird bei Bedarf angelegt") data: str
+    @cli.Command(last_wins: true, default: "data", value_name: "FOLDER", help: "data folder, created if necessary") data: str
     @cli.Command(last_wins: true, default: "7070", value_name: "PORT", help: "Port") port: u16
-    @cli.Command(last_wins: true, value_name: "N", help: "Zahl der Partitionen, nur beim Anlegen (sonst 16)") partitions: Option<u64>
-    @cli.Command(last_wins: true, default: "stable", value_name: "STUFE", help: "wann eine Änderung bestätigt wird: stable, ordered oder async") durability: str
-    @cli.Command(last_wins: true, default: "0", value_name: "N", help: "gleichzeitig bearbeitete Anfragen (0 = automatisch)") workers: u64
-    @cli.Command(help: "auch von anderen Rechnern erreichbar; es gibt keine Anmeldung") public: bool
+    @cli.Command(last_wins: true, value_name: "N", help: "number of partitions, only when creating the folder (default 16)") partitions: Option<u64>
+    @cli.Command(last_wins: true, default: "stable", value_name: "LEVEL", help: "when a change is confirmed: stable, ordered or async") durability: str
+    @cli.Command(last_wins: true, default: "0", value_name: "N", help: "requests handled at the same time (0 = automatic)") workers: u64
+    @cli.Command(help: "accept connections from other machines; needs BLOODBANK_KEY") public: bool
+    @cli.Command(last_wins: true, value_name: "LIST", help: "all servers of the cluster as host:port,…; the same list on every server; add /read for a read-only copy") peers: Option<str>
+    @cli.Command(last_wins: true, default: "0", value_name: "N", help: "which entry of the list this server is, starting at 0") id: u64
+    @cli.Command(last_wins: true, value_name: "PORT", help: "port to listen on for the cluster, if different from the list") peer_port: Option<u16>
 }
 
 priv struct Stop { message: str }
 
 priv const DEFAULT_WORKERS: u64 = 64
-/// Warten höchstens so viele, antwortet der Server mit 503.
+/// If more than this many wait, the server answers with 503.
 priv const MAX_WAITING: u64 = 4096
 priv const MAINTAIN_EVERY_NS: u64 = 1_000_000_000
 
@@ -22,25 +25,61 @@ priv fn parse_durability(text: str) -> kv.Durability fails { Stop } {
     if text == "stable" { return .Stable }
     if text == "ordered" { return .Ordered }
     if text == "async" { return .Async }
-    fail Stop { message: "--durability muss stable, ordered oder async sein." }
+    fail Stop { message: "--durability must be stable, ordered or async." }
 }
 
-priv fn maintain_loop(e: Engine, stop: std.sync.WaitFlag) needs { std.sys.Fs, std.sys.Stdio } {
+priv fn maintain_loop(e: Engine, handle: http.ServerHandle, stop: std.sync.WaitFlag) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     while !stop.wait_timeout(MAINTAIN_EVERY_NS) {
-        try { e.maintain(stop)? } catch { err => std.sys.Stdio.eprintln("bloodbank: Das Aufräumen ist gescheitert ($err).") }
+        if e.broken() is .Some(why) {
+            std.sys.Stdio.eprintln("bloodbank: $why The server is stopping.")
+            handle.shutdown()
+            return
+        }
+        try { e.maintain(stop)? } catch {
+            // Without a leader nothing works right now; it will the next time.
+            Fault { message, status, .. } => if status != 503 && status != 504 { std.sys.Stdio.eprintln("bloodbank: cleanup failed ($message).") }
+            err => std.sys.Stdio.eprintln("bloodbank: cleanup failed ($err).")
+        }
     }
 }
 
-priv fn serve(args: Cli, e: Engine) needs { std.sys.Host, std.tasks.Tasks } fails { Stop } {
+/// Reads the cluster from `--peers` and `--id`.
+priv fn parse_cluster(args: Cli, key: str) -> Cluster fails { Stop } {
+    let .Some(list) = args.peers else { return Cluster {} }
+    let servers: Vec<PeerAddress> = []
+    for text in list.split(",") {
+        servers.push(PeerAddress.parse(text.trim()) catch { _ => fail Stop { message: "--peers needs entries like \"host:7071\", not \"$text\"." } })
+    }
+    // With two servers the cluster would stop as soon as one is missing, which is worse than a single one.
+    let cluster = Cluster { me: args.id, servers, key: key.clone() }
+    if cluster.voters().len() < 3 || cluster.servers.len() > 100 { fail Stop { message: "--peers needs at least 3 servers with a vote." } }
+    if args.id >= cluster.servers.len() { fail Stop { message: "--id must be smaller than the number of servers." } }
+    if key.is_empty() { for s in cluster.servers { if !is_local(s.host) { fail Stop { message: "A cluster across several machines needs a key in BLOODBANK_KEY." } } } }
+    cluster
+}
+
+priv fn is_local(host: str) -> bool { host == "localhost" || host == "127.0.0.1" }
+
+/// Opens the port for the other servers. Without a cluster it sits unused on some free port.
+priv fn listen_for_peers(c: Cluster, own: Option<u16>) -> std.os.Fd needs { std.sys.Net } fails { Stop } {
+    let port: u16 = if c.servers.is_empty() { 0 } else { own ?? c.servers[c.me].port }
+    let local = c.servers.is_empty() || is_local(c.servers[c.me].host)
+    let addr = if local { std.sys.SocketAddr.localhost(port) } else { std.sys.SocketAddr.unspecified(port) }
+    std.sys.Net.listen(addr, std.sys.ListenOptions {}) catch { err => fail Stop { message: "Cannot open port $port for the cluster ($err)." } }
+}
+
+priv fn serve(args: Cli, e: Engine, cluster: Cluster, key: str) needs { std.sys.Host, std.tasks.Tasks } fails { Stop } {
     let limit = http.WorkerPool.max_workers()
-    if args.workers > limit { fail Stop { message: "--workers darf hier höchstens $limit sein." } }
+    if args.workers > limit { fail Stop { message: "--workers can be at most $limit here." } }
     let workers = if args.workers > 0 { args.workers } else { std.num.min(DEFAULT_WORKERS, limit) }
     let config = http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: MAX_WAITING }, workers, max_response_bytes: 33_554_432 }
+    let listener = listen_for_peers(cluster, args.peer_port)?
+    defer std.sys.Net.close_quiet(move listener)
     let pool = http.WorkerPool.new(config) catch {
-        http.WorkerLimitExceeded { limit, .. } => fail Stop { message: "--workers darf hier höchstens $limit sein." }
+        http.WorkerLimitExceeded { limit, .. } => fail Stop { message: "--workers can be at most $limit here." }
     }
     defer pool.release()
-    let signals = std.sys.Signals.open([.Int, .Term]) catch { err => fail Stop { message: "Signale lassen sich nicht beobachten ($err)." } }
+    let signals = std.sys.Signals.open([.Int, .Term]) catch { err => fail Stop { message: "Cannot watch for signals ($err)." } }
     defer signals.close() ?? ()
     let stop = std.sync.WaitFlag.new()
     defer std.sync.WaitFlag.close(move stop)
@@ -50,14 +89,16 @@ priv fn serve(args: Cli, e: Engine) needs { std.sys.Host, std.tasks.Tasks } fail
         config: http.Config { max_body: MAX_BODY_BYTES }
         max_conns: MAX_WAITING
     }
-    let (srv, handle) = http.BoundServer.bind(server) catch { err => fail Stop { message: "Port ${args.port} lässt sich nicht öffnen ($err)." } }
+    let (srv, handle) = http.BoundServer.bind(server) catch { err => fail Stop { message: "Cannot open port ${args.port} ($err)." } }
     defer handle.release()
-    std.sys.Stdio.eprintln("bloodbank: http://127.0.0.1:${handle.port()}, ${e.partitions()} Partitionen, $workers Worker, ${args.durability}")
+    std.sys.Stdio.eprintln("bloodbank: http://127.0.0.1:${handle.port()}, ${e.partitions()} partitions, ${std.num.max(cluster.servers.len(), 1)} servers")
 
-    let problem: str = provide { http.SseHub.None, WorkerHandler.Api(e, !args.public) } {
+    let problem: str = provide { http.SseHub.None, WorkerHandler.Api(e, Access { local_only: !args.public, key: key.clone() }) } {
         scope {
             let running = fork { pool.run() }
-            let cleaning = fork { maintain_loop(e, stop) }
+            let cleaning = fork { maintain_loop(e, handle, stop) }
+            // Without a cluster this call returns immediately.
+            let joined = fork { if cluster.servers.len() > 0 { e.run_cluster(listener) } }
             let ended: str = provide { http.WorkerLane.FromPool(pool) } {
                 provide { Exchange.Api, http.Ticker.None, http.PipeLane.None } {
                     try {
@@ -73,20 +114,26 @@ priv fn serve(args: Cli, e: Engine) needs { std.sys.Host, std.tasks.Tasks } fail
             pool.close()
             running.join_ok()
             cleaning.join_ok()
+            // Only now: the last requests still needed the cluster.
+            std.tasks.Task.cancel(move joined)
             ended
         }
     }
-    if problem.len() > 0 { fail Stop { message: "Der Server ist ausgefallen ($problem)." } }
+    if problem.len() > 0 { fail Stop { message: "The server failed ($problem)." } }
 }
 
 priv fn start(args: Cli) needs { std.sys.Host, std.tasks.Tasks } fails { Stop } {
-    let options = EngineOptions { partitions: args.partitions, durability: parse_durability(args.durability)? }
+    let key = std.sys.Env.var("BLOODBANK_KEY") ?? ""
+    if args.public && key.is_empty() { fail Stop { message: "--public needs a key in BLOODBANK_KEY." } }
+    let cluster = parse_cluster(args, key)?
+    let options = EngineOptions { partitions: args.partitions, durability: parse_durability(args.durability)?, cluster: cluster.clone() }
     let e = Engine.open(args.data, options) catch {
         OpenFault { message } => fail Stop { message }
-        err => fail Stop { message: "Der Datenordner lässt sich nicht öffnen ($err)." }
+        err => fail Stop { message: "Cannot open the data folder ($err)." }
     }
     defer Engine.close(move e)
-    serve(args, e)?
+    serve(args, e, cluster, key)?
+    if e.broken() is .Some(why) { fail Stop { message: why.clone() } }
 }
 
 pub fn main() -> u8 needs { std.sys.Host } {

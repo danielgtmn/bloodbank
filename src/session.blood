@@ -1,0 +1,38 @@
+namespace bloodbank
+
+/// Which counter somebody has already seen per partition, as the text `3:120,7:55`. Serves as a session
+/// token and as a position in the change feed.
+@derive(Eq, Show)
+pub struct Session { priv floors: Vec<(u64, u64)> = [] }
+
+pub fn Session.parse(text: str, partitions: u64) -> Session fails { Fault } {
+    let s = Session {}
+    if text.is_empty() { return s }
+    for part in text.split(",") {
+        let pair = part.split(":")
+        let bad = bad_request("The token \"$text\" is invalid.")
+        if pair.len() != 2 { fail bad }
+        let partition = std.num.parse_u64(pair[0].trim()) catch { _ => fail bad }
+        let floor = std.num.parse_u64(pair[1].trim()) catch { _ => fail bad }
+        if partition >= partitions { fail bad }
+        s.raise(partition, floor)
+    }
+    s
+}
+
+pub fn Session.floor(s: Session, partition: u64) -> u64 {
+    for f in s.floors { if f.0 == partition { return f.1 } }
+    0
+}
+
+pub fn Session.raise(mut s: Session, partition: u64, floor: u64) {
+    for i in 0..s.floors.len() {
+        if s.floors[i].0 == partition {
+            s.floors[i] = (partition, std.num.max(s.floors[i].1, floor))
+            return
+        }
+    }
+    s.floors.push((partition, floor))
+}
+
+pub fn Session.text(s: Session) -> str { std.text.join(["${f.0}:${f.1}" for f in s.floors], ",") }

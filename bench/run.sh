@@ -1,31 +1,44 @@
 #!/usr/bin/env bash
-# Misst Bloodbank und MongoDB nacheinander unter gleichen Bedingungen in Containern.
-#   bench/run.sh [Durchläufe] [Ziele…]     Ergebnis: CSV auf stdout
-# Spalten: Ziel, Arbeitslast, Clients, Vorgänge/s, p50 ms, p99 ms
+# Measures Bloodbank and MongoDB one after the other under the same conditions in containers.
+#   bench/run.sh [rounds] [targets…]     result: CSV on stdout
+# Targets: blood, mongo-wildcard (index on all fields, like Bloodbank), mongo (only the needed
+# indexes), blood-cluster and mongo-cluster (three servers, confirmed by a majority).
+# Columns: target, workload, clients, operations/s, p50 ms, p99 ms
 set -euo pipefail
 cd "$(dirname "$0")/.."
 rounds=${1:-3}; shift || true
-targets=("$@"); [ ${#targets[@]} -gt 0 ] || targets=(blood mongo-wildcard mongo)
-net=bbank-bench db=bbank-bench-db vol=bbank-bench-data
-limits=(--cpus 8 --memory 4g)
+targets=("$@"); [ ${#targets[@]} -gt 0 ] || targets=(blood mongo-wildcard mongo blood-cluster mongo-cluster)
+net=bbank-bench name=bbank-bench-db
 
 (cd bench/load && CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o ../../.bench/load .)
 docker build -q -t bloodbank -f bench/Dockerfile . >&2
-clean() { docker rm -f $db >/dev/null 2>&1 || true; docker volume rm $vol >/dev/null 2>&1 || true; }
+clean() { for i in 0 1 2; do docker rm -f $name$i >/dev/null 2>&1 || true; docker volume rm $name$i >/dev/null 2>&1 || true; done; }
 trap 'clean; docker network rm $net >/dev/null 2>&1 || true' EXIT
 docker network create $net >/dev/null 2>&1 || true
 
 for _ in $(seq "$rounds"); do
   for target in "${targets[@]}"; do
     clean
-    if [ "$target" = blood ]; then
-      docker run -d --name $db --network $net "${limits[@]}" -v $vol:/data bloodbank ${BBANK_ARGS:-} >/dev/null
-      addr=$db:7070
-    else
-      docker run -d --name $db --network $net "${limits[@]}" -v $vol:/data/db mongo:8 --quiet --bind_ip_all >/dev/null
-      addr=$db:27017
+    case $target in *-cluster) servers="0 1 2" limits="--cpus 4 --memory 3g" ;; *) servers=0 limits="--cpus 8 --memory 4g" ;; esac
+    addr=
+    for i in $servers; do
+      run="docker run -d --name $name$i --hostname $name$i --network $net $limits -v $name$i:"
+      case $target in
+        blood) $run/data -e BLOODBANK_KEY=bench bloodbank ;;
+        blood-cluster) $run/data -e BLOODBANK_KEY=bench bloodbank --id "$i" --peers "${name}0:7071,${name}1:7071,${name}2:7071" ;;
+        mongo-cluster) $run/data/db mongo:8 --quiet --bind_ip_all --replSet rs ;;
+        *) $run/data/db mongo:8 --quiet --bind_ip_all ;;
+      esac >/dev/null
+      case $target in blood*) addr=$addr,$name$i:7070 ;; *) addr=$addr,$name$i:27017 ;; esac
+    done
+    addr=${addr#,}
+    if [ "$target" = mongo-cluster ]; then
+      members=$(for i in 0 1 2; do printf '{_id:%s,host:"%s%s:27017"},' $i $name $i; done)
+      until docker exec ${name}0 mongosh --quiet --eval "rs.initiate({_id:'rs',members:[$members]}).ok" >/dev/null 2>&1; do sleep 0.3; done
+      until docker exec ${name}0 mongosh --quiet --eval 'quit(db.hello().primary ? 0 : 1)' >/dev/null 2>&1; do sleep 0.3; done
+      addr="$addr/?replicaSet=rs"
     fi
-    docker run --rm --network $net --cpus 6 -v "$PWD/.bench/load:/load:ro" debian:trixie-slim \
-      /load -target "$target" -addr "$addr" -seconds "${SECONDS_EACH:-2}" -only "${ONLY:-}" || { docker logs --tail 20 $db >&2; exit 1; }
+    docker run --rm --network $net --cpus 4 -v "$PWD/.bench/load:/load:ro" debian:trixie-slim \
+      /load -target "$target" -addr "$addr" -seconds "${SECONDS_EACH:-2}" -only "${ONLY:-}" || { docker logs --tail 20 ${name}0 >&2; exit 1; }
   done
 done

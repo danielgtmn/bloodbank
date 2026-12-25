@@ -1,0 +1,39 @@
+namespace bloodbank
+
+test "after a restart Raft knows what it knew before" (seed: u64) {
+    provide { std.sys.MemFs } {
+        let x: u64 = seed * 977 + 3
+        let r = raft.Raft.new(1, 3)
+        let state: u64 = 0
+        for _ in 0..60 {
+            let l = Ledger.open(.Some("/log"))?
+            defer Ledger.close(move l)
+            let (j, saved) = Journal.open(l, 7)?
+            // The neighbours share the file but not the content.
+            assert Journal.open(l, 6)?.1 == raft.Saved {} && Journal.open(l, 8)?.1 == raft.Saved {}
+            assert saved == raft.Saved { term: r.term, voted_for: r.voted_for, base: r.base, base_term: r.base_term, log: r.log.clone() }
+            assert j.state() == state
+            for _ in 0..4 {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+                let pick = x >> 33
+                let last = r.last_index()
+                match pick % 6 {
+                    0 => r.campaign()
+                    1 | 2 | 3 => {
+                        // A new leader replaces the end of the log or appends to it.
+                        let prev = std.num.max(r.commit, last - std.num.min(last, pick / 7 % 3))
+                        let term = r.term + (pick / 31 % 2)
+                        let entries = [raft.Entry { term, data: [(pick % 251).to_u8()] } for _ in 0..pick / 11 % 4]
+                        let commit = prev
+                        r.receive(raft.Message { from: 0, to: 1, term, body: .Append { prev_index: prev, prev_term: r.term_at(prev), entries, commit, read: 0 } })
+                    }
+                    4 => r.compact(r.commit)
+                    _ => if pick / 13 % 4 == 0 { if r.install(last + 2, r.term) { state += 1 } }
+                }
+                r.outbox.clear()
+                j.save(l, mut r, state)?
+            }
+        }
+        assert r.last_index() > 20 && r.base > 0
+    }
+}

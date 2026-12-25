@@ -1,0 +1,295 @@
+/// What servers send to each other. Every message is a frame: length, checksum, content.
+namespace bloodbank
+
+/// No frame gets larger than this: a batch or a page with some headroom.
+pub const MAX_FRAME_BYTES: u64 = 67_108_864
+pub const FRAME_HEAD_BYTES: u64 = 8
+
+/// A read request to a partition.
+pub enum Ask {
+    Doc { collection: u32, pk: str, id: str }
+    /// `source` is the query as JSON, `from` the key to read from.
+    Page { collection: Collection, source: str, from: Vec<u8>, room: u64 }
+    Changes { collection: u32, after: u64, room: u64 }
+    /// All collections, only in the partition that manages them.
+    Catalog
+}
+
+/// A request to another server. It handles it itself or refuses, but never forwards it.
+pub enum Request {
+    Run { partition: u64, command: Vec<u8> }
+    Read { partition: u64, ask: Ask }
+    /// A piece of data for a server that has fallen too far behind.
+    Chunk { partition: u64, transfer: u64, seq: u64, entries: Vec<(Vec<u8>, Vec<u8>)> }
+    Finish { partition: u64, transfer: u64, chunks: u64, mark: Mark }
+}
+
+pub enum Frame {
+    /// The first frame of every connection.
+    Hello { key: str, from: u64, cluster: str }
+    /// Keeps the connection visibly alive.
+    Ping
+    Raft { partition: u64, message: raft.Message }
+    Request { ticket: Ticket, request: Request }
+    Reply { ticket: Ticket, reply: Reply }
+}
+
+priv fn malformed() -> std.Malformed { std.Malformed { at: 0 } }
+
+priv fn put_opt(mut b: std.bytes.Bytes, v: Option<u64>) {
+    match v { .Some(n) => { b.push_byte(1); b.push_u64_be(n) }, .None => b.push_byte(0) }
+}
+priv fn read_opt(mut r: Reader) -> Option<u64> fails { std.Malformed } { if r.bool()? { .Some(r.u64()?) } else { .None } }
+
+priv fn put_raft(mut b: std.bytes.Bytes, m: raft.Message) {
+    b.push_byte(m.from.to_u8())
+    b.push_byte(m.to.to_u8())
+    b.push_u64_be(m.term)
+    match m.body {
+        .Vote { last_index, last_term } => { b.push_byte(0); b.push_u64_be(last_index); b.push_u64_be(last_term) }
+        .VoteReply { granted } => { b.push_byte(1); put_bool(mut b, granted) }
+        .Append { prev_index, prev_term, entries, commit, read } => {
+            b.push_byte(2)
+            for n in [prev_index, prev_term, commit, read] { b.push_u64_be(n) }
+            b.push_u32_be(entries.len().to_u32())
+            for e in entries {
+                b.push_u64_be(e.term)
+                put_bytes(mut b, e.data)
+            }
+        }
+        .AppendReply { ok, index, prev, read } => {
+            b.push_byte(3)
+            put_bool(mut b, ok)
+            for n in [index, prev, read] { b.push_u64_be(n) }
+        }
+    }
+}
+
+/// Checks everything [[raft.Raft]] relies on, otherwise a broken message could take the server down.
+priv fn read_raft(mut r: Reader) -> raft.Message fails { std.Malformed } {
+    let from = r.u8()?.to_u64()
+    let to = r.u8()?.to_u64()
+    let term = r.u64()?
+    let body: raft.Body = match r.u8()? {
+        0 => .Vote { last_index: number(mut r)?, last_term: number(mut r)? }
+        1 => .VoteReply { granted: r.bool()? }
+        2 => {
+            let prev_index = number(mut r)?
+            let prev_term = number(mut r)?
+            let commit = number(mut r)?
+            let read = number(mut r)?
+            let n = r.count(raft.MAX_BATCH)?
+            let entries: Vec<raft.Entry> = []
+            for _ in 0..n {
+                let entry_term = number(mut r)?
+                entries.push(raft.Entry { term: entry_term, data: r.bytes()? })
+            }
+            .Append { prev_index, prev_term, entries, commit, read }
+        }
+        3 => .AppendReply { ok: r.bool()?, index: number(mut r)?, prev: number(mut r)?, read: number(mut r)? }
+        _ => fail malformed()
+    }
+    if term >= NUMBER_LIMIT { fail malformed() }
+    raft.Message { from, to, term, body }
+}
+
+/// Far above anything that really occurs, and far enough from an overflow.
+priv const NUMBER_LIMIT: u64 = 0x1000_0000_0000_0000
+priv fn number(mut r: Reader) -> u64 fails { std.Malformed } {
+    let n = r.u64()?
+    if n >= NUMBER_LIMIT { fail malformed() }
+    n
+}
+
+priv fn put_ask(mut b: std.bytes.Bytes, a: Ask) {
+    match a {
+        .Doc { collection, pk, id } => { b.push_byte(0); b.push_u32_be(collection); put_bytes(mut b, pk); put_bytes(mut b, id) }
+        .Page { collection, source, from, room } => {
+            b.push_byte(1)
+            put_bytes(mut b, collection.encode())
+            put_bytes(mut b, source)
+            put_bytes(mut b, from)
+            b.push_u64_be(room)
+        }
+        .Changes { collection, after, room } => { b.push_byte(2); b.push_u32_be(collection); b.push_u64_be(after); b.push_u64_be(room) }
+        .Catalog => b.push_byte(3)
+    }
+}
+
+priv fn read_ask(mut r: Reader) -> Ask fails { std.Malformed } {
+    match r.u8()? {
+        0 => .Doc { collection: r.u32()?, pk: r.text()?, id: r.text()? }
+        1 => .Page { collection: read_collection(mut r)?, source: r.text()?, from: r.bytes()?, room: r.u64()? }
+        2 => .Changes { collection: r.u32()?, after: r.u64()?, room: r.u64()? }
+        3 => .Catalog
+        _ => fail malformed()
+    }
+}
+
+priv fn put_request(mut b: std.bytes.Bytes, q: Request) {
+    match q {
+        .Run { partition, command } => { b.push_byte(0); b.push_u64_be(partition); put_bytes(mut b, command) }
+        .Read { partition, ask } => { b.push_byte(1); b.push_u64_be(partition); put_ask(mut b, ask) }
+        .Chunk { partition, transfer, seq, entries } => {
+            b.push_byte(2)
+            for n in [partition, transfer, seq] { b.push_u64_be(n) }
+            b.push_u32_be(entries.len().to_u32())
+            for e in entries { put_bytes(mut b, e.0); put_bytes(mut b, e.1) }
+        }
+        .Finish { partition, transfer, chunks, mark } => {
+            b.push_byte(3)
+            for n in [partition, transfer, chunks, mark.index, mark.term] { b.push_u64_be(n) }
+        }
+    }
+}
+
+priv fn read_request(mut r: Reader) -> Request fails { std.Malformed } {
+    let kind = r.u8()?
+    let partition = r.u64()?
+    match kind {
+        0 => .Run { partition, command: r.bytes()? }
+        1 => .Read { partition, ask: read_ask(mut r)? }
+        2 => {
+            let transfer = r.u64()?
+            let seq = r.u64()?
+            let n = r.count(1_000_000)?
+            let entries: Vec<(Vec<u8>, Vec<u8>)> = []
+            for _ in 0..n {
+                let key = r.bytes()?
+                entries.push((key, r.bytes()?))
+            }
+            .Chunk { partition, transfer, seq, entries }
+        }
+        3 => .Finish { partition, transfer: r.u64()?, chunks: r.u64()?, mark: Mark { index: number(mut r)?, term: number(mut r)? } }
+        _ => fail malformed()
+    }
+}
+
+priv fn put_fault(mut b: std.bytes.Bytes, f: Fault) {
+    b.push_u32_be(f.status.to_u32())
+    put_bytes(mut b, f.code)
+    put_bytes(mut b, f.message)
+    put_opt(mut b, f.operation)
+}
+priv fn read_fault(mut r: Reader) -> Fault fails { std.Malformed } {
+    Fault { status: r.u32()?.to_u16(), code: r.text()?, message: r.text()?, operation: read_opt(mut r)? }
+}
+
+priv fn put_reply(mut b: std.bytes.Bytes, a: Reply) {
+    match a {
+        .Outcome(o) => {
+            b.push_byte(0)
+            match o {
+                .Written(all) => {
+                    b.push_byte(0)
+                    b.push_u32_be(all.len().to_u32())
+                    for w in all { put_bytes(mut b, w.id); b.push_u64_be(w.etag); put_bool(mut b, w.created) }
+                }
+                .More(v) => { b.push_byte(1); put_bool(mut b, v) }
+                .Created => b.push_byte(2)
+                .Dropped { id } => { b.push_byte(3); b.push_u32_be(id) }
+                .Done => b.push_byte(4)
+            }
+        }
+        .Failed(f) => { b.push_byte(1); put_fault(mut b, f) }
+        .NotLeader(who) => { b.push_byte(2); put_opt(mut b, who) }
+        .Ready => b.push_byte(3)
+        .Doc { doc, counter } => {
+            b.push_byte(4)
+            b.push_u64_be(counter)
+            match doc {
+                .Some(d) => { b.push_byte(1); b.push_u64_be(d.etag); b.push_u64_be(d.expires); put_bytes(mut b, d.text) }
+                .None => b.push_byte(0)
+            }
+        }
+        .Page { page, counter } => {
+            b.push_byte(5)
+            for n in [counter, page.keys_read, page.docs_read] { b.push_u64_be(n) }
+            match page.next { .Some(k) => { b.push_byte(1); put_bytes(mut b, k) }, .None => b.push_byte(0) }
+            b.push_u32_be(page.hits.len().to_u32())
+            for h in page.hits { put_bytes(mut b, h.text); put_bytes(mut b, h.sort_key) }
+        }
+        .Catalog(all) => {
+            b.push_byte(6)
+            b.push_u32_be(all.len().to_u32())
+            for c in all { put_bytes(mut b, c) }
+        }
+    }
+}
+
+priv fn read_outcome(mut r: Reader) -> Outcome fails { std.Malformed } {
+    match r.u8()? {
+        0 => {
+            let n = r.count(MAX_CHANGES)?
+            .Written([Written { id: r.text()?, etag: r.u64()?, created: r.bool()? } for _ in 0..n])
+        }
+        1 => .More(r.bool()?)
+        2 => .Created
+        3 => .Dropped { id: r.u32()? }
+        4 => .Done
+        _ => fail malformed()
+    }
+}
+
+priv fn read_reply(mut r: Reader) -> Reply fails { std.Malformed } {
+    match r.u8()? {
+        0 => .Outcome(read_outcome(mut r)?)
+        1 => .Failed(read_fault(mut r)?)
+        2 => .NotLeader(read_opt(mut r)?)
+        3 => .Ready
+        4 => {
+            let counter = r.u64()?
+            let doc: Option<Stored> = if r.bool()? { .Some(Stored { etag: r.u64()?, expires: r.u64()?, text: r.text()? }) } else { .None }
+            .Doc { doc, counter }
+        }
+        5 => {
+            let counter = r.u64()?
+            let page = Step.Page { keys_read: r.u64()?, docs_read: r.u64()? }
+            if r.bool()? { page.next = .Some(r.bytes()?) }
+            let n = r.count(1_000_000)?
+            for _ in 0..n {
+                let text = r.text()?
+                page.hits.push(Hit { text, sort_key: r.bytes()? })
+            }
+            .Page { page, counter }
+        }
+        6 => {
+            let n = r.count(1_000_000)?
+            .Catalog([r.text()? for _ in 0..n])
+        }
+        _ => fail malformed()
+    }
+}
+
+/// The complete frame, ready to send.
+pub fn Frame.encode(f: Frame) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    match f {
+        .Hello { key, from, cluster } => { b.push_byte(0); put_bytes(mut b, key); b.push_u64_be(from); put_bytes(mut b, cluster) }
+        .Ping => b.push_byte(1)
+        .Raft { partition, message } => { b.push_byte(2); b.push_u64_be(partition); put_raft(mut b, message) }
+        .Request { ticket, request } => { b.push_byte(3); b.push_u64_be(ticket.slot); b.push_u64_be(ticket.stamp); put_request(mut b, request) }
+        .Reply { ticket, reply } => { b.push_byte(4); b.push_u64_be(ticket.slot); b.push_u64_be(ticket.stamp); put_reply(mut b, reply) }
+    }
+    let out = std.bytes.Bytes.with_capacity(FRAME_HEAD_BYTES + b.len())
+    out.push_u32_be(b.len().to_u32())
+    out.push_u32_be(std.hash.crc32c(b.view_of()))
+    out.push_bytes(b.view_of())
+    out.into_vec()
+}
+
+/// Reads the content of a frame whose checksum has already been verified.
+pub fn Frame.decode(raw: [u8]) -> Frame fails { std.Malformed } {
+    let r = Reader.new(raw)
+    let kind = r.u8()?
+    let f: Frame = match kind {
+        0 => .Hello { key: r.text()?, from: r.u64()?, cluster: r.text()? }
+        1 => .Ping
+        2 => .Raft { partition: r.u64()?, message: read_raft(mut r)? }
+        3 => .Request { ticket: Ticket { slot: r.u64()?, stamp: r.u64()? }, request: read_request(mut r)? }
+        4 => .Reply { ticket: Ticket { slot: r.u64()?, stamp: r.u64()? }, reply: read_reply(mut r)? }
+        _ => fail malformed()
+    }
+    r.end()?
+    f
+}

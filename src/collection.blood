@@ -1,51 +1,57 @@
 namespace bloodbank
 
 pub const MAX_NAME_BYTES: u64 = 128
+/// About 68 years.
+pub const MAX_TTL_SECONDS: i64 = 2_147_483_647
 
-/// Eine Collection. Partition Key und Ausnahmen stehen seit dem Anlegen fest, darum muss der Index
-/// nie neu aufgebaut werden.
+/// A collection. All settings are fixed when it is created, so the index never has to be
+/// rebuilt.
 pub struct Collection {
-    /// Wird nie wiederverwendet: Reste einer gelöschten Collection können so nicht auftauchen.
+    /// Never reused, so leftovers of a dropped collection cannot reappear.
     pub id: u32
     pub name: str
     pub pk_path: Path
     pub exclude: Vec<str>
+    /// Seconds until documents expire. 0: never. -1: only documents with their own `ttl`.
+    pub ttl: i64
 }
 
-/// Wie eine Collection gespeichert und über HTTP beschrieben wird.
+/// How a collection is stored and described over HTTP.
 @derive(std.Json, Eq, Show)
 pub struct CollectionInfo {
     pub name: str
     pub partition_key: str
     pub exclude: Vec<str> = []
+    pub ttl: i64 = 0
 }
 
 @derive(std.Json)
 priv struct CollectionRecord { id: u32, info: CollectionInfo }
 
 pub fn Collection.info(c: Collection) -> CollectionInfo {
-    CollectionInfo { name: c.name.clone(), partition_key: c.pk_path.text.clone(), exclude: c.exclude.clone() }
+    CollectionInfo { name: c.name.clone(), partition_key: c.pk_path.text.clone(), exclude: c.exclude.clone(), ttl: c.ttl }
 }
 
-/// Prüft die Angaben zu einer neuen Collection.
+/// Validates the settings of a new collection.
 pub fn Collection.new(id: u32, info: CollectionInfo) -> Collection fails { Fault } {
     let name = info.name.clone()
-    if name.is_empty() || name.len() > MAX_NAME_BYTES { fail bad_request("Der Name muss 1 bis $MAX_NAME_BYTES Zeichen haben.") }
+    if name.is_empty() || name.len() > MAX_NAME_BYTES { fail bad_request("The name must have 1 to $MAX_NAME_BYTES characters.") }
     for b in std.bytes.of_str(name) {
         let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
-        if !ok { fail bad_request("Der Name darf nur Buchstaben ohne Umlaute, Ziffern, \"-\" und \"_\" enthalten.") }
+        if !ok { fail bad_request("The name may only contain letters, digits, \"-\" and \"_\".") }
     }
     let pk_path = Path.parse(info.partition_key)?
-    if pk_path.has_items() { fail bad_request("Der Partition Key darf nicht in einem Array liegen.") }
+    if pk_path.has_items() { fail bad_request("The partition key must not be inside an array.") }
     for path in info.exclude { let _ = Path.parse(path)? }
-    Collection { id, name, pk_path, exclude: info.exclude.clone() }
+    if info.ttl < -1 || info.ttl > MAX_TTL_SECONDS { fail bad_request("\"ttl\" must be -1, 0 or a number of seconds up to $MAX_TTL_SECONDS.") }
+    Collection { id, name, pk_path, exclude: info.exclude.clone(), ttl: info.ttl }
 }
 
 pub fn Collection.encode(c: Collection) -> str { std.json.encode(CollectionRecord { id: c.id, info: c.info() }) }
 
 pub fn Collection.decode(text: str) -> Collection fails { Fault } {
     let r = std.json.decode<CollectionRecord>(text) catch {
-        _ => fail Fault { status: 500, code: "storage_error", message: "Die Angaben zu einer Collection sind beschädigt." }
+        _ => fail Fault { status: 500, code: "storage_error", message: "The stored definition of a collection is damaged." }
     }
     Collection.new(r.id, r.info)?
 }

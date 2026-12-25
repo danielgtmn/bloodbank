@@ -4,3 +4,4 @@
 *.o
 .DS_Store
 /.bench/
+__pycache__/

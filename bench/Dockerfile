@@ -1,4 +1,4 @@
-# Baut Bloodbank für Linux arm64. Aufruf aus dem Projektordner:
+# Builds Bloodbank for Linux arm64. Run from the project folder:
 #   docker build -t bloodbank -f bench/Dockerfile .
 FROM debian:trixie-slim AS build
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl clang lld git libc6-dev

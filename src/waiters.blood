@@ -1,0 +1,86 @@
+/// Waiting requests. Whoever starts something that another thread or server completes takes a slot and
+/// gets the reply there. A reply nobody waits for any more is dropped.
+namespace bloodbank
+
+priv const WAITER_SLOTS: u64 = 1024
+
+/// Refers to a slot and to exactly one use of it.
+@derive(Copy, Eq, Show)
+pub struct Ticket { pub slot: u64, pub stamp: u64 }
+
+/// Reply from a thread or another server.
+@derive(Eq, Show)
+pub enum Reply {
+    Outcome(Outcome)
+    Failed(Fault)
+    /// This server is not the leader and did nothing. It may know who is.
+    NotLeader(Option<u64>)
+    /// Reading is allowed.
+    Ready
+    Doc { doc: Option<Stored>, counter: u64 }
+    Page { page: Step.Page, counter: u64 }
+    Catalog(Vec<str>)
+}
+
+priv struct Seat { stamp: u64, reply: Option<Reply> }
+priv struct Slot { seat: std.sync.Mutex<Seat>, bell: std.sync.Semaphore }
+
+pub struct Waiters {
+    priv slots: Vec<Slot>
+    priv free: std.sync.Mutex<Vec<u64>>
+    priv stamps: std.sync.Atomic<u64>
+}
+
+pub fn Waiters.new() -> Waiters {
+    let slots = Vec.new_linear<Slot>()
+    for _ in 0..WAITER_SLOTS {
+        slots.push_linear(Slot { seat: std.sync.Mutex.new<Seat>(Seat { stamp: 0, reply: .None }), bell: std.sync.Semaphore.new(0) })
+    }
+    Waiters { slots: move slots, free: std.sync.Mutex.new<Vec<u64>>([i for i in 0..WAITER_SLOTS]), stamps: std.sync.Atomic.new<u64>(1) }
+}
+
+pub fn Waiters.close(move w: Waiters) {
+    let Waiters { slots, free, stamps: _ } = move w
+    let _ = std.sync.Mutex.into_inner<Vec<u64>>(move free)
+    Vec.drain_with<Slot>(move slots) { move s =>
+        let Slot { seat, bell: _ } = move s
+        let _ = std.sync.Mutex.into_inner<Seat>(move seat)
+    }
+}
+
+/// `.None` if too many are waiting already.
+pub fn Waiters.open(w: Waiters) -> Option<Ticket> {
+    let taken = w.free.with { mut f => f.pop() ?? std.u64.MAX }
+    if taken == std.u64.MAX { return .None }
+    let stamp = w.stamps.fetch_add(1, .Relaxed)
+    w.slots[taken].seat.with { mut s => s = Seat { stamp, reply: .None } }
+    .Some(Ticket { slot: taken, stamp })
+}
+
+pub fn Waiters.answer(w: Waiters, t: Ticket, move reply: Reply) {
+    if t.slot >= WAITER_SLOTS { return }
+    let taken = w.slots[t.slot].seat.with { mut s =>
+        if s.stamp != t.stamp || s.reply is .Some(_) { false } else {
+            s.reply = .Some(reply.clone())
+            true
+        }
+    }
+    if taken { w.slots[t.slot].bell.release(1) }
+}
+
+/// Waits for the reply and frees the slot. `.None` once the time is up or `give_up` says so.
+pub fn Waiters.wait(w: Waiters, t: Ticket, timeout_ms: u64, give_up: () -> bool) -> Option<Reply> needs { std.sys.Clock } {
+    let end = std.sys.Clock.now() + timeout_ms * 1_000_000
+    let got: Option<Reply> = .None
+    loop {
+        got = w.slots[t.slot].seat.with { mut s => std.mem.replace(mut s.reply, .None) }
+        if got is .Some(_) { break }
+        let now = std.sys.Clock.now()
+        if now >= end || give_up() { break }
+        // A ring may still stem from the previous use of this slot, hence the loop.
+        let _ = w.slots[t.slot].bell.acquire_timeout(1, std.time.nanos(std.num.min(end - now, 100_000_000)))
+    }
+    w.slots[t.slot].seat.with { mut s => s.stamp = 0 }
+    w.free.with { mut f => f.push(t.slot) }
+    got
+}

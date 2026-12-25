@@ -1,4 +1,4 @@
-"""Prüft den gebauten Server über HTTP von Anfang bis Ende, auch nach `kill -9`.
+"""Tests the built server over HTTP from start to finish, also after `kill -9`.
 
     python3 tests/e2e.py ./bbank
 """
@@ -32,9 +32,9 @@ class Server:
                     return
             except OSError:
                 if self.process.poll() is not None:
-                    raise SystemExit("Server startet nicht: " + self.process.stderr.read())
+                    raise SystemExit("server does not start: " + self.process.stderr.read())
                 time.sleep(0.05)
-        raise SystemExit("Server antwortet nicht")
+        raise SystemExit("server does not respond")
 
     def stop(self, sig=signal.SIGTERM):
         self.process.send_signal(sig)
@@ -66,14 +66,14 @@ def call(port, *args, **kw):
 
 def want(label, got, expected):
     if got != expected:
-        raise SystemExit(f"FEHLER {label}: {got!r} statt {expected!r}")
+        raise SystemExit(f"ERROR {label}: {got!r} instead of {expected!r}")
 
 
 def query_all(port, coll, **q):
     docs, token = [], None
     while True:
         status, data, _ = call(port, "POST", f"/collections/{coll}/query", {**q, "continuation": token})
-        want("Abfrage", status, 200)
+        want("query", status, 200)
         docs += data["documents"]
         token = data["continuation"]
         if token is None:
@@ -86,80 +86,80 @@ def functions():
     p = s.port
     c = lambda *a, **kw: call(p, *a, **kw)
 
-    want("Collection", c("POST", "/collections", {"name": "kunden", "partition_key": "stadt", "exclude": ["notiz"]})[0], 201)
-    want("doppelt", c("POST", "/collections", {"name": "kunden", "partition_key": "x"})[0], 409)
+    want("Collection", c("POST", "/collections", {"name": "customers", "partition_key": "city", "exclude": ["note"]})[0], 201)
+    want("duplicate", c("POST", "/collections", {"name": "customers", "partition_key": "x"})[0], 409)
     want("Name", c("POST", "/collections", {"name": "a/b", "partition_key": "x"})[0], 400)
-    want("ohne Partition Key", c("POST", "/collections", {"name": "b"})[0], 400)
-    want("Liste", [x["name"] for x in c("GET", "/collections")[1]["collections"]], ["kunden"])
-    want("Angaben", c("GET", "/collections/kunden")[1], {"name": "kunden", "partition_key": "stadt", "exclude": ["notiz"]})
-    want("unbekannt", c("GET", "/collections/nix")[0], 404)
+    want("no partition key", c("POST", "/collections", {"name": "b"})[0], 400)
+    want("list", [x["name"] for x in c("GET", "/collections")[1]["collections"]], ["customers"])
+    want("definition", c("GET", "/collections/customers")[1], {"name": "customers", "partition_key": "city", "exclude": ["note"], "ttl": 0})
+    want("unknown", c("GET", "/collections/nothing")[0], 404)
 
-    docs = "/collections/kunden/docs"
-    status, made, headers = c("POST", docs, {"stadt": "Köln", "name": "Ada"})
-    want("erzeugte ID", (status, len(made["id"])), (201, 36))
-    want("ETag-Kopf", headers["ETag"], f'"{made["_etag"]}"')
+    docs = "/collections/customers/docs"
+    status, made, headers = c("POST", docs, {"city": "Zürich", "name": "Ada"})
+    want("generated id", (status, len(made["id"])), (201, 36))
+    want("ETag header", headers["ETag"], f'"{made["_etag"]}"')
     odd = " !\"$%&'()*+,-.0:;<=>@[]^_`{|}~ü€😀"
-    at = f"{docs}/{quote(odd, safe='')}?pk={quote('Bad Köln+1')}"
-    status, one, _ = c("PUT", at, {"stadt": "Bad Köln+1", "alter": 30, "tags": ["x", "y"], "notiz": "n"})
-    want("Upsert neu", (status, one["id"]), (201, odd))
+    at = f"{docs}/{quote(odd, safe='')}?pk={quote('Bad Zürich+1')}"
+    status, one, _ = c("PUT", at, {"city": "Bad Zürich+1", "age": 30, "tags": ["x", "y"], "note": "n"})
+    want("upsert new", (status, one["id"]), (201, odd))
     status, doc, headers = c("GET", at)
-    want("lesen", doc, {"_etag": one["_etag"], "id": odd, "stadt": "Bad Köln+1", "alter": 30, "tags": ["x", "y"], "notiz": "n"})
+    want("read", doc, {"_etag": one["_etag"], "id": odd, "city": "Bad Zürich+1", "age": 30, "tags": ["x", "y"], "note": "n"})
     want("304", c("GET", at, headers={"If-None-Match": headers["ETag"]})[0], 304)
-    want("falscher Partition Key", c("GET", f"{docs}/{quote(odd, safe='')}?pk=x")[0], 404)
-    want("ohne pk", c("GET", f"{docs}/x")[0], 400)
-    want("409", c("POST", docs, {"id": odd, "stadt": "Bad Köln+1"})[0], 409)
+    want("wrong partition key", c("GET", f"{docs}/{quote(odd, safe='')}?pk=x")[0], 404)
+    want("no pk", c("GET", f"{docs}/x")[0], 400)
+    want("409", c("POST", docs, {"id": odd, "city": "Bad Zürich+1"})[0], 409)
     want("Absent", c("PUT", at, doc, headers={"If-None-Match": "*"})[0], 412)
-    doc["alter"] = 31
+    doc["age"] = 31
     status, two, _ = c("PUT", at, doc, headers={"If-Match": headers["ETag"]})
     want("If-Match", status, 200)
-    want("veraltet", c("PUT", at, doc, headers={"If-Match": headers["ETag"]})[0], 412)
-    want("veraltet löschen", c("DELETE", at, headers={"If-Match": headers["ETag"]})[0], 412)
-    want("löschen", c("DELETE", at, headers={"If-Match": f'"{two["_etag"]}"'})[0], 204)
-    want("weg", c("GET", at)[0], 404)
+    want("stale", c("PUT", at, doc, headers={"If-Match": headers["ETag"]})[0], 412)
+    want("stale delete", c("DELETE", at, headers={"If-Match": headers["ETag"]})[0], 412)
+    want("delete", c("DELETE", at, headers={"If-Match": f'"{two["_etag"]}"'})[0], 204)
+    want("gone", c("GET", at)[0], 404)
 
-    ops = [{"op": "create", "document": {"id": f"d{i:03}", "stadt": "Bonn", "n": i, "notiz": i}} for i in range(500)]
-    want("Batch", c("POST", "/collections/kunden/batch", {"partition_key": "Bonn", "operations": ops})[0], 200)
-    status, data, _ = c("POST", "/collections/kunden/batch", {"partition_key": "Bonn", "operations": [
-        {"op": "delete", "id": "d000"}, {"op": "replace", "document": {"id": "fehlt", "stadt": "Bonn"}}]})
-    want("Batch scheitert", (status, data["error"]["operation"]), (404, 1))
-    want("nichts gelöscht", c("GET", docs + "/d000?pk=Bonn")[0], 200)
-    status, data, _ = c("POST", "/collections/kunden/query", {"partition_key": "Bonn", "filter": [{"path": "n", "op": "=", "value": 7}]})
+    ops = [{"op": "create", "document": {"id": f"d{i:03}", "city": "Bonn", "n": i, "note": i}} for i in range(500)]
+    want("Batch", c("POST", "/collections/customers/batch", {"partition_key": "Bonn", "operations": ops})[0], 200)
+    status, data, _ = c("POST", "/collections/customers/batch", {"partition_key": "Bonn", "operations": [
+        {"op": "delete", "id": "d000"}, {"op": "replace", "document": {"id": "missing", "city": "Bonn"}}]})
+    want("batch fails", (status, data["error"]["operation"]), (404, 1))
+    want("nothing deleted", c("GET", docs + "/d000?pk=Bonn")[0], 200)
+    status, data, _ = c("POST", "/collections/customers/query", {"partition_key": "Bonn", "filter": [{"path": "n", "op": "=", "value": 7}]})
     want("Index", (data["stats"]["index"], data["stats"]["documents_read"], len(data["documents"])), ("n", 1, 1))
-    status, data, _ = c("POST", "/collections/kunden/query", {"filter": [{"path": "notiz", "op": "=", "value": 7}]})
-    want("ohne Index", (data["stats"]["index"], len(data["documents"])), (None, 1))
-    got = query_all(p, "kunden", filter=[{"path": "n", "op": ">=", "value": 100}], order_by={"path": "n", "direction": "desc"}, limit=33)
-    want("sortiert blättern", [d["n"] for d in got], list(range(499, 99, -1)))
-    want("alles blättern", len(query_all(p, "kunden", limit=7)), 501)
+    status, data, _ = c("POST", "/collections/customers/query", {"filter": [{"path": "note", "op": "=", "value": 7}]})
+    want("no index", (data["stats"]["index"], len(data["documents"])), (None, 1))
+    got = query_all(p, "customers", filter=[{"path": "n", "op": ">=", "value": 100}], order_by={"path": "n", "direction": "desc"}, limit=33)
+    want("sorted paging", [d["n"] for d in got], list(range(499, 99, -1)))
+    want("page through everything", len(query_all(p, "customers", limit=7)), 501)
 
     for label, args, kw, status in [
-        ("kaputtes JSON", ("POST", docs, "{"), {}, 400),
-        ("falscher Typ", ("POST", docs, "{}"), {"headers": {"Content-Type": "text/plain"}}, 415),
-        ("fremder Host", ("GET", "/collections"), {"headers": {"Host": "evil.example:80"}}, 403),
-        ("Route", ("GET", "/nix"), {}, 404),
-        ("Methode", ("PATCH", "/collections"), {}, 405),
-        ("zu groß", ("POST", docs, {"id": "g", "stadt": "x", "t": "x" * 1_100_000}), {}, 413),
-        ("tief", ("POST", docs, "[" * 5000), {}, 400),
-        ("Zahl", ("POST", docs, '{"id":"z","stadt":"x","n":1e999}'), {}, 201),
-        ("kein UTF-8", ("POST", docs, b'{"id":"\xff","stadt":"x"}'), {}, 400),
-        ("Operation", ("POST", "/collections/kunden/batch", {"partition_key": "x", "operations": [1]}), {}, 400),
+        ("broken JSON", ("POST", docs, "{"), {}, 400),
+        ("wrong type", ("POST", docs, "{}"), {"headers": {"Content-Type": "text/plain"}}, 415),
+        ("foreign host", ("GET", "/collections"), {"headers": {"Host": "evil.example:80"}}, 403),
+        ("Route", ("GET", "/nothing"), {}, 404),
+        ("method", ("PATCH", "/collections"), {}, 405),
+        ("too large", ("POST", docs, {"id": "g", "city": "x", "t": "x" * 1_100_000}), {}, 413),
+        ("deep", ("POST", docs, "[" * 5000), {}, 400),
+        ("number", ("POST", docs, '{"id":"z","city":"x","n":1e999}'), {}, 201),
+        ("not UTF-8", ("POST", docs, b'{"id":"\xff","city":"x"}'), {}, 400),
+        ("Operation", ("POST", "/collections/customers/batch", {"partition_key": "x", "operations": [1]}), {}, 400),
     ]:
         want(label, c(*args, **kw)[0], status)
-    want("lebt noch", c("GET", "/health")[0], 200)
-    want("großes Dokument", c("POST", docs, {"id": "g", "stadt": "x", "t": "x" * 1_000_000})[0], 201)
-    want("groß lesen", len(c("GET", docs + "/g?pk=x")[1]["t"]), 1_000_000)
+    want("still alive", c("GET", "/health")[0], 200)
+    want("large document", c("POST", docs, {"id": "g", "city": "x", "t": "x" * 1_000_000})[0], 201)
+    want("read large", len(c("GET", docs + "/g?pk=x")[1]["t"]), 1_000_000)
 
     for bad in ["a/b", "a\\b", "a?", "a#", "a.", "a ", "a\n", "", "x" * 256]:
-        want(f"ID {bad!r}", c("POST", docs, {"id": bad, "stadt": "x"})[0], 400)
-    want("löschen", c("DELETE", "/collections/kunden")[0], 204)
-    want("weg", c("POST", "/collections/kunden/query", {})[0], 404)
-    want("sauber beendet", s.stop(), 0)
+        want(f"id {bad!r}", c("POST", docs, {"id": bad, "city": "x"})[0], 400)
+    want("delete", c("DELETE", "/collections/customers")[0], 204)
+    want("gone", c("POST", "/collections/customers/query", {})[0], 404)
+    want("clean exit", s.stop(), 0)
     s = Server(folder)
-    want("nach Neustart weg", call(s.port, "GET", "/collections")[1], {"collections": []})
+    want("gone after restart", call(s.port, "GET", "/collections")[1], {"collections": []})
     s.stop()
 
 
 def crash(durability):
-    """Tötet den Server mitten im Schreiben. Alles Bestätigte muss danach da sein, mit passendem Index."""
+    """Kills the server in the middle of writing. Everything confirmed must be there afterwards, with a matching index."""
     data = tempfile.mkdtemp(prefix="bbank-crash-")
     known, unsure, lock = {}, {}, threading.Lock()
     for round_no in range(3):
@@ -187,7 +187,7 @@ def crash(durability):
                 except (OSError, http.client.HTTPException):
                     return
                 if status not in (200, 201, 204, 404):
-                    raise SystemExit(f"FEHLER beim Schreiben: {status}")
+                    raise SystemExit(f"ERROR while writing: {status}")
                 with lock:
                     known[key] = unsure.pop(key)
 
@@ -207,20 +207,20 @@ def crash(durability):
 def check_state(port, known, unsure):
     docs = query_all(port, "c", limit=1000)
     found = {(d["pk"], d["id"]): d["stamp"] for d in docs}
-    want("keine Doppelten", len(found), len(docs))
-    # Unbestätigte Änderungen dürfen angekommen sein oder nicht, danach gilt der gefundene Stand.
+    want("no duplicates", len(found), len(docs))
+    # Unconfirmed changes may or may not have arrived; from then on the state found counts.
     for key, stamp in list(unsure.items()):
         if found.get(key) not in (stamp, known.get(key)):
-            raise SystemExit(f"FEHLER {key}: {found.get(key)} ist weder {stamp} noch {known.get(key)}")
+            raise SystemExit(f"ERROR {key}: {found.get(key)} is neither {stamp} nor {known.get(key)}")
         known[key] = found.get(key)
     unsure.clear()
-    want("Bestätigtes ist da", found, {k: v for k, v in known.items() if v is not None})
+    want("confirmed data is there", found, {k: v for k, v in known.items() if v is not None})
     indexed = query_all(port, "c", filter=[{"path": "stamp", "op": ">", "value": 0}], limit=1000)
-    want("Index passt", sorted((d["pk"], d["id"], d["stamp"]) for d in indexed), sorted((k[0], k[1], v) for k, v in found.items()))
+    want("index matches", sorted((d["pk"], d["id"], d["stamp"]) for d in indexed), sorted((k[0], k[1], v) for k, v in found.items()))
 
 
 if __name__ == "__main__":
-    # Unabhängig voneinander, darum gleichzeitig.
+    # Independent of each other, hence at the same time.
     failed = []
 
     def guarded(name, job):
@@ -228,9 +228,9 @@ if __name__ == "__main__":
             print(name, "ok", job() or "", flush=True)
         except BaseException as e:
             failed.append(name)
-            print(name, "GESCHEITERT:", repr(e), flush=True)
+            print(name, "FAILED:", repr(e), flush=True)
 
-    jobs = [("Funktionen", functions), ("Absturz stable", lambda: crash("stable")), ("Absturz ordered", lambda: crash("ordered"))]
+    jobs = [("features", functions), ("crash stable", lambda: crash("stable")), ("crash ordered", lambda: crash("ordered"))]
     threads = [threading.Thread(target=guarded, args=j) for j in jobs]
     for t in threads:
         t.start()

@@ -22,21 +22,21 @@ priv fn index_key(collection: u32, path: str, value: Scalar, pk: str, id: str) -
 
 priv fn below(a: [u8], b: [u8]) -> bool { std.bytes.cmp(a, b) is .Less }
 
-test "Textschlüssel sortieren wie die Texte, auch mit Nullbytes und Präfixen" {
+test "text keys sort like the texts, including zero bytes and prefixes" {
     let sorted: Vec<Vec<u8>> = [b"", b"\x00", b"\x00\x00", b"\x00\x01", b"\x00\xff", b"\x01", b"a", b"a\x00", b"a\x00b", b"a\x01", b"ab", b"b", b"\xff", b"\xff\xff"]
     for i in 1..sorted.len() {
         assert below(text_key(sorted[i - 1]), text_key(sorted[i]))
     }
 }
 
-test "Zufällige Textpaare behalten ihre Reihenfolge, auch wenn etwas folgt" (seed: u64) {
+test "random pairs of texts keep their order, even if something follows" (seed: u64) {
     let x: u64 = seed * 7919 + 17
     for _ in 0..500 {
         let a: Vec<u8> = []
         let b: Vec<u8> = []
         for i in 0..8 {
             x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
-            // Kleines Alphabet, damit gemeinsame Anfänge und Nullbytes oft vorkommen.
+            // A small alphabet, so that common prefixes and zero bytes are frequent.
             let c = ((x >> 40) % 4).to_u8()
             if i % 2 == 0 && (x >> 50) % 4 != 0 { a.push(if c == 3 { 0xffu8 } else { c }) }
             if i % 2 == 1 && (x >> 50) % 4 != 0 { b.push(if c == 3 { 0xffu8 } else { c }) }
@@ -51,7 +51,7 @@ test "Zufällige Textpaare behalten ihre Reihenfolge, auch wenn etwas folgt" (se
     }
 }
 
-test "Werte sortieren nach Typ, dann nach Größe" {
+test "values sort by type, then by size" {
     let sorted: Vec<Scalar> = [
         .Null, .Bool(false), .Bool(true),
         .Num(-1.0e308), .Num(-2.5), .Num(-1.0), .Num(-1.0e-300), .Num(0.0), .Num(1.0e-300),
@@ -64,7 +64,7 @@ test "Werte sortieren nach Typ, dann nach Größe" {
     assert scalar_key(.Num(-0.0)) == scalar_key(.Num(0.0))
 }
 
-test "Aus einem Indexschlüssel entsteht der Dokumentschlüssel" {
+test "an index key yields the document key" {
     let values: Vec<Scalar> = [.Null, .Bool(true), .Num(-3.5), .Text("x\u{0}y"), .Text("")]
     for v in values {
         let k = index_key(7, "a.b", v, "kunde\u{0}1", "id-1")
@@ -72,27 +72,27 @@ test "Aus einem Indexschlüssel entsteht der Dokumentschlüssel" {
     }
 }
 
-test "Lange Texte werden im Index gekürzt und behalten ihre Reihenfolge" {
+test "long texts are cut off in the index and keep their order" {
     let long = std.text.repeat("x", 400)
     let short = std.text.repeat("x", INDEX_TEXT_BYTES)
     assert scalar_key(.Text(long.clone())) == scalar_key(.Text(short))
     assert below(scalar_key(.Text("w")), scalar_key(.Text(long)))
 }
 
-test "after_prefix schließt genau die Schlüssel mit diesem Anfang ein" {
+test "after_prefix includes exactly the keys with that prefix" {
     let end = after_prefix(b"ab\xff")
     assert end == b"ac"
     assert below(b"ab\xff\xff\xff", end) && !below(b"ac", end)
 }
 
-test "Collections und Schlüsselarten überschneiden sich nicht" {
+test "collections and kinds of keys do not overlap" {
     let end = after_prefix(collection_prefix(TAG_DOC, 1).view_of())
     assert below(doc_key(1, "\u{10ffff}", "z"), end)
     assert !below(doc_key(2, "", ""), end)
 }
 
-test "Partitionen sind stabil zugeordnet" {
-    // Feste Werte: Ändern sie sich, sind vorhandene Dokumente nicht mehr auffindbar.
+test "partitions are assigned in a stable way" {
+    // Fixed values: if they change, existing documents can no longer be found.
     assert std.hash.fnv1a("") == 0xcbf29ce484222325
     assert std.hash.fnv1a("a") == 0xaf63dc4c8601ec8c
     assert partition_of("a", 16) == 12

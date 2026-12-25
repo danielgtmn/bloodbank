@@ -1,4 +1,4 @@
-/// Dokumentdatenbank, angelehnt an Cosmos DB. Entwurf: docs/architektur.md.
+/// A document database modelled after Cosmos DB. Design: docs/architecture.md.
 Package {
     name: "bloodbank"
     version: "0.1.0"

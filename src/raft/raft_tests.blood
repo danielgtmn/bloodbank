@@ -1,0 +1,74 @@
+/// Individual rules that rarely matter in random runs.
+namespace bloodbank.raft
+
+priv fn entry(term: u64, name: str) -> Entry { Entry { term, data: std.bytes.of_str(name).view_of().to_vec() } }
+
+priv fn append(term: u64, prev_index: u64, prev_term: u64, entries: Vec<Entry>, commit: u64) -> Message {
+    Message { from: 0, to: 1, term, body: .Append { prev_index, prev_term, entries: entries.clone(), commit, read: 0 } }
+}
+
+test "only what the message itself proves is committed" {
+    // The third entry comes from an old leader. The new one has committed three, but only its second one
+    // has arrived here.
+    let r = Raft.new(1, 3, Saved { term: 1, log: [entry(1, "a"), entry(1, "b"), entry(1, "old")] })
+    r.receive(append(2, 1, 1, [entry(1, "b")], 3))
+    assert r.commit == 2 && r.last_index() == 3
+    r.receive(append(2, 2, 1, [entry(2, "new")], 3))
+    assert r.commit == 3 && r.entry(3).data == b"new"
+}
+
+test "older data does not replace newer data" {
+    let r = Raft.new(1, 3, Saved { term: 1, log: [entry(1, "a"), entry(1, "b")] })
+    r.receive(append(1, 2, 1, [], 2))
+    assert r.commit == 2
+    assert !r.install(1, 1) && !r.install(2, 1)
+    assert r.commit == 2 && r.base == 0
+}
+
+test "after a data transfer only what matches it remains" {
+    let log: Vec<Entry> = [entry(1, "a"), entry(1, "b"), entry(1, "c")]
+    let fits = Raft.new(1, 3, Saved { term: 2, log: log.clone() })
+    assert fits.install(2, 1)
+    assert fits.commit == 2 && fits.last_index() == 3 && fits.entry(3).data == b"c"
+    // Entry 2 was a different one here, so 3 is outdated as well.
+    let differs = Raft.new(1, 3, Saved { term: 2, log })
+    assert differs.install(2, 2)
+    assert differs.last_index() == 2 && differs.term_at(2) == 2
+}
+
+test "the caller learns from where it has to store the log" {
+    let r = Raft.new(1, 3, Saved { term: 1, log: [entry(1, "a"), entry(1, "b"), entry(1, "c")] })
+    r.receive(append(2, 1, 1, [entry(2, "x")], 0))
+    assert r.unsaved_from == 2 && r.last_index() == 2
+    r.unsaved_from = 0
+    r.receive(append(2, 1, 1, [entry(2, "x")], 0))
+    assert r.unsaved_from == 0
+}
+
+test "a single server commits immediately" {
+    let r = Raft.new(0, 1)
+    r.campaign()
+    assert r.role == .Leader && r.commit == 1
+    assert r.propose([b"a", b"b"]) == .Some(2) && r.commit == 3
+    let id = r.read()
+    assert id is .Some(_) && r.ready_reads.len() == 1 && r.outbox.is_empty()
+    r.compact(3)
+    assert r.base == 3 && r.log.is_empty() && r.term_at(3) == 1
+    assert r.propose([b"c"]) == .Some(4) && r.commit == 4
+}
+
+test "a read-only copy neither votes nor counts" {
+    // Two voters and a copy: the leader needs the second voter, the copy does not help.
+    let r = Raft.new(0, 3, Saved {}, 2)
+    r.campaign()
+    assert r.outbox.len() == 1 && r.outbox[0].to == 1
+    r.receive(Message { from: 1, to: 0, term: 1, body: .VoteReply { granted: true } })
+    assert r.role == .Leader
+    r.receive(Message { from: 2, to: 0, term: 1, body: .AppendReply { ok: true, index: 1, prev: 0, read: 0 } })
+    assert r.commit == 0
+    r.receive(Message { from: 1, to: 0, term: 1, body: .AppendReply { ok: true, index: 1, prev: 0, read: 0 } })
+    assert r.commit == 1
+    let copy = Raft.new(2, 3, Saved {}, 2)
+    copy.campaign()
+    assert copy.role == .Follower && copy.term == 0 && copy.outbox.is_empty()
+}

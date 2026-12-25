@@ -1,4 +1,4 @@
-// Lastgenerator: dieselben Arbeitslasten gegen Bloodbank (HTTP) und MongoDB (Go-Treiber).
+// Load generator: the same workloads against Bloodbank (HTTP) and MongoDB (Go driver).
 package main
 
 import (
@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -24,14 +25,14 @@ import (
 )
 
 const (
-	keys    = 1000 // Partition Keys
-	perKey  = 100  // Dokumente je Partition Key
-	hitDocs = 20   // Größe einer Abfrageseite
+	keys    = 1000 // partition keys
+	perKey  = 100  // documents per partition key
+	hitDocs = 20   // size of a query page
 )
 
 type doc map[string]any
 
-// Rund 350 Bytes JSON, zehn indizierte Werte.
+// About 350 bytes of JSON, ten indexed values.
 func makeDoc(pk string, id string, n int) doc {
 	return doc{
 		"id": id, "customer": pk, "number": n, "price": float64(n%10000) / 100, "active": n%2 == 0,
@@ -49,12 +50,13 @@ type store interface {
 	insert(pk, id string, d doc) error
 	replace(pk, id string, d doc) error
 	get(pk, id string) error
-	equal(group string) (int, error)       // alle Partition Keys, 20 Treffer
-	span(pk string, lo int) (int, error)   // Bereich innerhalb eines Partition Keys
+	equal(group string) (int, error)     // all partition keys, 20 matches
+	span(pk string, lo int) (int, error) // a range within one partition key
 }
 
 type blood struct {
-	url  string
+	urls []string // requests go to all servers in turn
+	next *atomic.Uint64
 	http *http.Client
 }
 
@@ -67,10 +69,11 @@ func (b blood) call(method, path string, body any, want int) ([]byte, error) {
 		}
 		r = bytes.NewReader(raw)
 	}
-	req, err := http.NewRequest(method, b.url+path, r)
+	req, err := http.NewRequest(method, b.urls[b.next.Add(1)%uint64(len(b.urls))]+path, r)
 	if err != nil {
 		return nil, err
 	}
+	req.Header.Set("Authorization", "Bearer bench")
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -133,7 +136,7 @@ type mongodb struct {
 var ctx = context.Background()
 
 func (m mongodb) setup() error {
-	// Entspricht Partition Key und ID; die Abfrage im Partition Key nutzt den zweiten Index.
+	// Matches partition key and id; the query within a partition key uses the second index.
 	models := []mongo.IndexModel{
 		{Keys: bson.D{{Key: "customer", Value: 1}, {Key: "id", Value: 1}}, Options: options.Index().SetUnique(true)},
 	}
@@ -157,7 +160,7 @@ func where(pk, id string) bson.D { return bson.D{{Key: "customer", Value: pk}, {
 func (m mongodb) replace(pk, id string, d doc) error {
 	r, err := m.c.ReplaceOne(ctx, where(pk, id), d)
 	if err == nil && r.MatchedCount != 1 {
-		return fmt.Errorf("nicht gefunden: %s/%s", pk, id)
+		return fmt.Errorf("not found: %s/%s", pk, id)
 	}
 	return err
 }
@@ -173,38 +176,48 @@ func (m mongodb) find(filter bson.D) (int, error) {
 	err = cur.All(ctx, &out)
 	return len(out), err
 }
-func (m mongodb) equal(group string) (int, error) { return m.find(bson.D{{Key: "group", Value: group}}) }
+func (m mongodb) equal(group string) (int, error) {
+	return m.find(bson.D{{Key: "group", Value: group}})
+}
 func (m mongodb) span(pk string, lo int) (int, error) {
 	return m.find(bson.D{{Key: "customer", Value: pk}, {Key: "number", Value: bson.D{{Key: "$gte", Value: lo}, {Key: "$lt", Value: lo + hitDocs}}}})
 }
 
 func fatal(err error) {
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "Fehler:", err)
+		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
 	}
 }
 
 func main() {
-	target := flag.String("target", "blood", "blood, mongo oder mongo-wildcard")
-	addr := flag.String("addr", "", "Adresse der Datenbank")
-	seconds := flag.Float64("seconds", 2, "Dauer je Messung")
-	only := flag.String("only", "", "nur diese Arbeitslasten, mit Komma getrennt")
+	target := flag.String("target", "blood", "blood, mongo, mongo-wildcard, blood-cluster or mongo-cluster")
+	addr := flag.String("addr", "", "address of the database")
+	seconds := flag.Float64("seconds", 2, "duration of each measurement")
+	only := flag.String("only", "", "only these workloads, separated by commas")
 	flag.Parse()
-	// Die Speicherbereinigung des Clients würde sonst mitgemessen. Sie hat MongoDB bei Abfragen auf ein
-	// Fünftel gebremst. Aus demselben Grund werden Antworten nur gezählt, nicht zerlegt.
+	// Otherwise the garbage collection of the client would be measured too. It slowed MongoDB queries
+	// down to a fifth. For the same reason responses are only counted, not decoded.
 	debug.SetGCPercent(-1)
 	debug.SetMemoryLimit(3 << 30)
 
 	var s store
-	if *target == "blood" {
-		s = blood{"http://" + *addr, &http.Client{Timeout: 20 * time.Second, Transport: &http.Transport{MaxIdleConnsPerHost: 256}}}
+	cluster := strings.HasSuffix(*target, "-cluster")
+	if strings.HasPrefix(*target, "blood") {
+		var urls []string
+		for _, a := range strings.Split(*addr, ",") {
+			urls = append(urls, "http://"+a)
+		}
+		s = blood{urls, new(atomic.Uint64), &http.Client{Timeout: 20 * time.Second, Transport: &http.Transport{MaxIdleConnsPerHost: 256}}}
 	} else {
 		journal := true
 		wc := &writeconcern.WriteConcern{W: 1, Journal: &journal}
+		if cluster {
+			wc.W = "majority"
+		}
 		client, err := mongo.Connect(options.Client().ApplyURI("mongodb://" + *addr).SetWriteConcern(wc).SetMaxPoolSize(256))
 		fatal(err)
-		s = mongodb{client.Database("bench").Collection("orders"), *target == "mongo-wildcard"}
+		s = mongodb{client.Database("bench").Collection("orders"), *target != "mongo"}
 	}
 	var err error
 	for range 100 {
@@ -225,38 +238,38 @@ func main() {
 			fatal(s.load(key(k), docs))
 		}
 	})
-	fmt.Printf("%s,laden,16,%.0f,0,0\n", *target, keys*perKey/time.Since(begin).Seconds())
+	fmt.Printf("%s,load,16,%.0f,0,0\n", *target, keys*perKey/time.Since(begin).Seconds())
 
 	random := func() (int, int) { return rand.IntN(keys), rand.IntN(perKey) }
 	works := []struct {
 		name string
 		run  func(w, n int) error
 	}{
-		{"lesen", func(w, n int) error { k, i := random(); return s.get(key(k), fmt.Sprintf("d%d", i)) }},
-		{"abfrage_gleich", func(w, n int) error {
+		{"read", func(w, n int) error { k, i := random(); return s.get(key(k), fmt.Sprintf("d%d", i)) }},
+		{"query_equal", func(w, n int) error {
 			got, err := s.equal(fmt.Sprintf("g%d", rand.IntN(5000)))
 			if err == nil && got != hitDocs {
-				err = fmt.Errorf("%d Treffer statt %d", got, hitDocs)
+				err = fmt.Errorf("%d matches instead of %d", got, hitDocs)
 			}
 			return err
 		}},
-		{"abfrage_bereich", func(w, n int) error {
+		{"query_range", func(w, n int) error {
 			k, i := rand.IntN(keys), rand.IntN(perKey-hitDocs)
 			got, err := s.span(key(k), k*perKey+i)
 			if err == nil && got != hitDocs {
-				err = fmt.Errorf("%d Treffer statt %d", got, hitDocs)
+				err = fmt.Errorf("%d matches instead of %d", got, hitDocs)
 			}
 			return err
 		}},
-		{"aendern", func(w, n int) error {
+		{"update", func(w, n int) error {
 			k, i := random()
-			// Gleiche Nummer und Gruppe, damit die Abfragen weiter 20 Treffer haben.
+			// Same number and group, so that the queries still have 20 matches.
 			d := makeDoc(key(k), fmt.Sprintf("d%d", i), k*perKey+i)
 			d["price"] = rand.Float64() * 100
 			d["status"] = "changed"
 			return s.replace(key(k), fmt.Sprintf("d%d", i), d)
 		}},
-		{"anlegen", func(w, n int) error {
+		{"insert", func(w, n int) error {
 			id := fmt.Sprintf("n%d-%d-%d", time.Now().UnixNano(), w, n)
 			k := rand.IntN(keys)
 			return s.insert(key(k), id, makeDoc(key(k), id, 1_000_000+rand.IntN(1_000_000)))

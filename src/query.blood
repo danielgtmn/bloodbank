@@ -1,10 +1,10 @@
-/// Abfragen: lesen, prüfen, einen Zugriffsweg wählen, Dokumente vergleichen.
+/// Queries: parse, validate, choose an access path, compare documents.
 namespace bloodbank
 
 pub const DEFAULT_LIMIT: u64 = 100
 pub const MAX_LIMIT: u64 = 1000
 priv const MAX_FILTERS: u64 = 32
-/// Beim Sortieren zählen nur so viele Bytes eines Textes.
+/// Sorting only considers this many bytes of a text.
 priv const SORT_TEXT_BYTES: u64 = 1024
 
 @derive(Copy, Eq, Show)
@@ -21,8 +21,8 @@ pub struct Order {
     pub descending: bool
 }
 
-/// Wo eine Abfrage weitermacht. Ohne Sortierung ist `key` der nächste zu lesende Schlüssel in
-/// `partition`, mit Sortierung der Sortierschlüssel des letzten gelieferten Dokuments.
+/// Where a query continues. Without sorting, `key` is the next key to read in `partition`; with
+/// sorting it is the sort key of the last document returned.
 pub struct Position {
     pub partition: u64
     pub key: Vec<u8>
@@ -34,17 +34,19 @@ pub struct Query {
     pub order: Option<Order>
     pub limit: u64
     pub start: Option<Position>
-    /// Erkennt, ob eine Fortsetzung zu dieser Abfrage gehört.
+    /// The request text. Another server parses the query again from it.
+    pub source: str
+    /// Tells whether a continuation belongs to this query.
     pub fingerprint: u64
 }
 
-/// Der Schlüsselbereich, den eine Abfrage in jeder Partition liest: `from` bis vor `to`.
+/// The key range a query reads in every partition: from `from` up to but excluding `to`.
 pub struct Plan {
     pub from: Vec<u8>
     pub to: Vec<u8>
-    /// Der benutzte Index, oder `.None`, wenn die Dokumente selbst durchlaufen werden.
+    /// The index in use, or `.None` if the documents themselves are scanned.
     pub index: Option<Path>
-    /// Ende des Schlüssels muss so beginnen, wenn der Bereich auch fremde Partition Keys enthält.
+    /// What the end of a key must start with if the range also contains other partition keys.
     pub tail: Vec<u8> = []
 }
 
@@ -56,37 +58,37 @@ priv fn parse_op(text: str) -> Op fails { Fault } {
     if text == ">" { return .Gt }
     if text == ">=" { return .Ge }
     if text == "contains" { return .Contains }
-    fail bad_request("Den Vergleich \"$text\" gibt es nicht. Erlaubt sind =, !=, <, <=, >, >= und contains.")
+    fail bad_request("There is no operator \"$text\". Use =, !=, <, <=, >, >= or contains.")
 }
 
-/// Lehnt unbekannte Felder ab, damit ein Tippfehler nicht still ein anderes Ergebnis liefert.
+/// Rejects unknown fields so that a typo does not silently change the result.
 pub fn check_fields(v: std.json.Value, what: str, allowed: [str]) fails { Fault } {
-    let .Object { keys, .. } = v else { fail bad_request("$what muss ein JSON-Objekt sein.") }
+    let .Object { keys, .. } = v else { fail bad_request("$what must be a JSON object.") }
     for i in 0..keys.len() {
         let known = false
         for name in allowed { if keys.get(i) == name { known = true } }
-        if !known { fail bad_request("$what kennt das Feld \"${keys.get(i)}\" nicht.") }
+        if !known { fail bad_request("$what does not know the field \"${keys.get(i)}\".") }
     }
 }
 
-/// Der Text unter `key`. Fehlt das Feld oder ist es `null`, kommt `.None`.
+/// The text under `key`. `.None` if the field is missing or `null`.
 pub fn text_field(v: std.json.Value, key: str) -> Option<str> fails { Fault } {
     let .Some(found) = v.get_view(key) else { return .None }
     if found.is_null() { return .None }
-    let .Some(text) = found.as_str() else { fail bad_request("\"$key\" muss ein Text sein.") }
+    let .Some(text) = found.as_str() else { fail bad_request("\"$key\" must be a string.") }
     .Some(text)
 }
 
 priv fn parse_filter(v: std.json.Value) -> Filter fails { Fault } {
-    check_fields(v, "Ein Filter", ["path", "op", "value"])?
-    let .Some(path) = text_field(v, "path")? else { fail bad_request("Einem Filter fehlt \"path\".") }
-    let .Some(op_text) = text_field(v, "op")? else { fail bad_request("Einem Filter fehlt \"op\".") }
+    check_fields(v, "A filter", ["path", "op", "value"])?
+    let .Some(path) = text_field(v, "path")? else { fail bad_request("A filter has no \"path\".") }
+    let .Some(op_text) = text_field(v, "op")? else { fail bad_request("A filter has no \"op\".") }
     let op = parse_op(op_text)?
-    let .Some(raw) = v.get_view("value") else { fail bad_request("Einem Filter fehlt \"value\".") }
-    let .Some(value) = scalar_of(raw) else { fail bad_request("\"value\" muss ein Text, eine Zahl, true, false oder null sein.") }
+    let .Some(raw) = v.get_view("value") else { fail bad_request("A filter has no \"value\".") }
+    let .Some(value) = scalar_of(raw) else { fail bad_request("\"value\" must be a string, a number, true, false or null.") }
     match op {
-        .Contains => if !(value is .Text(_)) { fail bad_request("\"contains\" braucht einen Text.") }
-        .Lt | .Le | .Gt | .Ge => if !(value is .Text(_) | .Num(_)) { fail bad_request("\"$op_text\" braucht einen Text oder eine Zahl.") }
+        .Contains => if !(value is .Text(_)) { fail bad_request("\"contains\" needs a string.") }
+        .Lt | .Le | .Gt | .Ge => if !(value is .Text(_) | .Num(_)) { fail bad_request("\"$op_text\" needs a string or a number.") }
         .Eq | .Ne => {}
     }
     Filter { path: Path.parse(path)?, op, value }
@@ -94,20 +96,27 @@ priv fn parse_filter(v: std.json.Value) -> Filter fails { Fault } {
 
 priv fn parse_order(v: std.json.Value) -> Order fails { Fault } {
     check_fields(v, "\"order_by\"", ["path", "direction"])?
-    let .Some(path_text) = text_field(v, "path")? else { fail bad_request("\"order_by\" fehlt \"path\".") }
+    let .Some(path_text) = text_field(v, "path")? else { fail bad_request("\"order_by\" has no \"path\".") }
     let direction = text_field(v, "direction")? ?? "asc"
-    if direction != "asc" && direction != "desc" { fail bad_request("\"direction\" muss \"asc\" oder \"desc\" sein.") }
+    if direction != "asc" && direction != "desc" { fail bad_request("\"direction\" must be \"asc\" or \"desc\".") }
     let path = Path.parse(path_text)?
-    if path.has_items() { fail bad_request("Nach Werten in einem Array kann nicht sortiert werden.") }
+    if path.has_items() { fail bad_request("Sorting by values inside an array is not possible.") }
     Order { path, descending: direction == "desc" }
 }
 
+pub fn limit_field(v: std.json.Value) -> u64 fails { Fault } {
+    let .Some(l) = v.get_view("limit") else { return DEFAULT_LIMIT }
+    let .Some(n) = l.as_u64() else { fail bad_request("\"limit\" must be a number from 1 to $MAX_LIMIT.") }
+    if n == 0 || n > MAX_LIMIT { fail bad_request("\"limit\" must be a number from 1 to $MAX_LIMIT.") }
+    n
+}
+
 pub fn Query.parse(v: std.json.Value, c: Collection) -> Query fails { Fault } {
-    check_fields(v, "Die Abfrage", ["partition_key", "filter", "order_by", "limit", "continuation"])?
+    check_fields(v, "The query", ["partition_key", "filter", "order_by", "limit", "continuation"])?
     let filters: Vec<Filter> = []
     if v.get_view("filter") is .Some(list) {
-        if !list.is_array() { fail bad_request("\"filter\" muss eine Liste sein.") }
-        if list.len() > MAX_FILTERS { fail bad_request("Mehr als $MAX_FILTERS Filter sind nicht erlaubt.") }
+        if !list.is_array() { fail bad_request("\"filter\" must be a list.") }
+        if list.len() > MAX_FILTERS { fail bad_request("At most $MAX_FILTERS filters are allowed.") }
         for i in 0..list.len() {
             if list.at_view(i) is .Some(item) { filters.push(parse_filter(item)?) }
         }
@@ -116,12 +125,7 @@ pub fn Query.parse(v: std.json.Value, c: Collection) -> Query fails { Fault } {
     if v.get_view("order_by") is .Some(o) {
         if !o.is_null() { order = .Some(parse_order(o)?) }
     }
-    let limit = DEFAULT_LIMIT
-    if v.get_view("limit") is .Some(l) {
-        let .Some(n) = l.as_u64() else { fail bad_request("\"limit\" muss eine Zahl von 1 bis $MAX_LIMIT sein.") }
-        if n == 0 || n > MAX_LIMIT { fail bad_request("\"limit\" muss eine Zahl von 1 bis $MAX_LIMIT sein.") }
-        limit = n
-    }
+    let limit = limit_field(v)?
     let pk = text_field(v, "partition_key")?
     if pk is .Some(text) { check_pk(text)? }
 
@@ -135,7 +139,7 @@ pub fn Query.parse(v: std.json.Value, c: Collection) -> Query fails { Fault } {
     let start: Option<Position> = .None
     if text_field(v, "continuation")? is .Some(token) { start = .Some(Position.decode(token, fingerprint)?) }
 
-    // Ein Filter auf den Partition Key selbst bestimmt die Partition genauso wie `partition_key`.
+    // A filter on the partition key itself selects the partition just like `partition_key` does.
     if pk is .None {
         for f in filters {
             if f.op == .Eq && f.path.text == c.pk_path.text {
@@ -143,7 +147,7 @@ pub fn Query.parse(v: std.json.Value, c: Collection) -> Query fails { Fault } {
             }
         }
     }
-    Query { pk, filters, order, limit, start, fingerprint }
+    Query { pk, filters, order, limit, start, source: v.encode(), fingerprint }
 }
 
 pub fn Position.encode(p: Position, fingerprint: u64) -> str {
@@ -157,16 +161,16 @@ pub fn Position.encode(p: Position, fingerprint: u64) -> str {
 pub fn Position.decode(token: str, fingerprint: u64) -> Position fails { Fault } {
     let raw: Vec<u8> = []
     try { let _ = std.enc.base64_decode_with(std.bytes.of_str(token), .UrlNoPad, .Strict, mut raw.items)? } catch {
-        _ => fail bad_request("\"continuation\" ist ungültig.")
+        _ => fail bad_request("\"continuation\" is invalid.")
     }
-    if raw.len() < 10 { fail bad_request("\"continuation\" ist ungültig.") }
+    if raw.len() < 10 { fail bad_request("\"continuation\" is invalid.") }
     let seen: u64 = 0
     for i in 0..8 { seen = seen << 8 | raw[i].to_u64() }
-    if seen != fingerprint { fail bad_request("\"continuation\" gehört zu einer anderen Abfrage.") }
+    if seen != fingerprint { fail bad_request("\"continuation\" belongs to a different query.") }
     Position { partition: raw[8].to_u64() << 8 | raw[9].to_u64(), key: raw.view_of()[10..].to_vec() }
 }
 
-/// Vergleicht nur Werte derselben Art. Zahlen und Texte haben untereinander keine Reihenfolge.
+/// Only compares values of the same kind. Numbers and texts have no order between them.
 priv fn compare(a: Scalar, b: Scalar) -> Option<Ordering> {
     match (a, b) {
         (.Null, .Null) => .Some(.Equal)
@@ -177,7 +181,7 @@ priv fn compare(a: Scalar, b: Scalar) -> Option<Ordering> {
     }
 }
 
-/// Bei `[]` reicht ein passender Wert. `!=` verlangt, dass es Werte gibt und keiner gleich ist.
+/// With `[]`, one matching value is enough. `!=` requires that there are values and none is equal.
 pub fn Filter.matches(f: Filter, doc: std.json.Value) -> bool {
     let values: Vec<Scalar> = []
     resolve(doc, f.path.steps, 0, mut values)
@@ -205,8 +209,8 @@ pub fn Query.matches(q: Query, doc: std.json.Value) -> bool {
     true
 }
 
-/// Der Sortierschlüssel eines Dokuments. Fehlt der Wert, steht es vor allen anderen; bei gleichen
-/// Werten entscheiden Partition Key und ID, die in `tail` stehen.
+/// The sort key of a document. Documents without the value come before all others; equal values are
+/// ordered by partition key and id, which are in `tail`.
 pub fn Order.key(o: Order, doc: std.json.Value, tail: [u8]) -> Vec<u8> {
     let values: Vec<Scalar> = []
     resolve(doc, o.path.steps, 0, mut values)
@@ -216,7 +220,7 @@ pub fn Order.key(o: Order, doc: std.json.Value, tail: [u8]) -> Vec<u8> {
     k.into_vec()
 }
 
-/// Ob der Index den Wert vollständig enthält. Längere Texte sind gekürzt.
+/// Whether the index holds the complete value. Longer texts are cut off.
 priv fn exact(v: Scalar) -> bool {
     match v { .Text(t) => t.len() < INDEX_TEXT_BYTES, _ => true }
 }
@@ -231,7 +235,7 @@ priv fn indexed(c: Collection, path: Path) -> bool {
     path.text.len() <= MAX_INDEX_PATH_BYTES && !is_excluded(path.text, c.exclude)
 }
 
-/// Je höher, desto weniger Treffer sind zu erwarten.
+/// The higher, the fewer matches are to be expected.
 priv fn selectivity(f: Filter) -> u64 {
     match (f.op, f.value) {
         (.Eq, .Text(_)) => 5
@@ -242,8 +246,8 @@ priv fn selectivity(f: Filter) -> u64 {
     }
 }
 
-/// Wählt den Schlüsselbereich: der vielversprechendste Filter mit Index, sonst die Dokumente selbst.
-/// Der Bereich darf zu viel enthalten, aber nie zu wenig.
+/// Chooses the key range: the most promising filter that has an index, otherwise the documents
+/// themselves. The range may contain too much, but never too little.
 pub fn Query.plan(q: Query, c: Collection) -> Plan {
     let tail = std.bytes.Bytes.new()
     if q.pk is .Some(pk) { push_text_key(mut tail, pk) }
@@ -263,14 +267,14 @@ pub fn Query.plan(q: Query, c: Collection) -> Plan {
     }
     let f = q.filters[at]
     if f.op == .Eq {
-        // Der Partition Key folgt im Schlüssel direkt auf den Wert, der Bereich ist also genau.
+        // In the key, the partition key directly follows the value, so the range is exact.
         let k = value_prefix(c, f.path, f.value)
         k.push_bytes(tail.view_of())
         return Plan { to: after_prefix(k.view_of()), from: k.into_vec(), index: .Some(f.path.clone()) }
     }
     let (from, to) = value_range(c, f)
-    // Mehrere Grenzen für dasselbe Feld gelten zusammen. In einem Array könnten sie sich auf
-    // verschiedene Elemente beziehen.
+    // Several bounds on the same field apply together. Inside an array they could refer to different
+    // elements.
     if !f.path.has_items() {
         for i in 0..q.filters.len() {
             let other = q.filters[i]
@@ -283,10 +287,10 @@ pub fn Query.plan(q: Query, c: Collection) -> Plan {
     Plan { from, to, index: .Some(f.path.clone()), tail: tail.into_vec() }
 }
 
-/// Der Bereich im Index für `<`, `<=`, `>` und `>=`.
+/// The index range for `<`, `<=`, `>` and `>=`.
 priv fn value_range(c: Collection, f: Filter) -> (Vec<u8>, Vec<u8>) {
     let bound = value_prefix(c, f.path, f.value)
-    // Pfad und Typ-Byte: alle Werte derselben Art.
+    // Path and type byte: all values of the same kind.
     let kind = index_path_prefix(c.id, f.path.text)
     kind.push_byte(bound.view_of()[kind.len()])
     match f.op {
@@ -301,9 +305,9 @@ priv fn value_range(c: Collection, f: Filter) -> (Vec<u8>, Vec<u8>) {
     }
 }
 
-/// Ob ein Dokument, das über mehrere Array-Elemente gefunden wird, beim Indexschlüssel `key` geliefert
-/// wird. Das ist genau der kleinste seiner Schlüssel im Bereich; so erscheint es nur einmal, auch
-/// über Seiten hinweg.
+/// Whether a document found through several array elements is returned at the index key `key`. That is
+/// the case for exactly the smallest of its keys in the range, so it appears only once, even across
+/// pages.
 pub fn Plan.is_first_entry(p: Plan, c: Collection, doc: std.json.Value, key: [u8]) -> bool {
     let .Some(path) = p.index else { return true }
     if !path.has_items() { return true }

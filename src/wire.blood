@@ -1,0 +1,76 @@
+/// Binary format for the log on disk and the messages between servers. Reading checks every length,
+/// because the bytes come from the network.
+namespace bloodbank
+
+pub struct Reader {
+    priv data: Vec<u8>
+    priv at: u64 = 0
+}
+
+pub fn Reader.new(data: [u8]) -> Reader { Reader { data: data.to_vec() } }
+
+priv fn Reader.take(mut r: Reader, n: u64) -> u64 fails { std.Malformed } {
+    if n > r.data.len() - r.at { fail std.Malformed { at: r.at } }
+    let from = r.at
+    r.at += n
+    from
+}
+
+pub fn Reader.u8(mut r: Reader) -> u8 fails { std.Malformed } {
+    let at = r.take(1)?
+    r.data[at]
+}
+
+pub fn Reader.bool(mut r: Reader) -> bool fails { std.Malformed } { r.u8()? != 0 }
+
+pub fn Reader.u32(mut r: Reader) -> u32 fails { std.Malformed } {
+    let at = r.take(4)?
+    u32_of(r.data.view_of()[at..at + 4])
+}
+
+pub fn Reader.u64(mut r: Reader) -> u64 fails { std.Malformed } {
+    let at = r.take(8)?
+    u64_of(r.data.view_of()[at..at + 8])
+}
+
+pub fn Reader.bytes(mut r: Reader) -> Vec<u8> fails { std.Malformed } {
+    let n = r.u32()?.to_u64()
+    let at = r.take(n)?
+    r.data.view_of()[at..at + n].to_vec()
+}
+
+pub fn Reader.text(mut r: Reader) -> str fails { std.Malformed } { std.bytes.to_str(r.bytes()?)? }
+
+/// A count. More than `max` would not be valid content and would only waste memory.
+pub fn Reader.count(mut r: Reader, max: u64) -> u64 fails { std.Malformed } {
+    let n = r.u32()?.to_u64()
+    if n > max { fail std.Malformed { at: r.at } }
+    n
+}
+
+pub fn Reader.end(r: Reader) fails { std.Malformed } { if r.at != r.data.len() { fail std.Malformed { at: r.at } } }
+
+pub fn put_bool(mut b: std.bytes.Bytes, v: bool) { b.push_byte(if v { 1 } else { 0 }) }
+
+pub fn put_bytes(mut b: std.bytes.Bytes, v: [u8]) {
+    b.push_u32_be(v.len().to_u32())
+    b.push_bytes(v)
+}
+
+pub fn u32_of(raw: [u8]) -> u32 {
+    let n: u32 = 0
+    for i in 0..std.num.min(raw.len(), 4) { n = n << 8 | raw[i].to_u32() }
+    n
+}
+
+pub fn u64_of(raw: [u8]) -> u64 {
+    let n: u64 = 0
+    for i in 0..std.num.min(raw.len(), 8) { n = n << 8 | raw[i].to_u64() }
+    n
+}
+
+pub fn u64_bytes(n: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(8)
+    b.push_u64_be(n)
+    b.into_vec()
+}

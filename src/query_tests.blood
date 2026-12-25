@@ -11,7 +11,7 @@ priv fn hits(op: str, value: str, doc: str, path: str = "x") -> bool fails { Fau
     q.matches(parse_json(doc)?)
 }
 
-test "Vergleiche gelten nur zwischen Werten derselben Art" {
+test "comparisons only apply between values of the same kind" {
     assert hits("=", "1", r#"{"x":1.0}"#)?
     assert hits("=", "0", r#"{"x":-0.0}"#)?
     assert !hits("=", "1", r#"{"x":"1"}"#)?
@@ -23,23 +23,23 @@ test "Vergleiche gelten nur zwischen Werten derselben Art" {
     assert hits(">=", "\"b\"", r#"{"x":"b"}"#)?
 }
 
-test "Ungleich braucht einen Wert, contains einen Text" {
+test "not-equal needs a value, contains needs a text" {
     assert hits("!=", "1", r#"{"x":2}"#)? && hits("!=", "1", r#"{"x":"1"}"#)?
     assert !hits("!=", "1", r#"{"y":2}"#)? && !hits("!=", "1", r#"{"x":{"a":1}}"#)?
     assert hits("contains", "\"ell\"", r#"{"x":"hello"}"#)? && !hits("contains", "\"1\"", r#"{"x":1}"#)?
 }
 
-test "Pfade in Objekte und Arrays" {
+test "paths into objects and arrays" {
     assert hits("=", "3", r#"{"a":{"b":3}}"#, "a.b")?
     assert hits("=", "2", r#"{"t":[1,2]}"#, "t[]")? && !hits("=", "2", r#"{"t":[1,2]}"#, "t")?
     assert hits("=", "2", r#"{"t":[{"n":1},{"n":2}]}"#, "t[].n")?
     assert hits("=", "4", r#"{"t":[[1],[3,4]]}"#, "t[][]")?
     assert !hits("!=", "2", r#"{"t":[1,2]}"#, "t[]")?
-    // Der Name enthält den Punkt selbst und ist deshalb nicht erreichbar.
+    // The name itself contains the dot and is therefore unreachable.
     assert !hits("=", "3", r#"{"a.b":3}"#, "a.b")?
 }
 
-test "Fehlerhafte Abfragen werden abgelehnt" {
+test "invalid queries are rejected" {
     let c = test_collection()?
     let bad: Vec<str> = [
         "[]", "{\"limit\":0}", "{\"limit\":1001}", "{\"limit\":1.5}", "{\"filters\":[]}", "{\"filter\":{}}",
@@ -53,7 +53,7 @@ test "Fehlerhafte Abfragen werden abgelehnt" {
     for text in bad { assert (try Query.parse(parse_json(text)?, c)) is .Err(_) }
 }
 
-test "Doppelte Feldnamen und ungültige Dokumente werden abgelehnt" {
+test "duplicate field names and invalid documents are rejected" {
     let c = test_collection()?
     assert (try parse_json(r#"{"a":1,"a":2}"#)) is .Err(_)
     assert (try parse_json(r#"{"l":[{"b":1,"c":2,"b":1}]}"#)) is .Err(_)
@@ -66,13 +66,13 @@ test "Doppelte Feldnamen und ungültige Dokumente werden abgelehnt" {
     assert prepare(parse_json(r#"{"pk":"p"}"#)?, c, .Some("2"))?.text == r#"{"id":"2","pk":"p"}"#
 }
 
-test "Der Plan nutzt den Index, wo es geht" {
-    let c = test_collection(["geheim", "a.b"])?
+test "the plan uses the index where possible" {
+    let c = test_collection(["secret", "a.b"])?
     assert index_used(c, filter("=", "1"))? == "x"
     assert index_used(c, "${filter(">", "1")},${filter("=", "\"a\"", "y")}")? == "y"
     assert index_used(c, filter("!=", "1"))? == "" && index_used(c, filter("contains", "\"a\""))? == ""
-    assert index_used(c, filter("=", "1", "geheim"))? == "" && index_used(c, filter("=", "1", "geheim[].x"))? == ""
-    assert index_used(c, filter("=", "1", "geheimnis"))? == "geheimnis"
+    assert index_used(c, filter("=", "1", "secret"))? == "" && index_used(c, filter("=", "1", "secret[].x"))? == ""
+    assert index_used(c, filter("=", "1", "secretive"))? == "secretive"
     assert index_used(c, filter("=", "1", "a.b"))? == "" && index_used(c, filter("=", "1", "a.c"))? == "a.c"
 }
 
@@ -89,7 +89,7 @@ priv fn Rng.pick(mut r: Rng, n: u64) -> u64 {
     (r.x >> 33) % n
 }
 
-/// Werte, die sich an den Grenzen des Index drängen: gleiche Zahlen, Vorzeichen, gekürzte Texte.
+/// Values that crowd the edges of the index: equal numbers, signs, cut off texts.
 priv fn random_value(mut r: Rng) -> str {
     match r.pick(12) {
         0 => "null"
@@ -136,7 +136,7 @@ priv fn random_query(mut r: Rng) -> str {
     out
 }
 
-/// Was ein vollständiger Durchlauf über `docs` liefert, als `Partition Key/ID`.
+/// What a full scan over `docs` returns, as `partition key/id`.
 priv fn expected(docs: Map<str, str>, c: Collection, body: str) -> Vec<str> fails { Fault } {
     let q = Query.parse(parse_json("{$body\"limit\":1}")?, c)?
     let want = text_field(parse_json("{$body\"limit\":1}")?, "partition_key")?
@@ -156,7 +156,7 @@ priv fn expected(docs: Map<str, str>, c: Collection, body: str) -> Vec<str> fail
     [r.1.clone() for r in rows]
 }
 
-priv fn paged(e: Engine, body: str, limit: u64) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
+priv fn paged(e: Engine, body: str, limit: u64) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
     let c = e.collection("c")?
     let out: Vec<str> = []
     let next: str = ""
@@ -168,11 +168,11 @@ priv fn paged(e: Engine, body: str, limit: u64) -> Vec<str> needs { std.sys.Fs }
         }
         match page.continuation { .Some(t) => next = ",\"continuation\":\"$t\"", .None => return out }
     }
-    fail bad_request("Das Blättern endet nicht.")
+    fail bad_request("Paging does not end.")
 }
 
-test "Jede Abfrage liefert über alle Seiten dasselbe wie ein vollständiger Durchlauf" (seed: u64) {
-    provide { std.sys.MemFs, std.sys.Random.Live } {
+test "every query returns the same across all pages as a full scan" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
         let e = Engine.open("/db", EngineOptions { partitions: .Some(3), durability: .Async })?
         defer Engine.close(move e)
         e.create_collection(CollectionInfo { name: "c", partition_key: "pk", exclude: if seed % 2 == 0 { [] } else { ["o"] } })?
@@ -192,9 +192,9 @@ test "Jede Abfrage liefert über alle Seiten dasselbe wie ein vollständiger Dur
                     doc = .Some(prepare(parse_json(text)?, c, .None)?)
                     docs.insert(key, text)
                 }
-                let _ = e.write(Write { collection: c.clone(), pk: "p$pk", changes: [Change { action: if gone { .Delete } else { .Upsert }, id: "$id", doc }] })?
+                let _ = e.write(Write { collection: c.clone(), pk: "p$pk", changes: [Change { action: if gone { .Delete } else { .Upsert }, id: "$id", doc }], now: 0 })?
             }
-            // Ein Teil der Daten liegt danach in Tabellen, der Rest im Speicher.
+            // Afterwards some of the data is in tables, the rest in memory.
             if round < 2 { for i in 0..3 { e.lanes[i].part.with { mut p => p.db.flush()? } } }
             for _ in 0..60 {
                 let body = random_query(mut r)
@@ -210,7 +210,7 @@ test "Jede Abfrage liefert über alle Seiten dasselbe wie ein vollständiger Dur
     }
 }
 
-test "Viele Threads schreiben gleichzeitig, jede Änderung zählt genau einmal" {
+test "many threads write at once and every change counts exactly once" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let dir = std.test.TempDir.with_prefix("bloodbank")?
         defer std.test.TempDir.close_quiet(move dir)
@@ -221,7 +221,7 @@ test "Viele Threads schreiben gleichzeitig, jede Änderung zählt genau einmal" 
         let failures = std.sync.Atomic.new<u64>(0)
         std.tasks.par_for([i for i in 0..16]) { worker =>
             for n in 0..50 {
-                // Alle konkurrieren um dieselben 50 IDs: genau einer darf jede anlegen.
+                // All compete for the same 50 ids: exactly one may create each of them.
                 match (try race_create(e, n, worker)) {
                     .Ok(_) => { let _ = wins.fetch_add(1, .AcqRel) }
                     .Err(f) => if f.status != 409 { let _ = failures.fetch_add(1, .AcqRel) }
@@ -231,25 +231,25 @@ test "Viele Threads schreiben gleichzeitig, jede Änderung zählt genau einmal" 
         assert wins.load(.Acquire) == 50
         assert failures.load(.Acquire) == 0
         assert paged(e, "", 7)?.len() == 50
-        for i in 0..2 { assert e.lanes[i].part.with({ mut p => p.done.len() }) == 0 }
+        for i in 0..2 { assert e.lanes[i].queue.with({ mut q => q.done.len() + q.jobs.len() }) == 0 }
     }
 }
 
-priv fn race_create(e: Engine, n: u64, worker: u64) needs { std.sys.Fs } fails { Fault } {
+priv fn race_create(e: Engine, n: u64, worker: u64) needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
     let c = e.collection("c")?
     let doc = prepare(parse_json("{\"id\":\"$n\",\"pk\":\"p${n % 5}\",\"worker\":$worker}")?, c, .None)?
-    let _ = e.write(Write { pk: doc.pk.clone(), changes: [Change { action: .Create, id: doc.id.clone(), doc: .Some(doc) }], collection: c })?
+    let _ = e.write(Write { pk: doc.pk.clone(), changes: [Change { action: .Create, id: doc.id.clone(), doc: .Some(doc) }], collection: c, now: 0 })?
 }
 
-test "Texte an der Kürzungsgrenze des Index gehen nicht verloren" {
-    provide { std.sys.MemFs, std.sys.Random.Live } {
+test "texts at the cut-off length of the index are not lost" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
         let e = Engine.open("/db", EngineOptions { partitions: .Some(1), durability: .Async })?
         defer Engine.close(move e)
         e.create_collection(CollectionInfo { name: "c", partition_key: "pk" })?
         let c = e.collection("c")?
         for n in 254..260 {
             let doc = prepare(parse_json("{\"id\":\"$n\",\"pk\":\"p\",\"x\":\"${std.text.repeat("x", n)}\"}")?, c, .None)?
-            let _ = e.write(Write { collection: c.clone(), pk: "p", changes: [Change { action: .Create, id: "$n", doc: .Some(doc) }] })?
+            let _ = e.write(Write { collection: c.clone(), pk: "p", changes: [Change { action: .Create, id: "$n", doc: .Some(doc) }], now: 0 })?
         }
         for n in 254..260 {
             let value = "\"${std.text.repeat("x", n)}\""
