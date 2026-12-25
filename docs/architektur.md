@@ -1,6 +1,7 @@
 # Architektur und Plan
 
-Stand 2026-12-25. Schritt 1 ist umgesetzt und gemessen, die Schritte 2 bis 4 sind Planung.
+Stand 2026-12-25. Schritt 1 ist umgesetzt und gemessen. Von Schritt 2 gibt es den
+geprüften Raft-Kern, noch ohne Anschluss an die Datenbank. Die Schritte 3 und 4 sind Planung.
 
 ## Entscheidungen
 
@@ -182,6 +183,44 @@ Geschrieben wird mit Bestätigung nach dem Sync: `stable` und `{w: 1, j: true}`.
 **Aufräumen unter Last** (Mac, eine Partition, `async`): Beim Überschreiben von rund 4 GB in 25 s belegte der Ordner
 höchstens 221 MB und danach 20 MB, so viel wie die lebenden Daten. Gleichzeitiges Lesen: p50 0,2 ms, p99 79 ms,
 höchstens 250 ms.
+## Schritt 2: Raft-Kern
+
+`src/raft/raft.blood` enthält Wahl, Replikation und bestätigtes Lesen als reine Logik ohne Uhr, Netz und Platte.
+`src/raft/pace.blood` macht aus gleichmäßigen Takten Wahlen und Lebenszeichen. **Der Server benutzt beides noch
+nicht**, darum meldet `blood lint` die Funktionen als `unwired_export`.
+
+- Der Aufrufer muss `term`, `voted_for` und `log` dauerhaft speichern, **bevor** er `outbox` versendet.
+- Ein neuer Leader schreibt sofort einen leeren Eintrag. Erst wenn der feststeht, stehen auch ältere fest und Lesen
+  ist erlaubt.
+- `Raft.read` ist die Grundlage für die Stufe Strong: Eine Mehrheit bestätigt, dass der Leader noch Leader ist.
+- Nachrichten gelten als wohlgeformt. Absender, Nummern und Größen muss der Netzteil beim Einlesen prüfen, sonst
+  kann eine kaputte Nachricht einen Trap auslösen.
+
+### Geprüft
+
+Model Checker und Simulation treiben den echten Code an, nicht ein zweites Modell.
+
+- **Vollständig** für drei Server, alle Reihenfolgen und Verluste von Nachrichten: zwei Wahlen mit einer Änderung,
+  einem Absturz oder einem Lesevorgang, dazu eine Wahl mit Änderung und Lesen oder Absturz. Zusammen rund 2 Millionen
+  Lagen. Größere Fälle sind nicht bewiesen.
+- **Zufällig** mit drei und fünf Servern: Verlust, Dopplung, Vertauschung, Netztrennung, Abstürze, Protokolle in
+  kleinen Portionen. Danach heilt das Netz, und alle müssen denselben Stand erreichen.
+- **Zusagen:** höchstens ein Leader je Amtszeit, Feststehendes ändert sich nie, neue Leader kennen es, Protokolle
+  widersprechen sich nicht, Lesen sieht nie einen veralteten Stand.
+- `python3 tests/mutants.py` baut 20 Fehler ein, 13 davon in Raft, und verlangt, dass die Tests jeden finden.
+
+### Fehlt noch für Schritt 2
+
+1. Protokoll je Partition in der `KvDb` speichern und feststehende Einträge anwenden. ETags müssen auf allen
+   Servern gleich ausfallen.
+2. Protokoll kürzen und zurückgefallenen Servern einen Snapshot schicken.
+3. Verbindung zwischen den Servern, Weiterleitung an den Leader, Verhalten beim Failover.
+4. Stufen Strong und Session in der HTTP-API.
+5. Ausfälle mit echten Prozessen testen und messen.
+
+Bewusst später: Wechsel der Mitglieder und Pre-Vote. Ohne Pre-Vote kann ein Server, der nach einer Trennung
+zurückkommt, einmal eine unnötige Wahl auslösen.
+
 ## Messwerte `kv`
 
 Apple M4 Max, 200.000 Einträge à 256 Byte, ein Thread, 3 Läufe, ohne Netzwerk.

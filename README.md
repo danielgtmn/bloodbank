@@ -30,5 +30,6 @@ curl localhost:7070/collections/orders/query -H "$json" -d '{"filter":[{"path":"
 ```sh
 blood test
 python3 tests/e2e.py ./bbank   # HTTP von Anfang bis Ende, mit kill -9
+python3 tests/mutants.py       # baut Fehler ein, die Tests müssen sie finden
 bench/run.sh                   # Vergleich mit MongoDB, braucht Docker und Go
 ```

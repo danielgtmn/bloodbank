@@ -1,0 +1,259 @@
+/// Raft für eine Gruppe von Servern: ein gemeinsames Protokoll, das auch dann eindeutig bleibt, wenn
+/// Server ausfallen oder das Netz Nachrichten verliert, verdoppelt oder vertauscht.
+///
+/// Reine Logik ohne Uhr, Netz und Platte. Der Aufrufer meldet, was passiert ist, und findet danach in
+/// [[Raft.outbox]], was zu senden ist. **Vor dem Senden müssen `term`, `voted_for` und `log` dauerhaft
+/// gespeichert sein**; sonst kann ein Server nach einem Absturz zweimal wählen oder einen bestätigten
+/// Eintrag vergessen.
+///
+/// Noch nicht enthalten: Kürzen des Protokolls, Wechsel der Mitglieder, Pre-Vote.
+namespace bloodbank.raft
+
+/// Üblicher Wert für [[Raft.max_batch]].
+pub const MAX_BATCH: u64 = 256
+
+@derive(Eq, Ord, Hash, Show)
+pub struct Entry {
+    pub term: u64
+    /// Leer bei dem Eintrag, mit dem jeder neue Leader beginnt.
+    pub data: Vec<u8>
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Role { Follower, Candidate, Leader }
+
+@derive(Eq, Ord, Hash, Show)
+pub enum Body {
+    Vote { last_index: u64, last_term: u64 }
+    VoteReply { granted: bool }
+    /// `entries` folgen auf den Eintrag `prev_index`. `read` siehe [[Raft.read]].
+    Append { prev_index: u64, prev_term: u64, entries: Vec<Entry>, commit: u64, read: u64 }
+    /// Bei `ok` stimmt das Protokoll bis `index` überein, sonst soll der Leader es ab dort versuchen.
+    AppendReply { ok: bool, index: u64, read: u64 }
+}
+
+@derive(Eq, Ord, Hash, Show)
+pub struct Message {
+    pub from: u64
+    pub to: u64
+    pub term: u64
+    pub body: Body
+}
+
+/// Ein Lesevorgang, der Einträge bis `index` sehen muss.
+@derive(Copy, Eq, Hash, Show)
+pub struct Read { pub id: u64, pub index: u64 }
+
+@derive(Eq, Hash, Show)
+pub struct Raft {
+    pub id: u64
+    pub size: u64
+    /// Mehr Einträge passen nicht in eine Nachricht. Der Rest folgt nach der Antwort.
+    pub max_batch: u64 = MAX_BATCH
+    // Dauerhaft.
+    pub term: u64
+    pub voted_for: Option<u64>
+    /// Eintrag Nummer 1 steht an Stelle 0.
+    pub log: Vec<Entry>
+    // Nur im Speicher.
+    pub role: Role = .Follower
+    pub leader: Option<u64> = .None
+    /// So viele Einträge stehen endgültig fest.
+    pub commit: u64 = 0
+    pub outbox: Vec<Message> = []
+    /// Lesevorgänge, die beantwortet werden dürfen, sobald ihr Index angewendet ist.
+    pub ready_reads: Vec<Read> = []
+    /// Ein Leader hat sich gemeldet oder eine Stimme ist vergeben: Die Wartezeit beginnt neu.
+    pub heard: bool = false
+    priv votes: Vec<bool>
+    priv next: Vec<u64>
+    priv matched: Vec<u64>
+    priv read_id: u64 = 0
+    priv read_acks: Vec<u64>
+    priv reads: Vec<Read> = []
+}
+
+/// Startet einen Server, neu oder mit dem, was er vor einem Absturz gespeichert hat.
+pub fn Raft.new(id: u64, size: u64, term: u64 = 0, voted_for: Option<u64> = .None, log: Vec<Entry> = []) -> Raft {
+    Raft {
+        id, size, term, voted_for, log: log.clone()
+        votes: Vec.filled(size, false), next: Vec.filled(size, 1), matched: Vec.filled(size, 0), read_acks: Vec.filled(size, 0)
+    }
+}
+
+pub fn Raft.last_index(r: Raft) -> u64 { r.log.len() }
+
+/// Die Amtszeit des Eintrags `index`, 0 vor dem ersten.
+priv fn Raft.term_at(r: Raft, index: u64) -> u64 { if index == 0 { 0 } else { r.log[index - 1].term } }
+
+priv fn Raft.quorum(r: Raft) -> u64 { r.size / 2 + 1 }
+
+priv fn Raft.send(mut r: Raft, to: u64, move body: Body) {
+    r.outbox.push(Message { from: r.id, to, term: r.term, body })
+}
+
+priv fn Raft.follow(mut r: Raft, term: u64, leader: Option<u64>) {
+    if term > r.term {
+        r.term = term
+        r.voted_for = .None
+    }
+    r.role = .Follower
+    r.leader = leader
+    // Ob diese Lesevorgänge aktuell wären, kann jetzt nur noch der neue Leader sagen.
+    r.reads.clear()
+}
+
+/// Die Wartezeit auf einen Leader ist abgelaufen: Wahl beginnen.
+pub fn Raft.campaign(mut r: Raft) {
+    if r.role == .Leader { return }
+    r.follow(r.term + 1, .None)
+    r.role = .Candidate
+    r.voted_for = .Some(r.id)
+    r.votes = Vec.filled(r.size, false)
+    r.votes[r.id] = true
+    for to in 0..r.size {
+        if to != r.id { r.send(to, .Vote { last_index: r.last_index(), last_term: r.term_at(r.last_index()) }) }
+    }
+    r.count_votes()
+}
+
+priv fn Raft.count_votes(mut r: Raft) {
+    let yes: u64 = 0
+    for v in r.votes { if v { yes += 1 } }
+    if yes < r.quorum() { return }
+    r.role = .Leader
+    r.leader = .Some(r.id)
+    r.next = Vec.filled(r.size, r.last_index() + 1)
+    r.matched = Vec.filled(r.size, 0)
+    r.read_acks = Vec.filled(r.size, 0)
+    r.read_id = 0
+    // Einträge früherer Amtszeiten stehen erst fest, wenn einer aus dieser feststeht.
+    r.log.push(Entry { term: r.term, data: [] })
+    r.matched[r.id] = r.last_index()
+    r.broadcast()
+    r.advance_commit()
+}
+
+/// Nimmt einen Eintrag an und liefert seine Nummer, oder `.None`, wenn dieser Server nicht Leader ist.
+/// Fest steht der Eintrag erst, wenn `commit` diese Nummer erreicht und er noch dieselbe Amtszeit hat.
+pub fn Raft.propose(mut r: Raft, data: Vec<u8>) -> Option<u64> {
+    if r.role != .Leader { return .None }
+    r.log.push(Entry { term: r.term, data: data.clone() })
+    r.matched[r.id] = r.last_index()
+    r.broadcast()
+    r.advance_commit()
+    .Some(r.last_index())
+}
+
+/// Meldet sich bei allen anderen, damit keine Wahl beginnt und verlorene Nachrichten nachkommen.
+pub fn Raft.heartbeat(mut r: Raft) { if r.role == .Leader { r.broadcast() } }
+
+/// Beginnt einen Lesevorgang, der alles sieht, was vorher feststand. Erst wenn eine Mehrheit bestätigt,
+/// dass dieser Server noch Leader ist, erscheint er in `ready_reads`. `.None`, wenn er nicht Leader ist
+/// oder in seiner Amtszeit noch nichts feststeht.
+pub fn Raft.read(mut r: Raft) -> Option<u64> {
+    if r.role != .Leader || r.term_at(r.commit) != r.term { return .None }
+    r.read_id += 1
+    r.reads.push(Read { id: r.read_id, index: r.commit })
+    r.read_acks[r.id] = r.read_id
+    r.broadcast()
+    r.confirm_reads()
+    .Some(r.read_id)
+}
+
+priv fn Raft.broadcast(mut r: Raft) { for to in 0..r.size { if to != r.id { r.send_append(to) } } }
+
+priv fn Raft.send_append(mut r: Raft, to: u64) {
+    let prev = r.next[to] - 1
+    let end = std.num.min(r.last_index(), prev + r.max_batch)
+    let entries = [r.log[i].clone() for i in prev..end]
+    r.send(to, .Append { prev_index: prev, prev_term: r.term_at(prev), entries, commit: r.commit, read: r.read_id })
+}
+
+/// Der `n`-t größte Wert, wobei `n` die Mehrheit ist: So weit ist eine Mehrheit mindestens.
+priv fn majority(values: Vec<u64>, quorum: u64) -> u64 {
+    let sorted = values.clone()
+    sorted.sort()
+    sorted[sorted.len() - quorum]
+}
+
+priv fn Raft.advance_commit(mut r: Raft) {
+    let index = majority(r.matched, r.quorum())
+    // Einträge früherer Amtszeiten zählen nicht direkt, ein neuer Leader könnte sie noch ersetzen.
+    if index > r.commit && r.term_at(index) == r.term { r.commit = index }
+}
+
+priv fn Raft.confirm_reads(mut r: Raft) {
+    let seen = majority(r.read_acks, r.quorum())
+    for read in r.reads { if read.id <= seen { r.ready_reads.push(read) } }
+    r.reads.retain { read => read.id > seen }
+}
+
+pub fn Raft.receive(mut r: Raft, m: Message) {
+    if m.term > r.term { r.follow(m.term, .None) }
+    let old = m.term < r.term
+    match m.body {
+        .Vote { last_index, last_term } => {
+            let mine = r.term_at(r.last_index())
+            let complete = last_term > mine || (last_term == mine && last_index >= r.last_index())
+            let free = r.voted_for is .None || r.voted_for == .Some(m.from)
+            let granted = !old && complete && free
+            if granted {
+                r.voted_for = .Some(m.from)
+                r.heard = true
+            }
+            r.send(m.from, .VoteReply { granted })
+        }
+        .VoteReply { granted } => if !old && granted && r.role == .Candidate {
+            r.votes[m.from] = true
+            r.count_votes()
+        }
+        .Append { prev_index, prev_term, entries, commit, read } => {
+            // Die Antwort trägt unsere Amtszeit und sagt dem alten Leader, dass er keiner mehr ist.
+            if old { r.send(m.from, .AppendReply { ok: false, index: 0, read: 0 }) } else {
+                r.follow(m.term, .Some(m.from))
+                r.heard = true
+                r.accept(m.from, prev_index, prev_term, entries, commit, read)
+            }
+        }
+        .AppendReply { ok, index, read } => if !old && r.role == .Leader {
+            r.read_acks[m.from] = std.num.max(r.read_acks[m.from], read)
+            r.confirm_reads()
+            if ok {
+                r.matched[m.from] = std.num.max(r.matched[m.from], index)
+                r.next[m.from] = std.num.max(r.next[m.from], r.matched[m.from] + 1)
+                r.advance_commit()
+                if index < r.last_index() && r.next[m.from] == index + 1 { r.send_append(m.from) }
+            } else {
+                // Veraltete Antworten dürfen nicht hinter das zurückführen, was schon bestätigt ist.
+                r.next[m.from] = std.num.max(r.matched[m.from] + 1, std.num.min(r.next[m.from], index + 1))
+                r.send_append(m.from)
+            }
+        }
+    }
+}
+
+priv fn Raft.accept(mut r: Raft, from: u64, prev_index: u64, prev_term: u64, entries: [Entry], commit: u64, read: u64) {
+    if prev_index > r.last_index() || r.term_at(prev_index) != prev_term {
+        // Eine ganze Amtszeit auf einmal überspringen statt Eintrag für Eintrag.
+        let index = std.num.min(prev_index, r.last_index() + 1)
+        if index <= r.last_index() {
+            let bad = r.term_at(index)
+            while index > r.commit + 1 && r.term_at(index - 1) == bad { index -= 1 }
+        }
+        r.send(from, .AppendReply { ok: false, index: index - 1, read })
+        return
+    }
+    for i in 0..entries.len() {
+        let at = prev_index + i + 1
+        if at <= r.last_index() {
+            // Nur bei einem Widerspruch kürzen: Die Nachricht kann älter sein als unser Stand.
+            if r.term_at(at) == entries[i].term { continue }
+            r.log.truncate(at - 1)
+        }
+        r.log.push(entries[i].clone())
+    }
+    let end = prev_index + entries.len()
+    r.commit = std.num.max(r.commit, std.num.min(commit, end))
+    r.send(from, .AppendReply { ok: true, index: end, read })
+}

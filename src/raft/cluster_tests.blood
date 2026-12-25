@@ -1,0 +1,346 @@
+/// Mehrere [[Raft]] mit einem unzuverlässigen Netz dazwischen. Der Model Checker und die Simulation
+/// treiben beide diesen echten Code an, es gibt kein zweites Raft nur zum Prüfen.
+namespace bloodbank.raft
+
+/// Was geschehen darf. Nachrichten, die nie ankommen, stehen für verlorene.
+@derive(Copy, Eq, Hash, Show)
+priv enum Event {
+    Timeout(u64)
+    Beat(u64)
+    Propose(u64)
+    Read(u64)
+    Deliver(u64)
+    Crash(u64)
+}
+
+/// Ein begonnener Lesevorgang und was damals schon feststand.
+@derive(Copy, Eq, Hash, Show)
+priv struct Started { node: u64, term: u64, id: u64, floor: u64 }
+
+@derive(Eq, Hash, Show)
+priv struct Cluster {
+    nodes: Vec<Raft>
+    /// Sortiert und ohne Doppelte, damit gleiche Lagen als gleich erkannt werden.
+    net: Vec<Message>
+    /// Alle Leader, die es je gab.
+    leaders: Vec<(u64, u64)> = []
+    /// Alles, was irgendein Server je als feststehend gemeldet hat.
+    fixed: Vec<Entry> = []
+    /// In welcher Amtszeit das jeweils zuerst so war.
+    fixed_in: Vec<u64> = []
+    started: Vec<Started> = []
+    proposed: u8 = 0
+    timeouts: u8 = 0
+    /// So viele verschiedene Server haben schon eine Wahl begonnen, und zwar die ersten.
+    runners: u64 = 0
+    beats: u8 = 0
+    crashes: u8 = 0
+    reads: u8 = 0
+    broken: str = ""
+}
+
+priv fn Cluster.new(size: u64) -> Cluster { Cluster { nodes: [Raft.new(i, size) for i in 0..size], net: [] } }
+
+priv fn Cluster.apply(mut c: Cluster, e: Event) {
+    let at = match e {
+        .Timeout(i) => {
+            c.timeouts += 1
+            c.runners = std.num.max(c.runners, i + 1)
+            c.nodes[i].campaign()
+            i
+        }
+        .Beat(i) => { c.beats += 1; c.nodes[i].heartbeat(); i }
+        .Propose(i) => {
+            c.proposed += 1
+            let _ = c.nodes[i].propose([c.proposed])
+            i
+        }
+        .Read(i) => {
+            c.reads += 1
+            if c.nodes[i].read() is .Some(id) {
+                c.started.push(Started { node: i, term: c.nodes[i].term, id, floor: c.fixed.len() })
+            }
+            i
+        }
+        .Deliver(k) => {
+            let m = c.net.remove(k) ?? return
+            c.nodes[m.to].receive(m)
+            m.to
+        }
+        .Crash(i) => {
+            c.crashes += 1
+            let old = c.nodes[i].clone()
+            c.nodes[i] = Raft.new(i, old.size, old.term, old.voted_for, old.log)
+            c.nodes[i].max_batch = old.max_batch
+            c.started.retain { s => s.node != i }
+            i
+        }
+    }
+    c.settle(at)
+}
+
+/// Bringt die Nachrichten von `at` ins Netz und prüft, was Raft verspricht.
+priv fn Cluster.settle(mut c: Cluster, at: u64) {
+    let sent = std.mem.take(mut c.nodes[at].outbox)
+    for m in move sent { if !c.net.contains(m) { c.net.push(m) } }
+    // Veraltete Antworten bewirken nichts mehr. Ohne sie bleiben weniger Lagen zu prüfen.
+    let terms = [n.term for n in c.nodes]
+    c.net.retain { m => m.term >= terms[m.to] || m.body is .Vote { .. } | .Append { .. } }
+    c.net.sort()
+
+    let n = c.nodes[at].clone()
+    if n.role == .Leader {
+        for l in c.leaders { if l.0 == n.term && l.1 != at { c.broken = "zwei Leader in einer Amtszeit" } }
+        if !c.leaders.contains((n.term, at)) {
+            c.leaders.push((n.term, at))
+            c.leaders.sort()
+            // Kommt eine alte Stimme spät an, darf noch ein Leader einer überholten Amtszeit entstehen. Er
+            // muss nur kennen, was vor seiner Amtszeit feststand.
+            for i in 0..c.fixed.len() {
+                if c.fixed_in[i] >= n.term { break }
+                if i >= n.log.len() || n.log[i] != c.fixed[i] { c.broken = "neuer Leader kennt Feststehendes nicht" }
+            }
+        }
+    }
+    if n.commit > n.log.len() { c.broken = "mehr steht fest, als im Protokoll ist"; return }
+    for i in 0..n.commit {
+        if i == c.fixed.len() {
+            c.fixed.push(n.log[i].clone())
+            c.fixed_in.push(n.term)
+        } else if c.fixed[i] != n.log[i] {
+            c.broken = "Feststehendes hat sich geändert"
+        }
+    }
+    let done = std.mem.take(mut c.nodes[at].ready_reads)
+    for r in done {
+        for s in c.started {
+            if s.node == at && s.term == n.term && s.id == r.id && r.index < s.floor { c.broken = "Lesen sieht einen veralteten Stand" }
+        }
+    }
+}
+
+/// Stimmen zwei Protokolle in Nummer und Amtszeit eines Eintrags überein, sind sie bis dahin gleich.
+priv fn Cluster.logs_match(c: Cluster) -> bool {
+    for a in 0..c.nodes.len() {
+        for b in 0..a {
+            let x = c.nodes[a].log
+            let y = c.nodes[b].log
+            let same = true
+            let n = std.num.min(x.len(), y.len())
+            for i in 0..n {
+                if x[i] != y[i] { same = false }
+                if x[i].term == y[i].term && !same { return false }
+            }
+        }
+    }
+    true
+}
+
+// Vollständige Prüfung kleiner Lagen
+
+@derive(Copy)
+priv struct Limits { size: u64 = 3, timeouts: u8 = 0, beats: u8 = 0, proposals: u8 = 0, crashes: u8 = 0, reads: u8 = 0 }
+
+impl verify.Model<Cluster, Event> for Limits {
+    fn init(m: Self, mut out: Vec<Cluster>) { out.push(Cluster.new(m.size)) }
+
+    fn actions(m: Self, s: Cluster, mut out: Vec<Event>) {
+        for i in 0..m.size {
+            let leads = s.nodes[i].role == .Leader
+            // Die Server sind austauschbar. Wer als Nächstes erstmals kandidiert, darf deshalb der nächste
+            // in der Reihe sein; jeder andere Ablauf ist derselbe mit vertauschten Nummern.
+            if s.timeouts < m.timeouts && !leads && i <= s.runners { out.push(.Timeout(i)) }
+            if s.beats < m.beats && leads { out.push(.Beat(i)) }
+            if s.proposed < m.proposals && leads { out.push(.Propose(i)) }
+            if s.reads < m.reads && leads { out.push(.Read(i)) }
+            if s.crashes < m.crashes && s.nodes[i].term > 0 { out.push(.Crash(i)) }
+        }
+        for k in 0..s.net.len() { out.push(.Deliver(k)) }
+    }
+
+    fn step(m: Self, s: Cluster, a: Event) -> Option<Cluster> {
+        let next = s.clone()
+        next.apply(a)
+        // Nur für die Zeitsteuerung wichtig, die es hier nicht gibt.
+        for n in mut next.nodes { n.heard = false }
+        .Some(next)
+    }
+
+    fn check(m: Self, s: Cluster, mut broken: Vec<verify.FailureId>) {
+        if !s.broken.is_empty() { broken.push(verify.FailureId.invariant("raft", .Custom(s.broken.clone()))) }
+        if !s.logs_match() { broken.push(verify.FailureId.invariant("raft", .Custom("Protokolle widersprechen sich"))) }
+    }
+}
+
+impl verify.Named<Event> for Limits {
+    fn action_name(m: Self, a: Event) -> str {
+        match a {
+            .Timeout(_) => "timeout"
+            .Beat(_) => "beat"
+            .Propose(_) => "propose"
+            .Read(_) => "read"
+            .Deliver(_) => "deliver"
+            .Crash(_) => "crash"
+        }
+    }
+}
+
+priv fn explore(name: str, m: Limits) needs { std.test.Asserts } {
+    let seen = verify.spec<Limits, Cluster, Event>(m).try_explore(verify.ExploreOptions { name: name.clone(), max_states: .Some(2_500_000) })
+    seen.verdict.assert_proved()
+}
+
+// Einzelne Tests, damit sie gleichzeitig laufen. Zusammen rund 2 Millionen Lagen.
+test "Modell: zwei Wahlen und eine Änderung" { explore("t2p1", Limits { timeouts: 2, proposals: 1 }) }
+test "Modell: zwei Wahlen und ein Absturz" { explore("t2c1", Limits { timeouts: 2, crashes: 1 }) }
+test "Modell: zwei Wahlen und ein Lesevorgang" { explore("t2r1", Limits { timeouts: 2, reads: 1 }) }
+test "Modell: Änderung und Lesevorgang" { explore("t1p1r1", Limits { timeouts: 1, proposals: 1, reads: 1 }) }
+test "Modell: Änderung, Absturz und Lebenszeichen" { explore("t1p1c1b1", Limits { timeouts: 1, proposals: 1, crashes: 1, beats: 1 }) }
+
+// Lange Zufallsläufe
+
+@derive(Copy)
+priv struct Dice { x: u64 }
+
+priv fn Dice.roll(mut d: Dice, n: u64) -> u64 {
+    d.x = d.x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    (d.x >> 33) % n
+}
+
+/// Ein Server oder zwei sind vom Rest getrennt: `cut` hat je Server ein Bit für seine Seite.
+priv fn separated(cut: u64, m: Message) -> bool { (cut >> m.from & 1) != (cut >> m.to & 1) }
+
+/// Stellt Nachrichten in zufälliger Reihenfolge zu, verliert und verdoppelt welche.
+priv fn Cluster.shuffle(mut c: Cluster, mut d: Dice, cut: u64) {
+    if c.net.is_empty() { return }
+    let k = d.roll(c.net.len())
+    if separated(cut, c.net[k]) || d.roll(10) == 0 {
+        let _ = c.net.remove(k) ?? return
+    } else if d.roll(10) == 0 {
+        let again = c.net[k].clone()
+        c.apply(.Deliver(k))
+        if !c.net.contains(again) { c.net.push(again) }
+    } else {
+        c.apply(.Deliver(k))
+    }
+}
+
+test "Simulation: Verlust, Dopplung, Trennung und Abstürze brechen nichts, danach geht es weiter" (seed: u64) {
+    let d = Dice { x: seed * 7_368_787 + 5 }
+    let elections: u64 = 0
+    let progress: u64 = 0
+    let reads: u64 = 0
+    for round in 0..30 {
+        let size: u64 = if round % 2 == 0 { 3 } else { 5 }
+        let c = Cluster.new(size)
+        // Kleine Portionen, damit ein Protokoll oft nur teilweise ankommt.
+        for n in mut c.nodes { n.max_batch = 1 + d.roll(3) }
+        let paces = [Pace.new(d.roll(1000)) for _ in 0..size]
+        let cut: u64 = 0
+        for _ in 0..1500 {
+            match d.roll(40) {
+                0 => cut = if d.roll(2) == 0 { 0 } else { d.roll(1 << size) }
+                1 => if d.roll(5) == 0 { c.apply(.Crash(d.roll(size))) }
+                2 | 3 => { c.proposed = 0; c.apply(.Propose(d.roll(size))) }
+                4 | 5 => c.apply(.Read(d.roll(size)))
+                6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 => {
+                    let i = d.roll(size)
+                    paces[i].tick(mut c.nodes[i], d.roll(1000))
+                    c.settle(i)
+                }
+                _ => c.shuffle(mut d, cut)
+            }
+            // Beim Prüfen im Modell begrenzen die Zähler den Raum, hier würden sie überlaufen.
+            c.timeouts = 0
+            c.beats = 0
+            c.crashes = 0
+            c.reads = 0
+            if c.broken.len() > 0 { std.test.assert_eq("Runde $round", c.broken, "") }
+        }
+        assert c.logs_match()
+        elections += c.leaders.len()
+        progress += c.fixed.len()
+        reads += c.started.len()
+
+        // Das Netz ist wieder heil: Nach endlicher Zeit muss alles bei allen feststehen.
+        let before = c.fixed.len()
+        for _ in 0..200 {
+            for i in 0..size {
+                paces[i].tick(mut c.nodes[i], d.roll(1000))
+                c.settle(i)
+            }
+            for _ in 0..200 { if c.net.len() > 0 { c.apply(.Deliver(d.roll(c.net.len()))) } }
+        }
+        let leader = size
+        for i in 0..size { if c.nodes[i].role == .Leader { leader = i } }
+        assert leader < size
+        let index = c.nodes[leader].propose(b"ende") ?? 0
+        c.settle(leader)
+        for _ in 0..4 {
+            c.beats = 0
+            c.apply(.Beat(leader))
+            while c.net.len() > 0 { c.apply(.Deliver(0)) }
+        }
+        std.test.assert_eq("Runde $round nach der Heilung", c.broken, "")
+        assert index > before
+        for n in c.nodes { assert n.commit == index && n.log.len() == index }
+    }
+    // Sonst hätte der Lauf nichts geprüft. Im Schnitt mindestens eine Wahl je Runde.
+    assert elections > 30 && progress > 300 && reads > 30
+}
+
+/// Stellt zu, was gerade von `from` nach `to` unterwegs ist. Antworten darauf bleiben liegen.
+priv fn Cluster.pass(mut c: Cluster, from: u64, to: u64) {
+    let due = [m.clone() for m in c.net if m.from == from && m.to == to]
+    for m in due {
+        for k in 0..c.net.len() {
+            if c.net[k] == m {
+                c.apply(.Deliver(k))
+                break
+            }
+        }
+    }
+}
+
+test "Ein Eintrag aus alter Amtszeit steht nicht schon fest, weil eine Mehrheit ihn hat" {
+    // Der Ablauf aus Abbildung 8 des Raft-Papers, mit drei Servern.
+    let c = Cluster.new(3)
+    for n in mut c.nodes { n.max_batch = 1 }
+    // Server 0 führt in Amtszeit 1, sein Eintrag erreicht niemanden.
+    c.apply(.Timeout(0))
+    c.pass(0, 1)
+    c.pass(1, 0)
+    assert c.nodes[0].role == .Leader
+    c.net.clear()
+    // Server 1 führt in Amtszeit 2, auch sein Eintrag bleibt bei ihm.
+    c.apply(.Timeout(1))
+    c.pass(1, 2)
+    c.pass(2, 1)
+    assert c.nodes[1].role == .Leader && c.nodes[1].term == 2
+    c.net.clear()
+    // Server 0 führt wieder, in Amtszeit 3, und bringt seinen alten Eintrag zu Server 2.
+    c.apply(.Crash(0))
+    c.apply(.Timeout(0))
+    c.net.clear()
+    c.apply(.Timeout(0))
+    for _ in 0..3 {
+        c.pass(0, 2)
+        c.pass(2, 0)
+    }
+    assert c.nodes[0].role == .Leader && c.nodes[0].term == 3
+    assert c.nodes[2].log.len() == 1 && c.nodes[2].log[0].term == 1
+    // Zwei von drei haben ihn, trotzdem darf er noch nicht feststehen.
+    assert c.nodes[0].commit == 0
+    c.net.clear()
+    // Denn Server 1 kann noch gewinnen und ihn ersetzen.
+    c.apply(.Crash(1))
+    c.apply(.Timeout(1))
+    c.net.clear()
+    c.apply(.Timeout(1))
+    for _ in 0..4 {
+        c.pass(1, 2)
+        c.pass(2, 1)
+    }
+    assert c.nodes[1].role == .Leader && c.nodes[2].log[0].term == 2
+    assert c.nodes[1].commit == 2 && c.broken == ""
+}
