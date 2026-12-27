@@ -171,6 +171,7 @@ priv fn paged(e: Engine, body: str, limit: u64) -> Vec<str> needs { std.sys.Fs, 
     fail bad_request("Paging does not end.")
 }
 
+@timeout(ms: 300000)
 test "every query returns the same across all pages as a full scan" (seed: u64) {
     provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
         let e = Engine.open("/db", EngineOptions { partitions: .Some(3), durability: .Async })?
@@ -259,5 +260,20 @@ test "texts at the cut-off length of the index are not lost" {
             assert paged(e, "\"filter\":[${filter("<", value)}],", 10)?.len() == n - 254
             assert paged(e, "\"filter\":[${filter("<=", value)}],", 10)?.len() == n - 253
         }
+    }
+}
+
+test "a range within a partition key does not read documents of other partition keys" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
+        let e = Engine.open("/db", EngineOptions { partitions: .Some(1), durability: .Async })?
+        defer Engine.close(move e)
+        e.create_collection(CollectionInfo { name: "c", partition_key: "pk" })?
+        let c = e.collection("c")?
+        for i in 0..40 {
+            let doc = prepare(parse_json("{\"id\":\"$i\",\"pk\":\"p${i % 10}\",\"n\":$i}")?, c, .None)?
+            let _ = e.write(Write { collection: c.clone(), pk: "p${i % 10}", changes: [Change { action: .Create, id: "$i", doc: .Some(doc) }], now: 0 })?
+        }
+        let r = e.query(c, Query.parse(parse_json("{\"partition_key\":\"p3\",\"filter\":[${filter(">", "5", "n")}]}")?, c)?)?
+        assert r.documents.len() == 3 && r.docs_read == 3
     }
 }

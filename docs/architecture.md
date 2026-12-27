@@ -22,7 +22,8 @@ How Bloodbank works, why it is built this way, and what it does not do. For usag
 | `src/command.blood`, `src/partition.blood` | Commands that change data, and one partition that executes them |
 | `src/engine.blood` | All partitions, collections, routing, paging, maintenance |
 | `src/raft/` | Raft as pure logic, without clock, network or disk |
-| `src/group.blood`, `src/journal.blood` | Drives a Raft group, stores its log, transfers data |
+| `src/topology.blood` | The cluster map: servers, ranges, where partitions should live |
+| `src/group.blood`, `src/journal.blood` | Drives a Raft group, stores its log, splits, moves and transfers data |
 | `src/peers.blood`, `src/messages.blood`, `src/wire.blood` | Connections and messages between servers |
 | `src/api.blood`, `src/main.blood` | HTTP and program start |
 
@@ -33,8 +34,9 @@ Raft group has a thread of its own, plus threads for connections and for request
 
 ## Data in a partition
 
-The number of partitions is fixed when the data folder is created. A document belongs to partition
-`fnv1a(partition key) mod count`. One more partition holds the collections.
+Every partition covers a range of hashes, and together they cover all 64 bits. The hash is FNV-1a followed by a mixing
+step, because ranges depend on the upper bits, which FNV alone mixes poorly for short keys. One more partition holds the
+collections and, in a cluster, the cluster map.
 
 | Key | Value |
 |---|---|
@@ -43,7 +45,7 @@ The number of partitions is fixed when the data folder is created. A document be
 | `f` · collection · counter | partition key · id (change feed) |
 | `e` · collection · expiry · partition key · id | empty (documents that expire) |
 | `x` · collection | empty (collection is dropped) |
-| `c`, `a` | change counter, last applied log entry |
+| `c`, `a`, `r` | change counter, last applied log entry, range of hashes |
 
 - Keys sort like what they describe. In texts, `00` becomes `00 FF` and the end is `00 01`. Numbers are stored as f64
   with flipped bits so that they sort correctly.
@@ -63,7 +65,8 @@ The number of partitions is fixed when the data folder is created. A document be
 - If a range matches several elements of an array, only the smallest matching index key counts. A document therefore
   appears once, even across pages.
 - `order_by` reads all candidates for every page and only keeps the page in memory (limit 64 MiB).
-- Pages are not a snapshot: changes between two pages can become visible.
+- Pages are not a snapshot: changes between two pages can become visible. A continuation refers to hashes, not to
+  partitions, so it stays valid when a partition is split between two pages.
 - Numbers compare as f64, so whole numbers above 2^53 can count as equal. Field names with `.`, `[` or `]` are stored
   but cannot be queried.
 
@@ -83,8 +86,37 @@ gets the same result, which is why the time is part of the command.
   separate folder and replaces the old data atomically.
 - If storing fails, the server stops instead of confirming something it might forget.
 
-With more than three voting servers, partition `p` lives on servers `p`, `p+1` and `p+2` (modulo the count). Read-only
-servers hold a copy of every partition, do not vote and never lead.
+Read-only servers hold a copy of every partition, do not vote and never lead.
+
+## Changing a cluster
+
+**The cluster map** lists servers, ranges and the target servers of each partition. It is replicated in the partition
+with the collections, which every server has a copy of. Requests under `/cluster` only change the map. The leader of each
+partition compares it with reality four times per second or so and takes the next step. This survives any failure,
+because whoever leads next simply continues.
+
+**Moving a partition** changes one member at a time. A new server first joins as a silent copy, receives the data, and
+only gets a vote once it has caught up. Only when all new servers can vote do the old ones leave, the leader last. With
+one voter at a time, any old and any new majority share a server, so there can never be two leaders in one term. The next
+change waits until the previous one is committed.
+
+**A server that no longer belongs to a partition** checks that with the server in charge of the map and then deletes its
+copy. It keeps term and vote, so that it cannot vote twice if it comes back. A blank server does not vote at all, because
+it no longer knows what it once confirmed. Replies carry the number of the entry that added the server, so late replies
+from an earlier stay do not count. Both rules exist because the simulation found a counterexample without them.
+
+**Splitting** is an entry in the log of the partition. Each server applies it at the same position, copies the upper half
+of the hashes into a new partition, and only then gives up that half. All of them get the same content, so the new group
+starts without transferring anything. It takes over the change counter, and session tokens and change feed positions from
+before the split also count for the new partition. Leftovers in the old partition are invisible at once and are removed
+in the background.
+
+**The partition stops while the copy is being made.** With 150,000 documents of about 350 bytes, three servers on one busy
+laptop needed 10 to 15 seconds, and requests to that partition got a 503 or 504 meanwhile. Other partitions are not
+affected. So split early, while partitions are small. Preparing the copy in advance would shorten this, but is not built.
+
+A server that still uses an old map is told so, fetches the new one and repeats the request; nothing has happened until
+then.
 
 ## Reading in a cluster
 
@@ -99,8 +131,8 @@ Strong reads do not rely on clocks. Many reads share one round of confirmation.
 ## Connections between servers
 
 Every server dials every other one and only sends on its own connections. Each message has a length and a checksum. The
-first one carries the shared key and the server list; a server with a different list is refused, because it would count
-different majorities. Whatever cannot be delivered is dropped, Raft and the timeouts deal with it. Traffic is **not
+first one carries the shared key and the list the cluster was started with; it identifies the cluster, and a server with a
+different list is refused. Whatever cannot be delivered is dropped, Raft and the timeouts deal with it. Traffic is **not
 encrypted**, so the servers belong in a trusted network.
 
 ## Maintenance
@@ -113,13 +145,19 @@ documents have been overwritten. The partition pauses during that last step; up 
 - **`blood test`**: key order, index maintenance, ETags, batches, expiry, change feed, broken network messages. Random
   queries across all pages are compared with a full scan. Two partitions that get the same commands in different
   portions must end up byte-identical.
-- **Raft model checking**: all orders and losses of messages for small cases with three servers, about 2 million states.
+- **Raft model checking**: all orders and losses of messages for small cases with three servers, about 2 million states,
+  including a voter that joins, leaves or is wiped.
   The checker drives the real code, not a separate model. Larger cases are only covered by random simulation, with loss,
-  duplication, reordering, partitions, crashes, compaction and data transfer.
+  duplication, reordering, partitions, crashes, compaction, data transfer and changing members.
 - **`tests/chaos.py`**: real processes that are killed, frozen and cut off while clients read and write. Every key has
-  one writer with increasing numbers, which determines what each strong read may return.
+  one writer with increasing numbers, which determines what each strong read may return. Inserts that clients never repeat
+  prove that no change is applied twice: in twelve runs on Linux with 145 failures, about 41,000 confirmed inserts were
+  neither lost nor duplicated.
+- **The same script also grows and shrinks a cluster under load**: from one server to five, with splits, moves, a crash and
+  a network partition in between, until the first server is removed. Meanwhile scans over documents that never change must
+  return each of them exactly once, and the change feed must end with the latest version of every document.
 - **`tests/e2e.py`**: the HTTP interface, and `kill -9` in the middle of writing.
-- **`tests/mutants.py`**: plants 26 bugs and demands that the tests find every one.
+- **`tests/mutants.py`**: plants 41 bugs and demands that the tests find every one.
 
 Not tested: power loss, full or failing disks, x86-64, data larger than memory, long-term operation.
 
@@ -127,7 +165,8 @@ Not tested: power loss, full or failing disks, x86-64, data larger than memory, 
 
 MongoDB 8.3.18, everything in Linux arm64 containers (Docker on an Apple M4 Max), one database at a time. 100,000
 documents of about 350 bytes, 1,000 partition keys. Operations per second as the median of four rounds (slowest–fastest
-round), p99 latency as the median. Run it with `bench/run.sh`.
+round), p99 latency as the median. Run it with `bench/run.sh`. Measured before clusters could grow and shrink; five
+alternating rounds of both versions showed no clear difference since.
 
 **One server**, 8 CPUs and 4 GB, writes confirmed after a sync (`stable`, `{w: 1, j: true}`):
 
@@ -175,9 +214,14 @@ with an index on all fields:
 
 ## Known limits
 
-- **Partitions cannot be split or moved.** Their number and the list of servers are fixed when a cluster is created.
-  Changing them means loading the data into a new cluster, for example through the change feed.
-- A single server cannot be turned into a cluster.
+- Splitting and rebalancing only happen on request, not automatically. Partitions cannot be merged.
+- A cluster can have at most 64 partitions and 64 servers over its lifetime; ids are not reused.
+- A database started without `--peers` cannot become a cluster or split its partitions. Start with a one-server cluster
+  (`--peers host:7071 --id 0`) to keep that option.
+- A cluster that starts on `127.0.0.1` cannot be extended to other machines,
+  because servers know each other by these addresses.
+- The first start of a cluster server takes about three seconds, because it prepares a folder for every partition it might
+  get one day.
 - Transactions only work within one partition key.
 - No joins, aggregates or SQL.
 - After a write error on disk, a partition of a single server accepts no changes until a restart.

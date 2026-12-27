@@ -82,6 +82,8 @@ priv struct Head {
     base_term: u64 = 0
     /// Which folder holds the data.
     state: u64 = 0
+    /// The members as of `base`.
+    config: raft.Config = raft.Config {}
 }
 
 /// The log of one partition.
@@ -110,18 +112,32 @@ pub fn Journal.open(l: Ledger, partition: u64) -> (Journal, raft.Saved) needs { 
     let head = Head {}
     for found in l.scan(partition_prefix(TAG_HEAD, partition).view_of())? {
         let v = found.value.view_of()
-        if v.len() != 40 { fail kv.Error.Corrupt }
-        head = Head { term: u64_of(v), vote: u64_of(v[8..]), base: u64_of(v[16..]), base_term: u64_of(v[24..]), state: u64_of(v[32..]) }
+        if v.len() != 56 { fail kv.Error.Corrupt }
+        head = Head { term: u64_of(v), vote: u64_of(v[8..]), base: u64_of(v[16..]), base_term: u64_of(v[24..]), state: u64_of(v[32..]), config: raft.Config { voters: u64_of(v[40..]), learners: u64_of(v[48..]) } }
     }
     let log: Vec<raft.Entry> = []
     for e in l.scan(partition_prefix(TAG_ENTRY, partition).view_of())? {
         let index = u64_of(e.key.view_of()[3..])
-        if index != head.base + log.len() + 1 || e.value.len() < 8 { fail kv.Error.Corrupt }
-        log.push(raft.Entry { term: u64_of(e.value), data: e.value.view_of()[8..].to_vec() })
+        if index != head.base + log.len() + 1 || e.value.len() < 9 { fail kv.Error.Corrupt }
+        let raw = Reader.new(e.value)
+        log.push(try { read_entry(mut raw)? } catch { _ => fail kv.Error.Corrupt })
     }
     let voted_for: Option<u64> = if head.vote == 0 { .None } else { .Some(head.vote - 1) }
     let last = head.base + log.len()
-    (Journal { partition, head, last }, raft.Saved { term: head.term, voted_for, base: head.base, base_term: head.base_term, log })
+    (Journal { partition, head, last }, raft.Saved { term: head.term, voted_for, base: head.base, base_term: head.base_term, base_config: head.config, log })
+}
+
+/// Whether this server has ever taken part in the group of a partition and still does.
+pub fn Ledger.has_log(l: Ledger, partition: u64) -> bool needs { std.sys.Fs } fails { kv.Error } {
+    for found in l.scan(partition_prefix(TAG_HEAD, partition).view_of())? { return u64_of(found.value.view_of()[16..]) > 0 }
+    false
+}
+
+/// Stores the beginning of a log.
+pub fn Journal.create(l: Ledger, partition: u64, move saved: raft.Saved) needs { std.sys.Fs } fails { kv.Error } {
+    let (j, _) = Journal.open(l, partition)?
+    let r = raft.Raft.new(0, MAX_SERVERS, move saved)
+    j.save(l, mut r, 0)?
 }
 
 pub fn Journal.state(j: Journal) -> u64 { j.head.state }
@@ -132,12 +148,12 @@ pub fn Journal.term(j: Journal) -> u64 { j.head.term }
 /// matches `r.base`.
 pub fn Journal.save(mut j: Journal, l: Ledger, mut r: raft.Raft, state: u64) needs { std.sys.Fs } fails { kv.Error } {
     let vote: u64 = match r.voted_for { .Some(v) => v + 1, .None => 0 }
-    let head = Head { term: r.term, vote, base: r.base, base_term: r.base_term, state }
+    let head = Head { term: r.term, vote, base: r.base, base_term: r.base_term, state, config: r.base_config }
     let last = r.last_index()
     let batch = kv.WriteBatch.new()
     if head != j.head {
-        let b = std.bytes.Bytes.with_capacity(40)
-        for n in [head.term, head.vote, head.base, head.base_term, head.state] { b.push_u64_be(n) }
+        let b = std.bytes.Bytes.with_capacity(56)
+        for n in [head.term, head.vote, head.base, head.base_term, head.state, head.config.voters, head.config.learners] { b.push_u64_be(n) }
         batch.put(partition_prefix(TAG_HEAD, j.partition).view_of(), b.view_of())
     }
     for i in j.head.base + 1..=std.num.min(j.last, r.base) { batch.delete(entry_key(j.partition, i)) }
@@ -145,9 +161,8 @@ pub fn Journal.save(mut j: Journal, l: Ledger, mut r: raft.Raft, state: u64) nee
     if r.unsaved_from != 0 {
         for i in std.num.max(r.unsaved_from, r.base + 1)..=last {
             let e = r.entry(i)
-            let b = std.bytes.Bytes.with_capacity(8 + e.data.len())
-            b.push_u64_be(e.term)
-            b.push_bytes(e.data)
+            let b = std.bytes.Bytes.with_capacity(16 + e.data.len())
+            put_entry(mut b, e)
             batch.put(entry_key(j.partition, i), b.view_of())
         }
     }
@@ -155,4 +170,18 @@ pub fn Journal.save(mut j: Journal, l: Ledger, mut r: raft.Raft, state: u64) nee
     r.unsaved_from = 0
     j.head = head
     j.last = last
+}
+
+/// Forgets everything except term and vote. Those have to stay: if the server joins again later, it must
+/// not vote a second time in the same term.
+pub fn Journal.retire(mut j: Journal, l: Ledger) needs { std.sys.Fs } fails { kv.Error } {
+    let batch = kv.WriteBatch.new()
+    for i in j.head.base + 1..=j.last { batch.delete(entry_key(j.partition, i)) }
+    let head = Head { term: j.head.term, vote: j.head.vote }
+    let b = std.bytes.Bytes.with_capacity(56)
+    for n in [head.term, head.vote, 0, 0, 0, 0, 0] { b.push_u64_be(n) }
+    batch.put(partition_prefix(TAG_HEAD, j.partition).view_of(), b.view_of())
+    l.write(move batch)?
+    j.head = head
+    j.last = 0
 }

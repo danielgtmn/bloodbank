@@ -9,8 +9,8 @@ priv struct Cli {
     @cli.Command(last_wins: true, default: "stable", value_name: "LEVEL", help: "when a change is confirmed: stable, ordered or async") durability: str
     @cli.Command(last_wins: true, default: "0", value_name: "N", help: "requests handled at the same time (0 = automatic)") workers: u64
     @cli.Command(help: "accept connections from other machines; needs BLOODBANK_KEY") public: bool
-    @cli.Command(last_wins: true, value_name: "LIST", help: "all servers of the cluster as host:port,…; the same list on every server; add /read for a read-only copy") peers: Option<str>
-    @cli.Command(last_wins: true, default: "0", value_name: "N", help: "which entry of the list this server is, starting at 0") id: u64
+    @cli.Command(last_wins: true, value_name: "LIST", help: "the servers that start the cluster as host:port,…; the same list on every server, forever; add /read for a read-only copy") peers: Option<str>
+    @cli.Command(last_wins: true, default: "0", value_name: "N", help: "id of this server: its place in the list, starting at 0, or the id it got when it was added") id: u64
     @cli.Command(last_wins: true, value_name: "PORT", help: "port to listen on for the cluster, if different from the list") peer_port: Option<u16>
 }
 
@@ -50,10 +50,13 @@ priv fn parse_cluster(args: Cli, key: str) -> Cluster fails { Stop } {
     for text in list.split(",") {
         servers.push(PeerAddress.parse(text.trim()) catch { _ => fail Stop { message: "--peers needs entries like \"host:7071\", not \"$text\"." } })
     }
-    // With two servers the cluster would stop as soon as one is missing, which is worse than a single one.
     let cluster = Cluster { me: args.id, servers, key: key.clone() }
-    if cluster.voters().len() < 3 || cluster.servers.len() > 100 { fail Stop { message: "--peers needs at least 3 servers with a vote." } }
-    if args.id >= cluster.servers.len() { fail Stop { message: "--id must be smaller than the number of servers." } }
+    if [i for i in 0..cluster.servers.len() if !cluster.servers[i].read_only].is_empty() || cluster.servers.len() > MAX_SERVERS {
+        fail Stop { message: "--peers needs at least one server with a vote and at most $MAX_SERVERS servers." }
+    }
+    if args.id >= MAX_SERVERS { fail Stop { message: "--id must be smaller than $MAX_SERVERS." } }
+    // Whoever joins later is not in the list, so its port has to be given.
+    if args.id >= cluster.servers.len() && args.peer_port is .None { fail Stop { message: "A server that joins an existing cluster needs --peer-port." } }
     if key.is_empty() { for s in cluster.servers { if !is_local(s.host) { fail Stop { message: "A cluster across several machines needs a key in BLOODBANK_KEY." } } } }
     cluster
 }
@@ -62,8 +65,8 @@ priv fn is_local(host: str) -> bool { host == "localhost" || host == "127.0.0.1"
 
 /// Opens the port for the other servers. Without a cluster it sits unused on some free port.
 priv fn listen_for_peers(c: Cluster, own: Option<u16>) -> std.os.Fd needs { std.sys.Net } fails { Stop } {
-    let port: u16 = if c.servers.is_empty() { 0 } else { own ?? c.servers[c.me].port }
-    let local = c.servers.is_empty() || is_local(c.servers[c.me].host)
+    let port: u16 = if c.servers.is_empty() { 0 } else { own ?? (if c.me < c.servers.len() { c.servers[c.me].port } else { 0 }) }
+    let local = c.servers.is_empty() || (c.me < c.servers.len() && is_local(c.servers[c.me].host)) || c.key.is_empty()
     let addr = if local { std.sys.SocketAddr.localhost(port) } else { std.sys.SocketAddr.unspecified(port) }
     std.sys.Net.listen(addr, std.sys.ListenOptions {}) catch { err => fail Stop { message: "Cannot open port $port for the cluster ($err)." } }
 }
@@ -91,7 +94,7 @@ priv fn serve(args: Cli, e: Engine, cluster: Cluster, key: str) needs { std.sys.
     }
     let (srv, handle) = http.BoundServer.bind(server) catch { err => fail Stop { message: "Cannot open port ${args.port} ($err)." } }
     defer handle.release()
-    std.sys.Stdio.eprintln("bloodbank: http://127.0.0.1:${handle.port()}, ${e.partitions()} partitions, ${std.num.max(cluster.servers.len(), 1)} servers")
+    std.sys.Stdio.eprintln("bloodbank: http://127.0.0.1:${handle.port()}, ${if cluster.servers.is_empty() { "single server" } else { "server ${cluster.me} of a cluster" }}")
 
     let problem: str = provide { http.SseHub.None, WorkerHandler.Api(e, Access { local_only: !args.public, key: key.clone() }) } {
         scope {

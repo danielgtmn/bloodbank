@@ -71,13 +71,13 @@ class Network:
 
 
 class Cluster:
-    def __init__(self, partitions=4, size=3, read_only=0):
+    def __init__(self, partitions=4, size=3, read_only=0, later=0):
         self.folder = tempfile.mkdtemp(prefix="bbank-chaos-")
-        self.ports = [free_port() for _ in range(size)]
-        self.network = Network(size)
-        self.peers = ",".join(f"127.0.0.1:{p}" + ("/read" if i >= size - read_only else "") for i, p in enumerate(self.network.ports))
+        self.ports = [free_port() for _ in range(size + later)]
+        self.network = Network(size + later)
+        self.peers = ",".join(f"127.0.0.1:{p}" + ("/read" if i >= size - read_only else "") for i, p in enumerate(self.network.ports[:size]))
         self.partitions = partitions
-        self.running = [None] * size
+        self.running = [None] * (size + later)
         self.log = open(os.path.join(self.folder, "log"), "a")
         for i in range(size):
             self.start(i)
@@ -86,6 +86,13 @@ class Cluster:
         self.running[i] = subprocess.Popen(
             [BINARY, "--data", f"{self.folder}/d{i}", "--port", str(self.ports[i]), "--peers", self.peers, "--id", str(i), "--peer-port", str(self.network.real[i]), "--partitions", str(self.partitions)],
             stderr=self.log, env={**os.environ, "BLOODBANK_KEY": "secret"})
+
+    def status(self, i):
+        return self.call(i, "GET", "/status")[1]
+
+    def leaders(self, i):
+        d = self.status(i)
+        return [p["leader"] for p in d["partitions"] + [d["collections"]]]
 
     def signal(self, i, sig):
         self.running[i].send_signal(sig)
@@ -115,7 +122,7 @@ class Cluster:
             if p and p.poll() is None:
                 p.send_signal(signal.SIGCONT)
                 p.terminate()
-        codes = [p.wait(20) for p in self.running]
+        codes = [p.wait(20) for p in self.running if p]
         if any(codes):
             raise SystemExit(f"ERROR: servers exit with {codes}, see {self.folder}/log")
 
@@ -183,7 +190,25 @@ def failures():
                 if not low <= seen <= tried.get(key, 0):
                     problems.append(f"{key}: read {seen}, confirmed was {low}, attempted {tried.get(key, 0)}")
 
+    confirmed = []
+
+    def inserter(w):
+        """Never repeats a request. If a marker shows up twice, the servers have applied a change twice."""
+        n = 0
+        while time.time() < stop and not problems:
+            n += 1
+            marker = f"{w}-{n}"
+            try:
+                status = c.call(random.randrange(3), "POST", "/collections/once/docs", {"pk": f"q{n % 9}", "marker": marker})[0]
+            except (OSError, http.client.HTTPException):
+                continue
+            if status == 201:
+                with lock:
+                    confirmed.append(marker)
+
+    c.until("second collection", lambda: c.call(0, "POST", "/collections", {"name": "once", "partition_key": "pk"})[0] in (201, 409))
     threads = [threading.Thread(target=writer, args=(w,)) for w in range(12)] + [threading.Thread(target=reader) for _ in range(8)]
+    threads += [threading.Thread(target=inserter, args=(w,)) for w in range(6)]
     for t in threads:
         t.start()
     rounds = 0
@@ -216,6 +241,12 @@ def failures():
         seen = final.get(key, {"n": 0})["n"]
         if not n <= seen <= tried[key]:
             raise SystemExit(f"ERROR: {key} ends with {seen}, confirmed was {n}")
+    markers = [d["marker"] for d in everything(c, 0, "strong", "once").values()]
+    if len(markers) != len(set(markers)):
+        raise SystemExit(f"ERROR: {len(markers) - len(set(markers))} inserts were applied twice")
+    if not set(confirmed) <= set(markers) or len(confirmed) < 50:
+        raise SystemExit(f"ERROR: {len(set(confirmed) - set(markers))} of {len(confirmed)} confirmed inserts are missing")
+    counts["inserted once"] = len(confirmed)
     for i in range(3):
         c.until(f"server {i} in the same state", lambda: everything(c, i, "eventual") == final)
     c.close()
@@ -301,7 +332,7 @@ def many_servers():
     for n in range(120):
         status = c.call(n % 6, "PUT", f"/collections/c/docs/{n}?pk=p{n % 40}", {"id": str(n), "pk": f"p{n % 40}", "n": n})[0]
         if status != 201:
-            raise SystemExit(f"ERROR: write returns {status}, terms {c.call(0, 'GET', '/status')[1]['terms']}")
+            raise SystemExit(f"ERROR: write returns {status}, {c.status(0)}")
     for i in range(6):
         if len(everything(c, i, "strong")) != 120:
             raise SystemExit(f"ERROR: server {i} does not see everything")
@@ -316,12 +347,207 @@ def many_servers():
     c.until("writes without the copy", lambda: c.call(2, "PUT", "/collections/c/docs/x?pk=p1", {"id": "x", "pk": "p1"})[0] in (200, 201))
     c.network.cut = None
     c.until("copy catches up", lambda: ("p1", "x") in everything(c, 5, "eventual"))
-    leaders = c.call(5, "GET", "/status")[1]["leaders"]
+    leaders = c.leaders(5)
     if 5 in leaders:
         raise SystemExit(f"ERROR: a read-only server leads: {leaders}")
     c.start(0)
     c.until("all ready", lambda: c.call(0, "GET", "/health")[0] == 200)
     c.close()
+
+
+def is_settled(status):
+    # A server without a copy of a partition does not know its leader.
+    return all(sorted(p["servers"]) == sorted(p["target"]) and not p["splitting"] and (p["leader"] is not None or status["server"] not in p["servers"])
+               for p in status["partitions"] + [status["collections"]])
+
+
+def growing_and_shrinking():
+    """Starts with one server, then servers join and leave and partitions split and move, all under load."""
+    c = Cluster(partitions=2, size=1, later=4)
+    c.until("start", lambda: c.call(0, "POST", "/collections", {"name": "c", "partition_key": "pk"})[0] in (201, 409))
+    c.call(0, "POST", "/collections", {"name": "fixed", "partition_key": "pk"})
+    total = 400
+    for n in range(total):
+        if c.call(0, "PUT", f"/collections/fixed/docs/{n}?pk=k{n % 97}", {"id": str(n), "pk": f"k{n % 97}", "n": n})[0] != 201:
+            raise SystemExit("ERROR: filling")
+    done, lock, problems = threading.Event(), threading.Lock(), []
+    alive, acked, tried = [0], {}, {}
+    counts = {"written": 0, "read": 0, "scans": 0, "feeds": 0, "unknown": 0, "refused": 0, "unclear splits": 0}
+    feed = {}
+
+    def attempt(*args, **kw):
+        try:
+            return c.call(random.choice(alive), *args, **kw)
+        except (OSError, http.client.HTTPException):
+            return 504, None, None
+
+    def writer(w):
+        n = 0
+        while not done.is_set() and not problems:
+            n += 1
+            key = (f"p{w}-{n % 5}", "x")
+            with lock:
+                tried[key] = n
+            status = attempt("PUT", f"/collections/c/docs/x?pk={key[0]}", {"id": "x", "pk": key[0], "n": n})[0]
+            with lock:
+                if status in (200, 201):
+                    acked[key] = n
+                    counts["written"] += 1
+                elif status == 503:
+                    counts["refused"] += 1
+                elif status == 504:
+                    counts["unknown"] += 1
+                else:
+                    problems.append(f"write returns {status}")
+
+    def reader():
+        while not done.is_set() and not problems:
+            with lock:
+                if not acked:
+                    continue
+                key = random.choice(list(acked))
+                low = acked[key]
+            status, data, _ = attempt("GET", f"/collections/c/docs/x?pk={key[0]}")
+            if status == 200 or status == 404:
+                seen = data["n"] if status == 200 else 0
+                with lock:
+                    counts["read"] += 1
+                    if not low <= seen <= tried[key]:
+                        problems.append(f"{key}: read {seen}, confirmed was {low}, attempted {tried[key]}")
+
+    def scanner(order):
+        """These documents never change, so every scan must return each of them exactly once."""
+        while not done.is_set() and not problems:
+            found, token = [], None
+            while True:
+                query = {"limit": 23, "continuation": token}
+                if order:
+                    query["order_by"] = {"path": "n"}
+                status, data, _ = attempt("POST", "/collections/fixed/query", query)
+                if status in (503, 504):
+                    if done.is_set():
+                        return
+                    continue
+                if status != 200:
+                    problems.append(f"query returns {status} {data}")
+                    return
+                found += [d["n"] for d in data["documents"]]
+                token = data["continuation"]
+                if token is None:
+                    break
+            if (found if order else sorted(found)) != list(range(total)):
+                problems.append(f"scan with order {order} returns {len(found)} documents, {len(set(found))} different ones")
+            counts["scans"] += 1
+
+    def follower():
+        token = None
+        while not problems:
+            last_round = done.is_set()
+            status, data, _ = attempt("POST", "/collections/c/changes", {"continuation": token, "limit": 50})
+            if status == 200:
+                token = data["continuation"]
+                for d in data["documents"]:
+                    if d["n"] < feed.get(d["pk"], 0):
+                        problems.append(f"change feed goes back for {d['pk']}: {d['n']} after {feed[d['pk']]}")
+                    feed[d["pk"]] = d["n"]
+                counts["feeds"] += 1
+                if last_round and not data["documents"]:
+                    return
+            elif status not in (503, 504):
+                problems.append(f"changes return {status} {data}")
+
+    threads = [threading.Thread(target=writer, args=(w,)) for w in range(8)] + [threading.Thread(target=reader) for _ in range(5)]
+    threads += [threading.Thread(target=scanner, args=(o,)) for o in (False, True)] + [threading.Thread(target=follower)]
+    for t in threads:
+        t.start()
+
+    def goal(what, *args, ok=(200, 201, 202)):
+        def go():
+            status = attempt(*args)[0]
+            return True if status in ok else status
+        c.until(what, go)
+
+    def split(partition):
+        """An unclear answer must not be repeated blindly, that could split twice."""
+        def count():
+            placed = c.status(alive[-1])["partitions"]
+            return len(placed) + sum(p["splitting"] for p in placed)
+        before = count()
+
+        def go():
+            status = attempt("POST", f"/cluster/partitions/{partition}/split")[0]
+            if status == 504:
+                counts["unclear splits"] += 1
+                time.sleep(3)
+                return count() > before
+            return status == 202 or status
+        c.until(f"split {partition}", go)
+
+    def settle(what):
+        c.until(what, lambda: is_settled(c.status(alive[-1])) or c.status(alive[-1]), seconds=60)
+        if problems:
+            raise SystemExit(f"ERROR: {what}: {problems[:3]}")
+
+    try:
+        for i in (1, 2):
+            goal("add server", "POST", "/cluster/servers", {"host": "127.0.0.1", "port": c.network.ports[i]})
+            c.start(i)
+            c.until("joined", lambda: len(c.status(i)["servers"]) == i + 1)
+            alive.append(i)
+        goal("rebalance", "POST", "/cluster/rebalance")
+        settle("three servers")
+        split(0)
+        split(1)
+        # A failure in the middle of splitting.
+        victim = random.choice((0, 1, 2))
+        alive.remove(victim)
+        c.signal(victim, signal.SIGKILL)
+        c.running[victim].wait()
+        time.sleep(2)
+        c.start(victim)
+        c.until("back", lambda: c.call(victim, "GET", "/health")[0] == 200)
+        alive.append(victim)
+        settle("split")
+        for i in (3, 4):
+            goal("add server", "POST", "/cluster/servers", {"host": "127.0.0.1", "port": c.network.ports[i]})
+            c.start(i)
+            c.until("joined", lambda: len(c.status(i)["servers"]) == i + 1)
+            alive.append(i)
+        goal("rebalance", "POST", "/cluster/rebalance")
+        # A partition of the network in the middle of moving.
+        c.network.cut = random.choice((1, 2, 3))
+        time.sleep(4)
+        c.network.cut = None
+        settle("five servers")
+        for child in (2, 3):
+            split(child)
+        settle("split again")
+        # The server everything began with leaves for good.
+        alive.remove(0)
+        goal("remove server", "DELETE", "/cluster/servers/0")
+        c.until("server 0 is empty", lambda: all(s["id"] != 0 for s in c.status(1)["servers"]) or c.status(1), seconds=60)
+        settle("four servers")
+        c.signal(0, signal.SIGTERM)
+        c.running[0].wait()
+        c.running[0] = None
+        time.sleep(1)
+    finally:
+        done.set()
+        for t in threads:
+            t.join()
+    if problems:
+        raise SystemExit(f"ERROR: {problems[:3]}")
+    final = everything(c, 1, "strong")
+    for key, n in acked.items():
+        if not n <= final[key]["n"] <= tried[key]:
+            raise SystemExit(f"ERROR: {key} ends with {final[key]['n']}, confirmed was {n}")
+        if feed.get(key[0]) != final[key]["n"]:
+            raise SystemExit(f"ERROR: change feed ends with {feed.get(key[0])} for {key[0]} instead of {final[key]['n']}")
+    status = c.status(1)
+    if len(status["partitions"]) != 6 or any(0 in p["servers"] + p["copies"] for p in status["partitions"]):
+        raise SystemExit(f"ERROR: unexpected layout {status}")
+    c.close()
+    return counts
 
 
 if __name__ == "__main__":
@@ -334,7 +560,7 @@ if __name__ == "__main__":
             failed.append(name)
             print(name, "FAILED:", repr(e), flush=True)
 
-    jobs = [("failures", failures), ("straggler", left_behind), ("sessions and majority", sessions_and_minority), ("many servers", many_servers)]
+    jobs = [("failures", failures), ("straggler", left_behind), ("sessions and majority", sessions_and_minority), ("many servers", many_servers), ("growing and shrinking", growing_and_shrinking)]
     threads = [threading.Thread(target=guarded, args=j) for j in jobs]
     for t in threads:
         t.start()

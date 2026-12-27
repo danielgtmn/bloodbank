@@ -11,7 +11,7 @@ targets=("$@"); [ ${#targets[@]} -gt 0 ] || targets=(blood mongo-wildcard mongo 
 net=bbank-bench name=bbank-bench-db
 
 (cd bench/load && CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o ../../.bench/load .)
-docker build -q -t bloodbank -f bench/Dockerfile . >&2
+[ -n "${IMAGE:-}" ] || docker build -q -t bloodbank -f bench/Dockerfile . >&2
 clean() { for i in 0 1 2; do docker rm -f $name$i >/dev/null 2>&1 || true; docker volume rm $name$i >/dev/null 2>&1 || true; done; }
 trap 'clean; docker network rm $net >/dev/null 2>&1 || true' EXIT
 docker network create $net >/dev/null 2>&1 || true
@@ -24,14 +24,18 @@ for _ in $(seq "$rounds"); do
     for i in $servers; do
       run="docker run -d --name $name$i --hostname $name$i --network $net $limits -v $name$i:"
       case $target in
-        blood) $run/data -e BLOODBANK_KEY=bench bloodbank ;;
-        blood-cluster) $run/data -e BLOODBANK_KEY=bench bloodbank --id "$i" --peers "${name}0:7071,${name}1:7071,${name}2:7071" ;;
+        blood) $run/data -e BLOODBANK_KEY=bench ${IMAGE:-bloodbank} ;;
+        blood-cluster) $run/data -e BLOODBANK_KEY=bench ${IMAGE:-bloodbank} --id "$i" --peers "${name}0:7071,${name}1:7071,${name}2:7071" ;;
         mongo-cluster) $run/data/db mongo:8 --quiet --bind_ip_all --replSet rs ;;
         *) $run/data/db mongo:8 --quiet --bind_ip_all ;;
       esac >/dev/null
       case $target in blood*) addr=$addr,$name$i:7070 ;; *) addr=$addr,$name$i:27017 ;; esac
     done
     addr=${addr#,}
+    # A server that starts for the first time needs a few seconds.
+    case $target in blood*) for i in $servers; do
+      until docker run --rm --network $net --entrypoint bash debian:trixie-slim -c "exec 3<>/dev/tcp/$name$i/7070" 2>/dev/null; do sleep 0.3; done
+    done ;; esac
     if [ "$target" = mongo-cluster ]; then
       members=$(for i in 0 1 2; do printf '{_id:%s,host:"%s%s:27017"},' $i $name $i; done)
       until docker exec ${name}0 mongosh --quiet --eval "rs.initiate({_id:'rs',members:[$members]}).ok" >/dev/null 2>&1; do sleep 0.3; done

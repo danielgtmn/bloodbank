@@ -8,11 +8,14 @@ pub const FRAME_HEAD_BYTES: u64 = 8
 /// A read request to a partition.
 pub enum Ask {
     Doc { collection: u32, pk: str, id: str }
-    /// `source` is the query as JSON, `from` the key to read from.
-    Page { collection: Collection, source: str, from: Vec<u8>, room: u64 }
-    Changes { collection: u32, after: u64, room: u64 }
+    /// `source` is the query as JSON, `from` the key to read from. `range` are the hashes the asking
+    /// server expects here; after a split it may be behind.
+    Page { collection: Collection, source: str, from: Vec<u8>, room: u64, range: Range }
+    Changes { collection: u32, after: u64, room: u64, range: Range }
     /// All collections, only in the partition that manages them.
     Catalog
+    /// The cluster map, from the same partition.
+    Map
 }
 
 /// A request to another server. It handles it itself or refuses, but never forwards it.
@@ -21,12 +24,12 @@ pub enum Request {
     Read { partition: u64, ask: Ask }
     /// A piece of data for a server that has fallen too far behind.
     Chunk { partition: u64, transfer: u64, seq: u64, entries: Vec<(Vec<u8>, Vec<u8>)> }
-    Finish { partition: u64, transfer: u64, chunks: u64, mark: Mark }
+    Finish { partition: u64, transfer: u64, chunks: u64, mark: Mark, config: raft.Config }
 }
 
 pub enum Frame {
     /// The first frame of every connection.
-    Hello { key: str, from: u64, cluster: str }
+    Hello { key: str, from: u64, cluster: str, host: str, port: u16 }
     /// Keeps the connection visibly alive.
     Ping
     Raft { partition: u64, message: raft.Message }
@@ -41,6 +44,22 @@ priv fn put_opt(mut b: std.bytes.Bytes, v: Option<u64>) {
 }
 priv fn read_opt(mut r: Reader) -> Option<u64> fails { std.Malformed } { if r.bool()? { .Some(r.u64()?) } else { .None } }
 
+pub fn put_entry(mut b: std.bytes.Bytes, e: raft.Entry) {
+    b.push_u64_be(e.term)
+    if e.config is .Some(c) {
+        b.push_byte(1)
+        b.push_u64_be(c.voters)
+        b.push_u64_be(c.learners)
+    } else { b.push_byte(0) }
+    put_bytes(mut b, e.data)
+}
+
+pub fn read_entry(mut r: Reader) -> raft.Entry fails { std.Malformed } {
+    let term = number(mut r)?
+    let config: Option<raft.Config> = if r.bool()? { .Some(raft.Config { voters: r.u64()?, learners: r.u64()? }) } else { .None }
+    raft.Entry { term, config, data: r.bytes()? }
+}
+
 priv fn put_raft(mut b: std.bytes.Bytes, m: raft.Message) {
     b.push_byte(m.from.to_u8())
     b.push_byte(m.to.to_u8())
@@ -48,19 +67,16 @@ priv fn put_raft(mut b: std.bytes.Bytes, m: raft.Message) {
     match m.body {
         .Vote { last_index, last_term } => { b.push_byte(0); b.push_u64_be(last_index); b.push_u64_be(last_term) }
         .VoteReply { granted } => { b.push_byte(1); put_bool(mut b, granted) }
-        .Append { prev_index, prev_term, entries, commit, read } => {
+        .Append { prev_index, prev_term, entries, commit, read, stay } => {
             b.push_byte(2)
-            for n in [prev_index, prev_term, commit, read] { b.push_u64_be(n) }
+            for n in [prev_index, prev_term, commit, read, stay] { b.push_u64_be(n) }
             b.push_u32_be(entries.len().to_u32())
-            for e in entries {
-                b.push_u64_be(e.term)
-                put_bytes(mut b, e.data)
-            }
+            for e in entries { put_entry(mut b, e) }
         }
-        .AppendReply { ok, index, prev, read } => {
+        .AppendReply { ok, index, prev, read, stay } => {
             b.push_byte(3)
             put_bool(mut b, ok)
-            for n in [index, prev, read] { b.push_u64_be(n) }
+            for n in [index, prev, read, stay] { b.push_u64_be(n) }
         }
     }
 }
@@ -78,15 +94,13 @@ priv fn read_raft(mut r: Reader) -> raft.Message fails { std.Malformed } {
             let prev_term = number(mut r)?
             let commit = number(mut r)?
             let read = number(mut r)?
+            let stay = number(mut r)?
             let n = r.count(raft.MAX_BATCH)?
             let entries: Vec<raft.Entry> = []
-            for _ in 0..n {
-                let entry_term = number(mut r)?
-                entries.push(raft.Entry { term: entry_term, data: r.bytes()? })
-            }
-            .Append { prev_index, prev_term, entries, commit, read }
+            for _ in 0..n { entries.push(read_entry(mut r)?) }
+            .Append { prev_index, prev_term, entries, commit, read, stay }
         }
-        3 => .AppendReply { ok: r.bool()?, index: number(mut r)?, prev: number(mut r)?, read: number(mut r)? }
+        3 => .AppendReply { ok: r.bool()?, index: number(mut r)?, prev: number(mut r)?, read: number(mut r)?, stay: number(mut r)? }
         _ => fail malformed()
     }
     if term >= NUMBER_LIMIT { fail malformed() }
@@ -104,24 +118,30 @@ priv fn number(mut r: Reader) -> u64 fails { std.Malformed } {
 priv fn put_ask(mut b: std.bytes.Bytes, a: Ask) {
     match a {
         .Doc { collection, pk, id } => { b.push_byte(0); b.push_u32_be(collection); put_bytes(mut b, pk); put_bytes(mut b, id) }
-        .Page { collection, source, from, room } => {
+        .Page { collection, source, from, room, range } => {
             b.push_byte(1)
             put_bytes(mut b, collection.encode())
             put_bytes(mut b, source)
             put_bytes(mut b, from)
-            b.push_u64_be(room)
+            for n in [room, range.first, range.last] { b.push_u64_be(n) }
         }
-        .Changes { collection, after, room } => { b.push_byte(2); b.push_u32_be(collection); b.push_u64_be(after); b.push_u64_be(room) }
+        .Changes { collection, after, room, range } => {
+            b.push_byte(2)
+            b.push_u32_be(collection)
+            for n in [after, room, range.first, range.last] { b.push_u64_be(n) }
+        }
         .Catalog => b.push_byte(3)
+        .Map => b.push_byte(4)
     }
 }
 
 priv fn read_ask(mut r: Reader) -> Ask fails { std.Malformed } {
     match r.u8()? {
         0 => .Doc { collection: r.u32()?, pk: r.text()?, id: r.text()? }
-        1 => .Page { collection: read_collection(mut r)?, source: r.text()?, from: r.bytes()?, room: r.u64()? }
-        2 => .Changes { collection: r.u32()?, after: r.u64()?, room: r.u64()? }
+        1 => .Page { collection: read_collection(mut r)?, source: r.text()?, from: r.bytes()?, room: r.u64()?, range: Range { first: r.u64()?, last: r.u64()? } }
+        2 => .Changes { collection: r.u32()?, after: r.u64()?, room: r.u64()?, range: Range { first: r.u64()?, last: r.u64()? } }
         3 => .Catalog
+        4 => .Map
         _ => fail malformed()
     }
 }
@@ -136,9 +156,9 @@ priv fn put_request(mut b: std.bytes.Bytes, q: Request) {
             b.push_u32_be(entries.len().to_u32())
             for e in entries { put_bytes(mut b, e.0); put_bytes(mut b, e.1) }
         }
-        .Finish { partition, transfer, chunks, mark } => {
+        .Finish { partition, transfer, chunks, mark, config } => {
             b.push_byte(3)
-            for n in [partition, transfer, chunks, mark.index, mark.term] { b.push_u64_be(n) }
+            for n in [partition, transfer, chunks, mark.index, mark.term, config.voters, config.learners] { b.push_u64_be(n) }
         }
     }
 }
@@ -160,7 +180,7 @@ priv fn read_request(mut r: Reader) -> Request fails { std.Malformed } {
             }
             .Chunk { partition, transfer, seq, entries }
         }
-        3 => .Finish { partition, transfer: r.u64()?, chunks: r.u64()?, mark: Mark { index: number(mut r)?, term: number(mut r)? } }
+        3 => .Finish { partition, transfer: r.u64()?, chunks: r.u64()?, mark: Mark { index: number(mut r)?, term: number(mut r)? }, config: raft.Config { voters: r.u64()?, learners: r.u64()? } }
         _ => fail malformed()
     }
 }
@@ -188,6 +208,7 @@ priv fn put_reply(mut b: std.bytes.Bytes, a: Reply) {
                 .More(v) => { b.push_byte(1); put_bool(mut b, v) }
                 .Created => b.push_byte(2)
                 .Dropped { id } => { b.push_byte(3); b.push_u32_be(id) }
+                .Changed { id } => { b.push_byte(5); b.push_u64_be(id) }
                 .Done => b.push_byte(4)
             }
         }
@@ -227,6 +248,7 @@ priv fn read_outcome(mut r: Reader) -> Outcome fails { std.Malformed } {
         2 => .Created
         3 => .Dropped { id: r.u32()? }
         4 => .Done
+        5 => .Changed { id: r.u64()? }
         _ => fail malformed()
     }
 }
@@ -265,7 +287,14 @@ priv fn read_reply(mut r: Reader) -> Reply fails { std.Malformed } {
 pub fn Frame.encode(f: Frame) -> Vec<u8> {
     let b = std.bytes.Bytes.new()
     match f {
-        .Hello { key, from, cluster } => { b.push_byte(0); put_bytes(mut b, key); b.push_u64_be(from); put_bytes(mut b, cluster) }
+        .Hello { key, from, cluster, host, port } => {
+            b.push_byte(0)
+            put_bytes(mut b, key)
+            b.push_u64_be(from)
+            put_bytes(mut b, cluster)
+            put_bytes(mut b, host)
+            b.push_u32_be(port.to_u32())
+        }
         .Ping => b.push_byte(1)
         .Raft { partition, message } => { b.push_byte(2); b.push_u64_be(partition); put_raft(mut b, message) }
         .Request { ticket, request } => { b.push_byte(3); b.push_u64_be(ticket.slot); b.push_u64_be(ticket.stamp); put_request(mut b, request) }
@@ -283,7 +312,7 @@ pub fn Frame.decode(raw: [u8]) -> Frame fails { std.Malformed } {
     let r = Reader.new(raw)
     let kind = r.u8()?
     let f: Frame = match kind {
-        0 => .Hello { key: r.text()?, from: r.u64()?, cluster: r.text()? }
+        0 => .Hello { key: r.text()?, from: r.u64()?, cluster: r.text()?, host: r.text()?, port: r.u32()?.to_u16() }
         1 => .Ping
         2 => .Raft { partition: r.u64()?, message: read_raft(mut r)? }
         3 => .Request { ticket: Ticket { slot: r.u64()?, stamp: r.u64()? }, request: read_request(mut r)? }

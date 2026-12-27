@@ -1,0 +1,126 @@
+/// Splitting at the level of a single partition. `tests/chaos.py` covers whole clusters.
+namespace bloodbank
+
+priv fn filled(dir: str, c: Collection) -> Part needs { std.sys.Fs, std.sys.Random } fails { kv.Error, Fault, std.os.Errno } {
+    let p = Part.open(dir, .Async, std.crypto.SipKey.random()?)?
+    errdefer Part.close(move p)
+    for i in 0..60 {
+        let doc = prepare(parse_json("{\"id\":\"$i\",\"pk\":\"k$i\",\"n\":${i % 7},\"ttl\":${i + 1},\"fill\":\"${std.text.repeat("x", 1200)}\"}")?, c, .None)?
+        let change = Change { action: .Create, id: "$i", doc: .Some(doc) }
+        let _ = p.execute([.Some(.Write(Write { collection: c.clone(), pk: "k$i", now: 0, changes: [change] }))], .None)?
+    }
+    p
+}
+
+priv fn ids(mut p: Part, c: Collection, filter: str, range: Range) -> Vec<str> needs { std.sys.Fs } fails { Fault } {
+    let q = Query.parse(parse_json("{\"filter\":[$filter]}")?, c)?
+    let plan = q.plan(c)
+    let page = p.read(q, c, plan, plan.from, 1000, 0, range)?
+    let out = [id_of(h.text) for h in page.hits]
+    out.sort()
+    out
+}
+
+test "both halves of a split together are the whole, before and after cleaning up" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let c = Collection.new(1, CollectionInfo { name: "c", partition_key: "pk", ttl: 100 })?
+        let p = filled("/p", c)?
+        defer Part.close(move p)
+        let at: u64 = 0x8000_0000_0000_0000
+        let low = Range { first: 0, last: at - 1 }
+        let high = Range { first: at, last: std.u64.MAX }
+        let q = Part.open("/q", .Async, std.crypto.SipKey.random()?)?
+        defer Part.close(move q)
+        let from: Option<Vec<u8>> = .Some([])
+        while from is .Some(key) {
+            let (entries, next) = p.read_range(high, key, 7, 1000)?
+            q.fill(entries)?
+            from = next
+        }
+        q.count_from(p.counter())?
+        q.initialize(high, Mark { index: 1, term: 1 }, .None)?
+        let _ = p.execute([.Some(.Split { child: 9, at })], .None)?
+        assert p.range() == low && q.range() == high && q.counter() == p.counter()
+
+        let some = r#"{"path":"n","op":"=","value":3}"#
+        let from_key: Option<Vec<u8>> = .Some([])
+        for clean in [false, true] {
+            if clean { while from_key is .Some(key) { from_key = p.trim(key)? } }
+            for filter in ["", some.clone()] {
+                let left = ids(mut p, c, filter, low)?
+                let right = ids(mut q, c, filter, high)?
+                let expected = [i for i in 0..60 if filter.is_empty() || i % 7 == 3].len()
+                assert left.len() + right.len() == expected && left.len() > 0 && right.len() > 0
+                for id in left { assert !right.contains(id) }
+            }
+            assert p.changes(1, 0, 1000, 0, low)?.hits.len() + q.changes(1, 0, 1000, 0, high)?.hits.len() == 60
+        }
+        // Whoever still uses the old map is told so instead of getting half the data.
+        assert (try ids(mut p, c, "", Range {})) is .Err(_)
+        for i in 0..60 {
+            let mine = pk_hash("k$i") < at
+            assert (try p.get(1, "k$i", "$i", 0)) is .Ok(_) == mine
+            assert (try q.get(1, "k$i", "$i", 0)) is .Ok(_) == !mine
+        }
+        // Applying the same split again changes nothing.
+        let _ = p.execute([.Some(.Split { child: 9, at })], .None)?
+        assert p.range() == low
+        for tag in [TAG_DOC, TAG_INDEX, TAG_FEED, TAG_EXPIRY] { for e in p.db.scan_prefix([tag])? { assert low.contains(pk_hash(owner_of(e.key, e.value) ?? "")) } }
+    }
+}
+
+test "leftovers of a split do not influence what expires" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let c = Collection.new(1, CollectionInfo { name: "c", partition_key: "pk", ttl: 100 })?
+        let at: u64 = 0x8000_0000_0000_0000
+        let a = filled("/a", c)?
+        defer Part.close(move a)
+        let b = filled("/b", c)?
+        defer Part.close(move b)
+        let _ = a.execute([.Some(.Split { child: 9, at })], .None)?
+        let _ = b.execute([.Some(.Split { child: 9, at })], .None)?
+        // One server has cleaned up already, the other has not.
+        let _ = b.trim([])?
+        b.dead_bytes = 0
+        let gone = a.execute([.Some(.Expire { collection: c.clone(), now: 30_000 })], .None)?
+        assert gone == b.execute([.Some(.Expire { collection: c.clone(), now: 30_000 })], .None)?
+        // What was dead weight before the split must not be counted again by whoever still has it.
+        assert a.dead_bytes == b.dead_bytes
+        let own = Range { first: 0, last: at - 1 }
+        assert ids(mut a, c, "", own)? == ids(mut b, c, "", own)?
+        let _ = a.trim([])?
+        let left = a.db.scan(.None, .None)?
+        let right = b.db.scan(.None, .None)?
+        assert left.len() == right.len()
+        for i in 0..left.len() { assert left[i].key == right[i].key && left[i].value == right[i].value }
+    }
+}
+
+test "a cursor resumes correctly after its partition was split" {
+    // Everything up to key 5 of the range 0..=99 has been read, then the range is split at 50.
+    let cur = Cursor { at: 0, end: 199, marks: [], start: b"\x01" }
+    assert cur.advance(99, .Some(b"\x05")) && cur.at == 0 && cur.key() == b"\x05"
+    assert cur.advance(49, .Some(b"\x07")) && cur.key() == b"\x07"
+    assert cur.advance(49, .None) && cur.at == 50 && cur.key() == b"\x05"
+    let token = Position { at: cur.at, marks: cur.marks.clone() }.encode(77)
+    let back = Position.decode(token, 77)?
+    assert back.at == 50 && back.marks == [(99, b"\x05")] && (try Position.decode(token, 78)) is .Err(_)
+    assert cur.advance(99, .None) && cur.at == 100 && cur.key() == b"\x01"
+    assert !cur.advance(199, .None)
+}
+
+test "a token from before a split also counts for the new partitions" {
+    let t = Topology.initial([PeerAddress { host: "a", port: 1 }], 2, 64)
+    for parent in [0u64, 2] {
+        let child = t.apply(MapChange { kind: "plan_split", partition: parent })?
+        let .Some(plan) = (t.placement(parent) ?? t.meta).split else { assert false; return }
+        let _ = t.apply(MapChange { kind: "finish_split", partition: parent, child, at: plan.at })?
+    }
+    let s = Session.parse("0:7,1:4", 65)?
+    s.inherit(t.partitions)
+    // 2 came from 0, and 3 from 2.
+    assert s.floor(0) == 7 && s.floor(1) == 4 && s.floor(2) == 7 && s.floor(3) == 7
+    let fresh = Session.parse("0:7,1:4,2:0", 65)?
+    fresh.inherit(t.partitions)
+    assert fresh.floor(2) == 0 && fresh.floor(3) == 0
+}

@@ -4,7 +4,7 @@ namespace bloodbank.raft
 priv fn entry(term: u64, name: str) -> Entry { Entry { term, data: std.bytes.of_str(name).view_of().to_vec() } }
 
 priv fn append(term: u64, prev_index: u64, prev_term: u64, entries: Vec<Entry>, commit: u64) -> Message {
-    Message { from: 0, to: 1, term, body: .Append { prev_index, prev_term, entries: entries.clone(), commit, read: 0 } }
+    Message { from: 0, to: 1, term, body: .Append { prev_index, prev_term, entries: entries.clone(), commit, read: 0, stay: 0 } }
 }
 
 test "only what the message itself proves is committed" {
@@ -21,18 +21,18 @@ test "older data does not replace newer data" {
     let r = Raft.new(1, 3, Saved { term: 1, log: [entry(1, "a"), entry(1, "b")] })
     r.receive(append(1, 2, 1, [], 2))
     assert r.commit == 2
-    assert !r.install(1, 1) && !r.install(2, 1)
+    assert !r.install(1, 1, Config {}) && !r.install(2, 1, Config {})
     assert r.commit == 2 && r.base == 0
 }
 
 test "after a data transfer only what matches it remains" {
     let log: Vec<Entry> = [entry(1, "a"), entry(1, "b"), entry(1, "c")]
     let fits = Raft.new(1, 3, Saved { term: 2, log: log.clone() })
-    assert fits.install(2, 1)
+    assert fits.install(2, 1, Config { voters: 2 })
     assert fits.commit == 2 && fits.last_index() == 3 && fits.entry(3).data == b"c"
     // Entry 2 was a different one here, so 3 is outdated as well.
     let differs = Raft.new(1, 3, Saved { term: 2, log })
-    assert differs.install(2, 2)
+    assert differs.install(2, 2, Config { voters: 2 })
     assert differs.last_index() == 2 && differs.term_at(2) == 2
 }
 
@@ -45,30 +45,92 @@ test "the caller learns from where it has to store the log" {
     assert r.unsaved_from == 0
 }
 
+priv fn blank(voters: u64, learners: u64 = 0) -> Saved { Saved { term: 1, base: 1, base_term: 1, base_config: Config { voters, learners } } }
+
 test "a single server commits immediately" {
-    let r = Raft.new(0, 1)
+    let r = Raft.new(0, 1, blank(1))
     r.campaign()
-    assert r.role == .Leader && r.commit == 1
-    assert r.propose([b"a", b"b"]) == .Some(2) && r.commit == 3
+    assert r.role == .Leader && r.commit == 2
+    assert r.propose([b"a", b"b"]) == .Some(3) && r.commit == 4
     let id = r.read()
     assert id is .Some(_) && r.ready_reads.len() == 1 && r.outbox.is_empty()
-    r.compact(3)
-    assert r.base == 3 && r.log.is_empty() && r.term_at(3) == 1
-    assert r.propose([b"c"]) == .Some(4) && r.commit == 4
+    r.compact(4)
+    assert r.base == 4 && r.log.is_empty() && r.term_at(4) == 2
+    assert r.propose([b"c"]) == .Some(5) && r.commit == 5
 }
+
+priv fn stored(from: u64, index: u64, stay: u64 = 0) -> Message { Message { from, to: 0, term: 2, body: .AppendReply { ok: true, index, prev: 1, read: 0, stay } } }
 
 test "a read-only copy neither votes nor counts" {
     // Two voters and a copy: the leader needs the second voter, the copy does not help.
-    let r = Raft.new(0, 3, Saved {}, 2)
+    let r = Raft.new(0, 3, blank(0b011, 0b100))
     r.campaign()
     assert r.outbox.len() == 1 && r.outbox[0].to == 1
-    r.receive(Message { from: 1, to: 0, term: 1, body: .VoteReply { granted: true } })
+    r.receive(Message { from: 1, to: 0, term: 2, body: .VoteReply { granted: true } })
     assert r.role == .Leader
-    r.receive(Message { from: 2, to: 0, term: 1, body: .AppendReply { ok: true, index: 1, prev: 0, read: 0 } })
-    assert r.commit == 0
-    r.receive(Message { from: 1, to: 0, term: 1, body: .AppendReply { ok: true, index: 1, prev: 0, read: 0 } })
+    r.receive(stored(2, 2))
     assert r.commit == 1
-    let copy = Raft.new(2, 3, Saved {}, 2)
+    r.receive(stored(1, 2))
+    assert r.commit == 2
+    let copy = Raft.new(2, 3, blank(0b011, 0b100))
     copy.campaign()
-    assert copy.role == .Follower && copy.term == 0 && copy.outbox.is_empty()
+    assert copy.role == .Follower && copy.term == 1 && copy.outbox.is_empty()
+}
+
+test "members change one voter at a time, and only after the previous change is final" {
+    let r = Raft.new(0, 5, blank(0b00111))
+    r.campaign()
+    r.receive(Message { from: 1, to: 0, term: 2, body: .VoteReply { granted: true } })
+    // Nothing from its own term is final yet.
+    assert r.change(Config { voters: 0b01111 }) is .None
+    r.receive(stored(1, 2))
+    assert r.change(Config { voters: 0b11111 }) is .None && r.change(Config { voters: 0b00001 }) is .None
+    assert r.change(Config { voters: 0b01111 }) == .Some(3)
+    assert r.change(Config { voters: 0b00111 }) is .None
+    // The change already counts: three of four are needed now.
+    r.receive(stored(1, 3))
+    assert r.commit == 2
+    r.receive(stored(3, 3, 3))
+    assert r.commit == 3 && r.is_settled()
+    // The leader may remove itself, and steps down once that is final.
+    assert r.change(Config { voters: 0b01110 }) == .Some(4) && r.role == .Leader
+    r.receive(stored(1, 4))
+    assert r.role == .Leader && r.commit == 3
+    r.receive(stored(2, 4))
+    assert r.commit == 4 && r.role == .Follower
+}
+
+test "a removed server cannot disturb the others, a blank one waits for data" {
+    let r = Raft.new(1, 4, blank(0b0011))
+    r.receive(Message { from: 2, to: 1, term: 9, body: .Vote { last_index: 5, last_term: 5 } })
+    assert r.term == 1 && r.outbox.is_empty()
+    let fresh = Raft.new(3, 4)
+    fresh.campaign()
+    assert fresh.role == .Follower && fresh.outbox.is_empty()
+    // A change that is replaced in the log no longer counts.
+    r.receive(Message { from: 0, to: 1, term: 2, body: .Append { prev_index: 1, prev_term: 1, entries: [Entry { term: 2, data: [], config: .Some(Config { voters: 0b0111 }) }], commit: 1, read: 0, stay: 0 } })
+    assert r.config.voters == 0b0111
+    r.receive(Message { from: 0, to: 1, term: 3, body: .Append { prev_index: 1, prev_term: 1, entries: [Entry { term: 3, data: [] }], commit: 1, read: 0, stay: 0 } })
+    assert r.config.voters == 0b0011
+}
+
+test "a wiped server neither votes nor vouches for what it once had" {
+    let blank_one = Raft.new(1, 4, Saved { term: 5 })
+    blank_one.receive(Message { from: 0, to: 1, term: 9, body: .Vote { last_index: 9, last_term: 8 } })
+    assert blank_one.outbox.is_empty() && blank_one.term == 5
+    // Not even if the transfer that brings it back is under way and it already knows the members.
+    let returning = Raft.new(1, 4, Saved { term: 5, base_config: Config { voters: 0b0011 } })
+    returning.receive(Message { from: 0, to: 1, term: 9, body: .Vote { last_index: 9, last_term: 8 } })
+    assert returning.outbox.is_empty() && returning.term == 5
+    // Server 2 leaves and comes back within one term. A reply from before must not count.
+    let r = Raft.new(0, 4, blank(0b0001, 0b0100))
+    r.campaign()
+    let old = Message { from: 2, to: 0, term: 2, body: .AppendReply { ok: true, index: 2, prev: 1, read: 0, stay: 0 } }
+    r.receive(old)
+    assert r.is_caught_up(2)
+    assert r.change(Config { voters: 1 }) == .Some(3) && r.change(Config { voters: 1, learners: 0b0100 }) == .Some(4)
+    r.receive(old)
+    assert !r.is_caught_up(2)
+    r.receive(Message { from: 2, to: 0, term: 2, body: .AppendReply { ok: true, index: 4, prev: 1, read: 0, stay: 4 } })
+    assert r.is_caught_up(2)
 }
