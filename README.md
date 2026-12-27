@@ -11,6 +11,7 @@ A distributed document database written in [Blood](https://github.com/anomalyco/
 - **Queries** with filters, sorting and paging
 - **Three replicas per partition** with Raft: automatic failover, and no confirmed write is lost when a server fails
 - **Consistency per request**: strong, session or eventual
+- **Clusters that grow and shrink while running**: add and remove servers, split and move partitions
 - **Read-only copies**, for example in another region
 - **ETags** for optimistic locking, **expiring documents** (TTL) and a **change feed**
 - One binary, plain HTTP and JSON
@@ -50,7 +51,7 @@ curl localhost:7070/collections -H 'Authorization: Bearer choose-a-key'
 
 ## Running a cluster
 
-Start at least three servers with the same list. `--id` says which entry a server is.
+Start three servers with the same list. `--id` says which entry a server is.
 
 ```sh
 peers=127.0.0.1:7071,127.0.0.1:7072,127.0.0.1:7073
@@ -58,7 +59,7 @@ peers=127.0.0.1:7071,127.0.0.1:7072,127.0.0.1:7073
 ./bbank --data d1 --port 7081 --peers $peers --id 1 &
 ./bbank --data d2 --port 7082 --peers $peers --id 2 &
 
-curl localhost:7081/status   # which server leads which partition
+curl localhost:7081/status   # servers, partitions and who leads them
 ```
 
 Every server accepts every request. If one fails, the other two take over, usually within one to two seconds.
@@ -67,7 +68,33 @@ Every server accepts every request. If one fails, the other two take over, usual
 - With more than three servers, each partition lives on three of them.
 - Add `/read` to an entry (`host:7074/read`) for a server that holds a copy of everything but has no vote.
 - Traffic is **not encrypted**. Keep the servers in a trusted network and put a TLS proxy in front of the HTTP port.
-- The number of partitions and the list of servers are fixed once the cluster exists.
+
+### Growing and shrinking
+
+A cluster can even start with a single server and grow later. All of this works while clients read and write:
+
+```sh
+json='Content-Type: application/json'
+cluster=http://localhost:7080/cluster
+
+# Add a server: announce it, then start it with the id from the response.
+# --peers stays the list the cluster was started with, on every server, forever.
+curl $cluster/servers -H "$json" -d '{"host":"127.0.0.1","port":7074}'      # {"id":3}
+./bbank --data d3 --port 7083 --peers $peers --id 3 --peer-port 7074 &
+curl -X POST $cluster/rebalance                                              # spread the partitions
+
+curl -X POST $cluster/partitions/0/split                                     # {"new_partition":16}
+# Once /status lists partition 16:
+curl $cluster/partitions/16/move -H "$json" -d '{"servers":[1,2,3]}'
+curl -X DELETE $cluster/servers/0                                            # empty it, then stop it
+```
+
+These requests only state the goal; the servers then work towards it. `/status` shows for every partition where it is
+(`servers`) and where it should be (`target`). A server that is being removed disappears from the list once it is empty.
+Do not stop it before that.
+
+Splitting stops the affected partition while it is copied: about 10 seconds for 150,000 small documents on a busy laptop.
+It is better to split early or to start with enough partitions. Moving partitions does not stop anything.
 
 ## API
 
@@ -83,6 +110,10 @@ Every server accepts every request. If one fails, the other two take over, usual
 | `POST /collections/{c}/query` | Filter, sort, page |
 | `POST /collections/{c}/changes` | Documents changed since a position |
 | `GET /health`, `GET /status` | Health check, cluster state |
+| `POST /cluster/servers`, `DELETE /cluster/servers/{id}` | Add a server (`{host, port, read_only?}`), remove one |
+| `POST /cluster/rebalance` | Spread partitions evenly |
+| `POST /cluster/partitions/{id}/split` | Split a partition in two |
+| `POST /cluster/partitions/{id}/move` | Choose its servers: `{servers: [1, 2, 3]}` |
 
 Errors look like `{"error":{"code":"document_exists","message":"…"}}`. The code is stable, the message is for people.
 
@@ -155,7 +186,7 @@ it along next time to only get what is new. Each document appears with its lates
 |---|---|---|
 | `--data` | `data` | Data folder |
 | `--port` | `7070` | HTTP port |
-| `--partitions` | `16` | Only when the data folder is created |
+| `--partitions` | `16` | Only when the data folder is created. A cluster can split them later, a single server cannot |
 | `--durability` | `stable` | Without a cluster: `stable` syncs before confirming, `ordered` syncs less strictly, `async` does not wait |
 | `--workers` | up to 64 | Requests handled at the same time |
 | `--public` | off | Accept connections from other machines; needs `BLOODBANK_KEY` |
@@ -183,11 +214,13 @@ In the cluster, Bloodbank confirms every read with a majority; MongoDB reads fro
 
 That is what most of the work went into:
 
-- The Raft code is **model-checked**: about 2 million states with elections, crashes and message loss, explored
-  exhaustively for small cases with three servers.
+- The Raft code is **model-checked**: about 2 million states with elections, crashes, message loss and changing members,
+  explored exhaustively for small cases with three servers.
 - **`tests/chaos.py`** kills, freezes and cuts off real servers while clients read and write, and checks every answer.
+  It also grows a cluster from one server to five, splits and moves partitions and removes the first server, all under
+  load.
 - Random queries are compared with a full scan.
-- **26 bugs are planted on purpose** to prove that the tests notice them.
+- **41 bugs are planted on purpose** to prove that the tests notice them.
 
 None of this covers power loss, failing disks or months of operation. [Details](docs/architecture.md#tests).
 

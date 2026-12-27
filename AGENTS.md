@@ -12,5 +12,6 @@ A document database in Blood, modelled after Cosmos DB. An experiment, not for p
   have a gap.
 - Commands must be deterministic: every server applies them on its own. No clock, no randomness, no iteration over
   hash maps inside `Part.execute`.
+- Whatever a split leaves behind differs between servers. Commands must not depend on it.
 - Runtime traps in an HTTP handler take the whole server down. For request data only use operations that return a
   recoverable error (`get_view`, `checked_add`, `parse_*`).
