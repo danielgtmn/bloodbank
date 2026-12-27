@@ -118,6 +118,10 @@ test "a wiped server neither votes nor vouches for what it once had" {
     let blank_one = Raft.new(1, 4, Saved { term: 5 })
     blank_one.receive(Message { from: 0, to: 1, term: 9, body: .Vote { last_index: 9, last_term: 8 } })
     assert blank_one.outbox.is_empty() && blank_one.term == 5
+    // Not even if the transfer that brings it back is under way and it already knows the members.
+    let returning = Raft.new(1, 4, Saved { term: 5, base_config: Config { voters: 0b0011 } })
+    returning.receive(Message { from: 0, to: 1, term: 9, body: .Vote { last_index: 9, last_term: 8 } })
+    assert returning.outbox.is_empty() && returning.term == 5
     // Server 2 leaves and comes back within one term. A reply from before must not count.
     let r = Raft.new(0, 4, blank(0b0001, 0b0100))
     r.campaign()

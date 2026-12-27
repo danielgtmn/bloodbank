@@ -102,7 +102,7 @@ pub fn Command.encode(c: Command) -> Vec<u8> {
         .Drop { name } => { b.push_byte(4); put_bytes(mut b, name) }
         .Forget { id } => { b.push_byte(5); b.push_u32_be(id) }
         .Split { child, at } => { b.push_byte(6); b.push_u64_be(child); b.push_u64_be(at) }
-        .Change(c) => { b.push_byte(7); put_bytes(mut b, std.json.encode(c)) }
+        .Change(to) => { b.push_byte(7); put_bytes(mut b, std.json.encode(to)) }
     }
     b.into_vec()
 }

@@ -246,9 +246,9 @@ priv fn Part.special(mut p: Part, c: Command, mut batch: kv.WriteBatch) -> Outco
             batch.put(RANGE_KEY, pair(p.range.first, p.range.last))
             .Done
         }
-        .Change(c) => {
+        .Change(to) => {
             let .Some(t) = p.map()? else { fail bad_request("This server is not part of a cluster.") }
-            let id = t.apply(c)?
+            let id = t.apply(to)?
             batch.put(MAP_KEY, std.bytes.of_str(std.json.encode(t)))
             .Changed { id }
         }

@@ -121,7 +121,7 @@ priv fn Engine.drive(e: Engine, partition: u64) needs { std.sys.Fs, std.sys.Cloc
             pace.tick(mut r, roll())
             d.ticks += 1
             if d.ticks % STEER_TICKS == 0 {
-                e.steer(mut d, mut r)?
+                e.steer(mut d, mut r)
                 if e.is_unwanted(mut d, r) {
                     e.retire(partition, mut journal)?
                     return
@@ -292,7 +292,7 @@ priv fn Engine.install(e: Engine, mut d: Desk, mut r: raft.Raft, mut journal: Jo
 // Changing members and splitting
 
 /// Moves a group one step closer to what the cluster map asks for. Only its leader does anything.
-priv fn Engine.steer(e: Engine, mut d: Desk, mut r: raft.Raft) needs { std.sys.Fs } fails { kv.Error } {
+priv fn Engine.steer(e: Engine, mut d: Desk, mut r: raft.Raft) {
     if r.role != .Leader || !r.is_settled() { return }
     let t = e.map.with { mut t => t.clone() }
     let .Some(p) = t.placement(d.partition) else { return }

@@ -190,7 +190,25 @@ def failures():
                 if not low <= seen <= tried.get(key, 0):
                     problems.append(f"{key}: read {seen}, confirmed was {low}, attempted {tried.get(key, 0)}")
 
+    confirmed = []
+
+    def inserter(w):
+        """Never repeats a request. If a marker shows up twice, the servers have applied a change twice."""
+        n = 0
+        while time.time() < stop and not problems:
+            n += 1
+            marker = f"{w}-{n}"
+            try:
+                status = c.call(random.randrange(3), "POST", "/collections/once/docs", {"pk": f"q{n % 9}", "marker": marker})[0]
+            except (OSError, http.client.HTTPException):
+                continue
+            if status == 201:
+                with lock:
+                    confirmed.append(marker)
+
+    c.until("second collection", lambda: c.call(0, "POST", "/collections", {"name": "once", "partition_key": "pk"})[0] in (201, 409))
     threads = [threading.Thread(target=writer, args=(w,)) for w in range(12)] + [threading.Thread(target=reader) for _ in range(8)]
+    threads += [threading.Thread(target=inserter, args=(w,)) for w in range(6)]
     for t in threads:
         t.start()
     rounds = 0
@@ -223,6 +241,12 @@ def failures():
         seen = final.get(key, {"n": 0})["n"]
         if not n <= seen <= tried[key]:
             raise SystemExit(f"ERROR: {key} ends with {seen}, confirmed was {n}")
+    markers = [d["marker"] for d in everything(c, 0, "strong", "once").values()]
+    if len(markers) != len(set(markers)):
+        raise SystemExit(f"ERROR: {len(markers) - len(set(markers))} inserts were applied twice")
+    if not set(confirmed) <= set(markers) or len(confirmed) < 50:
+        raise SystemExit(f"ERROR: {len(set(confirmed) - set(markers))} of {len(confirmed)} confirmed inserts are missing")
+    counts["inserted once"] = len(confirmed)
     for i in range(3):
         c.until(f"server {i} in the same state", lambda: everything(c, i, "eventual") == final)
     c.close()
@@ -348,7 +372,7 @@ def growing_and_shrinking():
             raise SystemExit("ERROR: filling")
     done, lock, problems = threading.Event(), threading.Lock(), []
     alive, acked, tried = [0], {}, {}
-    counts = {"written": 0, "read": 0, "scans": 0, "feeds": 0, "unknown": 0, "refused": 0}
+    counts = {"written": 0, "read": 0, "scans": 0, "feeds": 0, "unknown": 0, "refused": 0, "unclear splits": 0}
     feed = {}
 
     def attempt(*args, **kw):
@@ -443,6 +467,22 @@ def growing_and_shrinking():
             return True if status in ok else status
         c.until(what, go)
 
+    def split(partition):
+        """An unclear answer must not be repeated blindly, that could split twice."""
+        def count():
+            placed = c.status(alive[-1])["partitions"]
+            return len(placed) + sum(p["splitting"] for p in placed)
+        before = count()
+
+        def go():
+            status = attempt("POST", f"/cluster/partitions/{partition}/split")[0]
+            if status == 504:
+                counts["unclear splits"] += 1
+                time.sleep(3)
+                return count() > before
+            return status == 202 or status
+        c.until(f"split {partition}", go)
+
     def settle(what):
         c.until(what, lambda: is_settled(c.status(alive[-1])) or c.status(alive[-1]), seconds=60)
         if problems:
@@ -456,8 +496,8 @@ def growing_and_shrinking():
             alive.append(i)
         goal("rebalance", "POST", "/cluster/rebalance")
         settle("three servers")
-        goal("split 0", "POST", "/cluster/partitions/0/split")
-        goal("split 1", "POST", "/cluster/partitions/1/split")
+        split(0)
+        split(1)
         # A failure in the middle of splitting.
         victim = random.choice((0, 1, 2))
         alive.remove(victim)
@@ -480,7 +520,7 @@ def growing_and_shrinking():
         c.network.cut = None
         settle("five servers")
         for child in (2, 3):
-            goal("split again", "POST", f"/cluster/partitions/{child}/split")
+            split(child)
         settle("split again")
         # The server everything began with leaves for good.
         alive.remove(0)

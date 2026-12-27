@@ -5,7 +5,7 @@ priv fn filled(dir: str, c: Collection) -> Part needs { std.sys.Fs, std.sys.Rand
     let p = Part.open(dir, .Async, std.crypto.SipKey.random()?)?
     errdefer Part.close(move p)
     for i in 0..60 {
-        let doc = prepare(parse_json("{\"id\":\"$i\",\"pk\":\"k$i\",\"n\":${i % 7},\"ttl\":${i + 1}}")?, c, .None)?
+        let doc = prepare(parse_json("{\"id\":\"$i\",\"pk\":\"k$i\",\"n\":${i % 7},\"ttl\":${i + 1},\"fill\":\"${std.text.repeat("x", 1200)}\"}")?, c, .None)?
         let change = Change { action: .Create, id: "$i", doc: .Some(doc) }
         let _ = p.execute([.Some(.Write(Write { collection: c.clone(), pk: "k$i", now: 0, changes: [change] }))], .None)?
     }
@@ -81,7 +81,11 @@ test "leftovers of a split do not influence what expires" {
         let _ = b.execute([.Some(.Split { child: 9, at })], .None)?
         // One server has cleaned up already, the other has not.
         let _ = b.trim([])?
-        assert a.execute([.Some(.Expire { collection: c.clone(), now: 30_000 })], .None)? == b.execute([.Some(.Expire { collection: c.clone(), now: 30_000 })], .None)?
+        b.dead_bytes = 0
+        let gone = a.execute([.Some(.Expire { collection: c.clone(), now: 30_000 })], .None)?
+        assert gone == b.execute([.Some(.Expire { collection: c.clone(), now: 30_000 })], .None)?
+        // What was dead weight before the split must not be counted again by whoever still has it.
+        assert a.dead_bytes == b.dead_bytes
         let own = Range { first: 0, last: at - 1 }
         assert ids(mut a, c, "", own)? == ids(mut b, c, "", own)?
         let _ = a.trim([])?
