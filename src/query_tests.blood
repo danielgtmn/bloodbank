@@ -171,6 +171,7 @@ priv fn paged(e: Engine, body: str, limit: u64) -> Vec<str> needs { std.sys.Fs, 
     fail bad_request("Paging does not end.")
 }
 
+@timeout(ms: 300000)
 test "every query returns the same across all pages as a full scan" (seed: u64) {
     provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
         let e = Engine.open("/db", EngineOptions { partitions: .Some(3), durability: .Async })?

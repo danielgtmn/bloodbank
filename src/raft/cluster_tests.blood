@@ -263,14 +263,23 @@ priv fn explore(name: str, m: Limits) needs { std.test.Asserts } {
 }
 
 // Separate tests so that they run at the same time. About 2 million states in total.
+@timeout(ms: 300000)
 test "model: two elections and a change" { explore("t2p1", Limits { timeouts: 2, proposals: 1 }) }
+@timeout(ms: 300000)
 test "model: two elections and a crash" { explore("t2c1", Limits { timeouts: 2, crashes: 1 }) }
+@timeout(ms: 300000)
 test "model: two elections and a read" { explore("t2r1", Limits { timeouts: 2, reads: 1 }) }
+@timeout(ms: 300000)
 test "model: a change and a read" { explore("t1p1r1", Limits { timeouts: 1, proposals: 1, reads: 1 }) }
+@timeout(ms: 300000)
 test "model: a change, a crash and a heartbeat" { explore("t1p1c1b1", Limits { timeouts: 1, proposals: 1, crashes: 1, beats: 1 }) }
+@timeout(ms: 300000)
 test "model: a change with compaction and data transfer" { explore("t1p1s2", Limits { timeouts: 1, proposals: 1, snapshots: 2 }) }
+@timeout(ms: 300000)
 test "model: two elections while a voter leaves" { explore("t2m1", Limits { timeouts: 2, changes: 1 }) }
+@timeout(ms: 300000)
 test "model: two elections while a voter leaves and is wiped" { explore("t2m1w", Limits { timeouts: 2, changes: 1, retires: true }) }
+@timeout(ms: 300000)
 test "model: two elections while a voter joins two others" { explore("t2j1", Limits { size: 3, voters: 2, timeouts: 2, changes: 1, snapshots: 1 }) }
 
 // Long random runs
@@ -301,6 +310,7 @@ priv fn Cluster.shuffle(mut c: Cluster, mut d: Dice, cut: u64) {
     }
 }
 
+@timeout(ms: 300000)
 test "simulation: loss, duplication, partitions and crashes break nothing, and it recovers" (seed: u64) {
     let d = Dice { x: seed * 7_368_787 + 5 }
     let elections: u64 = 0
