@@ -16,6 +16,7 @@ import random
 import select
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -105,6 +106,10 @@ class Cluster:
     def call(self, i, *args, timeout=12, headers=None, **kw):
         conn = http.client.HTTPConnection("127.0.0.1", self.ports[i], timeout=timeout)
         try:
+            conn.connect()
+            # Close without TIME_WAIT. Otherwise the system runs out of ports after some 16,000 requests, and from
+            # then on hardly any request would reach a server.
+            conn.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
             return request(conn, *args, headers={"Authorization": "Bearer secret", **(headers or {})}, **kw)
         finally:
             conn.close()
