@@ -32,8 +32,21 @@ How Bloodbank works, why it is built this way, and what it does not do. For usag
 
 ## Threads
 
-One reactor accepts HTTP requests and a worker pool answers them. All workers share one `Engine`. In a cluster every
+Reactors accept HTTP requests and worker pools answer them. All of them share one `Engine`. In a cluster every
 Raft group has a thread of its own, plus threads for connections and for requests from other servers.
+
+**Reads from memory skip the workers.** On a single server, the reactor answers a read of one document itself, because
+handing it over and back costs several times as much as the read. A reactor serves many connections, so it must never
+wait. It only tries the lock of the partition, and it reads through a file system that refuses everything
+(`std.sys.Fs.Empty`). If the partition is in use or the document is not in memory, a worker takes over as usual. In
+memory means in the write buffer of `kv`, 16 MiB per partition including the index, so this helps with recently
+written data. A partition where such reads keep failing only tries one in 64 until one succeeds.
+
+**On Linux, a single server has up to four reactors**, half as many as CPUs. Each has a socket of its own on the same port
+(`SO_REUSEPORT`) and its share of the workers. Such sockets would not notice a second server on that port, so the
+server first opens the port without sharing it. macOS does not spread connections over such sockets, and in a cluster
+the reactor is not the bottleneck, so both have one. `http` uses `io_uring` where the system allows it (Docker does not by
+default) and `epoll` otherwise.
 
 ## Data in a partition
 
@@ -259,6 +272,9 @@ with an index on all fields:
 
 - **MongoDB is faster in most cases**, most clearly for durable writes under load and for queries across all partitions
   in a cluster. Bloodbank is ahead when loading batches with all fields indexed, and roughly level with one writer.
+- **Reads of one document on one server have become faster since**, see [Threads](#threads). The table has not been measured
+  again. Six alternating rounds on a very busy machine gave medians of 26,299 reads per second with one client (4,756
+  before, MongoDB 15,748) and 73,231 with 64 (65,214 before, MongoDB 62,850); the latter varied too much to rank them.
 - **Reads in the cluster are not equivalent.** Bloodbank confirms with a majority that the leader still leads. MongoDB
   reads from its primary with the default read concern, which does not.
 - **Durable writes under load are limited by syncs.** Measured in a cluster with 64 clients, a group thread spent 88 % of

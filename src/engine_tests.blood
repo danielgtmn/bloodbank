@@ -430,3 +430,26 @@ test "a write error followed by a power loss takes nothing that was confirmed" (
         assert known.docs.len() > 5
     }
 }
+
+test "the reactor only answers from memory and never waits for a partition" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
+        let e = Engine.open("/db", EngineOptions { partitions: .Some(1) })?
+        defer Engine.close(move e)
+        assert e.get_at_once("customers", "x", "1")? is .None
+        e.create_collection(info("customers", "city"))?
+        let one = change(e, "customers", .Create, r#"{"id":"1","city":"x"}"#)?
+        let .Some((doc, at, counter)) = e.get_at_once("customers", "x", "1")? else { fail bad_request("not from memory") }
+        assert (doc.etag, at, counter) == (one.etag, 0, one.etag)
+        let missing = try e.get_at_once("customers", "x", "2")
+        assert missing is .Err(f) && f.status == 404
+
+        // Somebody else is using the partition.
+        let busy = e.lanes[0].part.with { mut _p => (try e.get_at_once("customers", "x", "1")) is .Ok(.None) }
+        assert busy
+
+        // Now the document is only on disk.
+        let _ = e.lanes[0].part.with { mut p => p.reclaim(0)? }
+        assert e.get_at_once("customers", "x", "1")? is .None
+        assert e.get("customers", "x", "1")?.0 == doc
+    }
+}

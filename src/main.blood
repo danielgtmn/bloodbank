@@ -19,8 +19,10 @@ priv struct Cli {
 priv struct Stop { message: str }
 
 priv const DEFAULT_WORKERS: u64 = 64
-/// If more than this many wait, the server answers with 503.
+priv const MAX_REACTORS: u64 = 4
+/// If more than this many wait for one reactor, it answers with 503.
 priv const MAX_WAITING: u64 = 4096
+priv const SIGNAL_WAIT_NS: u64 = 250_000_000
 priv const MAINTAIN_EVERY_NS: u64 = 1_000_000_000
 
 priv fn parse_durability(text: str) -> kv.Durability fails { Stop } {
@@ -30,11 +32,11 @@ priv fn parse_durability(text: str) -> kv.Durability fails { Stop } {
     fail Stop { message: "--durability must be stable, ordered or async." }
 }
 
-priv fn maintain_loop(e: Engine, handle: http.ServerHandle, stop: std.sync.WaitFlag) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+priv fn maintain_loop(e: Engine, stop: std.sync.WaitFlag) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     while !stop.wait_timeout(MAINTAIN_EVERY_NS) {
         if e.broken() is .Some(why) {
             std.sys.Stdio.eprintln("bloodbank: $why The server is stopping.")
-            handle.shutdown()
+            stop.notify_all()
             return
         }
         try { e.maintain(stop)? } catch {
@@ -77,13 +79,16 @@ priv fn serve(args: Cli, e: Engine, cluster: Cluster, key: str) needs { std.sys.
     let limit = http.WorkerPool.max_workers()
     if args.workers > limit { fail Stop { message: "--workers can be at most $limit here." } }
     let workers = if args.workers > 0 { args.workers } else { std.num.min(DEFAULT_WORKERS, limit) }
-    let config = http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: MAX_WAITING }, workers, max_response_bytes: 33_554_432 }
+    let clustered = !cluster.servers.is_empty()
+    let reactors = std.num.min(reactor_count(clustered), workers)
+    let config = http.WorkerConfig {
+        offload: http.OffloadOptions { max_in_flight: MAX_WAITING }
+        // In total as many as asked for: more of them only fight over the locks of the partitions.
+        workers: (workers + reactors - 1) / reactors
+        max_response_bytes: 33_554_432
+    }
     let listener = listen_for_peers(cluster, args.peer_port)?
     defer std.sys.Net.close_quiet(move listener)
-    let pool = http.WorkerPool.new(config) catch {
-        http.WorkerLimitExceeded { limit, .. } => fail Stop { message: "--workers can be at most $limit here." }
-    }
-    defer pool.release()
     let signals = std.sys.Signals.open([.Int, .Term]) catch { err => fail Stop { message: "Cannot watch for signals ($err)." } }
     defer signals.close() ?? ()
     let stop = std.sync.WaitFlag.new()
@@ -94,21 +99,103 @@ priv fn serve(args: Cli, e: Engine, cluster: Cluster, key: str) needs { std.sys.
         config: http.Config { max_body: MAX_BODY_BYTES }
         max_conns: MAX_WAITING
     }
-    let (srv, handle) = http.BoundServer.bind(server) catch { err => fail Stop { message: "Cannot open port ${args.port} ($err)." } }
-    defer handle.release()
-    std.sys.Stdio.eprintln("bloodbank: http://127.0.0.1:${handle.port()}, ${if cluster.servers.is_empty() { "single server" } else { "server ${cluster.me} of a cluster" }}")
+    // Sockets that share a port do not notice another server on it, so ask for it alone first.
+    let (alone, probe) = http.BoundServer.bind(server.clone()) catch { err => fail Stop { message: "Cannot open port ${args.port} ($err)." } }
+    server.port = probe.port()
+    server.reuseport = reactors > 1
+    probe.release()
+    alone.close()
+    let ports = std.sync.Channel.new<Port>(reactors)
+    defer std.sync.Channel.close_drain<Port>(move ports) { move p => p.close() }
+    for _ in 0..reactors {
+        let (srv, handle) = http.BoundServer.bind(server.clone()) catch { err => fail Stop { message: "Cannot open port ${server.port} ($err)." } }
+        if move ports.try_send(Port { srv, handle }) is .Err(back) { match move back { .Full { item } => item.close(), .Closed { item } => item.close() } }
+    }
+    std.sys.Stdio.eprintln("bloodbank: http://127.0.0.1:${server.port}, ${if clustered { "server ${cluster.me} of a cluster" } else { "single server" }}")
 
-    let problem: str = provide { http.SseHub.None, WorkerHandler.Api(e, Access { local_only: !args.public, key: key.clone() }) } {
+    let access = Access { local_only: !args.public, key: key.clone() }
+    let problem: str = scope {
+        let cleaning = fork { maintain_loop(e, stop) }
+        let supplying = fork { e.tend_log(stop) }
+        // Without a cluster this call returns immediately.
+        let joined = fork { if clustered { e.run_cluster(listener) } }
+        let running = Vec.new_linear<std.tasks.Task<str, std.tasks.NoError>>()
+        for _ in 0..reactors { running.push_linear(fork { run_reactor(ports, config, stop, e, access) }) }
+        let ended = ""
+        while !stop.is_set() {
+            // A signal arrives at once. The pause only matters if a reactor or the maintenance gives up.
+            match (try std.sys.Signals.wait(signals, .Some(SIGNAL_WAIT_NS))) {
+                .Ok(.None) => {}
+                .Ok(.Some(_)) => break
+                .Err(err) => {
+                    ended = "${err.kind}"
+                    break
+                }
+            }
+        }
+        stop.notify_all()
+        for t in move running {
+            let one = std.tasks.Task.join_ok<str>(move t)
+            if ended.is_empty() { ended = one }
+        }
+        cleaning.join_ok()
+        supplying.join_ok()
+        // Only now: the last requests still needed the cluster.
+        std.tasks.Task.cancel(move joined)
+        ended
+    }
+    if problem.len() > 0 { fail Stop { message: "The server failed ($problem)." } }
+}
+
+/// How many threads accept and parse requests. Only a single server on Linux gains from more than one:
+/// macOS gives all connections of a shared port to the same socket, and in a cluster the groups are what
+/// takes time.
+priv fn reactor_count(clustered: bool) -> u64 needs { std.tasks.Tasks, std.sys.Host } {
+    if clustered || !std.os.linux() { 1 } else { std.num.clamp(std.tasks.Tasks.width() / 2, 1, MAX_REACTORS) }
+}
+
+/// An open port on its way to the thread that serves it.
+priv linear struct Port { srv: http.BoundServer, handle: http.ServerHandle }
+
+priv fn Port.close(move p: Port) needs { std.sys.Net } {
+    let Port { srv, handle } = move p
+    srv.close()
+    handle.release()
+}
+
+/// Serves requests until `stop`, and stops the others if it cannot go on. Returns what went wrong.
+priv fn run_reactor(ports: std.sync.Channel<Port>, config: http.WorkerConfig, stop: std.sync.WaitFlag, e: Engine, access: Access) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.tasks.Tasks }
+{
+    let prompt = Prompt.new()
+    defer Prompt.close(move prompt)
+    let ended = try { serve_port(ports, config, stop, e, access, prompt)? } catch {
+        http.WorkerLimitExceeded { limit, .. } => "only $limit workers are possible"
+        std.sync.ChannelClosed => "a port is missing"
+    }
+    stop.notify_all()
+    ended
+}
+
+priv fn serve_port(ports: std.sync.Channel<Port>, config: http.WorkerConfig, stop: std.sync.WaitFlag, e: Engine, access: Access, prompt: Prompt) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { std.sync.ChannelClosed, http.WorkerLimitExceeded }
+{
+    // A pool belongs to one reactor.
+    let pool = http.WorkerPool.new(config)?
+    defer pool.release()
+    let Port { srv, handle } = ports.recv()?
+    defer handle.release()
+    provide { http.SseHub.None, WorkerHandler.Api(e, access) } {
         scope {
-            let running = fork { pool.run() }
-            let cleaning = fork { maintain_loop(e, handle, stop) }
-            let supplying = fork { e.tend_log(stop) }
-            // Without a cluster this call returns immediately.
-            let joined = fork { if cluster.servers.len() > 0 { e.run_cluster(listener) } }
+            let working = fork { pool.run() }
+            let stopping = fork {
+                let _ = stop.wait_cancel(.None)
+                handle.shutdown()
+            }
             let ended: str = provide { http.WorkerLane.FromPool(pool) } {
-                provide { Exchange.Api, http.Ticker.None, http.PipeLane.None } {
+                provide { WorkerLane.MemoryFirst(e, access, prompt), Exchange.Api, http.Ticker.None, http.PipeLane.None } {
                     try {
-                        srv.run_on_signals(signals)?
+                        srv.run()?
                         ""
                     } catch {
                         std.sys.IoError { kind, .. } => "$kind"
@@ -118,15 +205,11 @@ priv fn serve(args: Cli, e: Engine, cluster: Cluster, key: str) needs { std.sys.
             }
             stop.notify_all()
             pool.close()
-            running.join_ok()
-            cleaning.join_ok()
-            supplying.join_ok()
-            // Only now: the last requests still needed the cluster.
-            std.tasks.Task.cancel(move joined)
+            working.join_ok()
+            stopping.join_ok()
             ended
         }
     }
-    if problem.len() > 0 { fail Stop { message: "The server failed ($problem)." } }
 }
 
 /// `bbank backup FILE` and `bbank restore FILE`.

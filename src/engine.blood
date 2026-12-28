@@ -27,6 +27,8 @@ priv const GROUPS_MS: u64 = 250
 /// Partial groups in one reply. With many partitions, all of them together may need [[SORT_BYTES]].
 priv const MIN_GROUPS_BYTES: u64 = 1_048_576
 priv const MAX_GROUPS_BYTES: u64 = 8_388_608
+priv const MISSES_IN_A_ROW: u64 = 8
+priv const RETRY_EVERY: u64 = 64
 priv const NO_LEADER: u64 = 0xffff_ffff_ffff_ffff
 
 /// How long a request waits for the leader before it gives up.
@@ -71,6 +73,8 @@ pub struct Lane {
     /// Where cleaning up after a split continues. `.None` means there is nothing to do.
     trim: std.sync.Mutex<Option<Vec<u8>>>
     incoming: std.sync.Mutex<Incoming>
+    /// Reads in a row that memory could not answer, see [[Engine.get_at_once]].
+    misses: std.sync.Atomic<u64>
 }
 
 priv struct Inbound { from: u64, ticket: Ticket, request: Request }
@@ -170,7 +174,7 @@ priv fn current_state(dir: str, partition: u64, ledger: Ledger) -> u64 needs { s
 
 priv fn close_lanes(move lanes: Vec<Lane>) needs { std.sys.Fs } {
     Vec.drain_with<Lane>(move lanes) { move lane =>
-        let Lane { part, queue, solo, events, leader: _, term: _, active: _, wanted: _, trim, incoming } = move lane
+        let Lane { part, queue, solo, events, leader: _, term: _, active: _, wanted: _, trim, incoming, misses: _ } = move lane
         let _ = std.sync.Mutex.into_inner<Option<Vec<u8>>>(move trim)
         let _ = std.sync.Mutex.into_inner<Queue>(move queue)
         let _ = std.sync.Mutex.into_inner<Solo>(move solo)
@@ -228,6 +232,7 @@ pub fn Engine.open(dir: str, options: EngineOptions = EngineOptions {}) -> Engin
             wanted: std.sync.Atomic.new<bool>(has_log)
             trim: std.sync.Mutex.new<Option<Vec<u8>>>(.None)
             incoming: std.sync.Mutex.new<Incoming>(Incoming.none())
+            misses: std.sync.Atomic.new<u64>(0)
         })
     }
     let e = Engine {
@@ -489,6 +494,17 @@ pub fn Lane.want(lane: Lane) { lane.wanted.store(true, .Release) }
 pub fn Lane.take_wanted(lane: Lane) -> bool { lane.wanted.swap(false, .AcqRel) }
 priv fn Lane.term_now(lane: Lane) -> u64 { lane.term.load(.Relaxed) }
 pub fn Lane.set_term(lane: Lane, term: u64) { lane.term.store(term, .Relaxed) }
+
+/// Trying to read from memory in vain is not free. Where most data is on disk, only try now and then.
+priv fn Lane.worth_trying(lane: Lane) -> bool {
+    let misses = lane.misses.load(.Relaxed)
+    if misses < MISSES_IN_A_ROW || misses % RETRY_EVERY == 0 { return true }
+    let _ = lane.misses.fetch_add(1, .Relaxed)
+    false
+}
+priv fn Lane.tried(lane: Lane, found: bool) {
+    if !found { let _ = lane.misses.fetch_add(1, .Relaxed) } else if lane.misses.load(.Relaxed) > 0 { lane.misses.store(0, .Relaxed) }
+}
 
 /// Takes a request to the leader of the partition and waits for the reply.
 priv fn Engine.route(e: Engine, partition: u64, q: Request) -> Reply needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
@@ -771,6 +787,23 @@ pub fn Engine.get(e: Engine, collection: str, pk: str, id: str, f: Freshness = .
             .Ok(_) => fail no_document()
         }
     }
+}
+
+/// Like [[Engine.get]] on a single server, but `.None` instead of waiting for the disk or the partition.
+pub fn Engine.get_at_once(e: Engine, collection: str, pk: str, id: str) -> Option<(Stored, u64, u64)> needs { std.sys.Clock } fails { Fault } {
+    let known = e.catalog.with { mut m => match m.get_view(collection) { .Some(c) => Option<u32>.Some(c.id), .None => Option<u32>.None } }
+    let .Some(c) = known else { return .None }
+    let (at, _) = e.find(pk_hash(pk))
+    if !e.lanes[at].worth_trying() { return .None }
+    let now = wall_ms()
+    // Whatever is not in memory fails here, and a worker then reads it properly.
+    let seen = provide { std.sys.Fs.Empty } {
+        e.lanes[at].part.try_with { mut p => match (try p.get(c, pk, id, now)) { .Ok(doc) => Option<(Option<Stored>, u64)>.Some((doc, p.counter())), .Err(_) => Option<(Option<Stored>, u64)>.None } }
+    }
+    let .Some(answer) = seen else { return .None }
+    e.lanes[at].tried(answer is .Some(_))
+    let .Some((doc, counter)) = answer else { return .None }
+    .Some((doc ?? fail no_document(), at, counter))
 }
 
 /// Waits a moment and fetches the new map if data has moved to another partition. Everything else, or
