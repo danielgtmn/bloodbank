@@ -143,7 +143,7 @@ priv fn read_layout(dir: str, options: EngineOptions) -> Layout needs { std.sys.
         }
         if old {
             layout.format = FORMAT
-            std.sys.Fs.write_atomic(path, std.bytes.of_str(std.json.encode(layout)))?
+            std.sys.Fs.write_durable(path, std.bytes.of_str(std.json.encode(layout)), .Stable)?
         }
         return layout
     }
@@ -151,7 +151,7 @@ priv fn read_layout(dir: str, options: EngineOptions) -> Layout needs { std.sys.
     let n = options.partitions ?? DEFAULT_PARTITIONS
     if n == 0 || n > limit { fail OpenFault { message: "The number of partitions must be 1 to $limit." } }
     let layout = Layout { format: FORMAT, partitions: n, servers, server: options.cluster.me }
-    std.sys.Fs.write_atomic(path, std.bytes.of_str(std.json.encode(layout)))?
+    std.sys.Fs.write_durable(path, std.bytes.of_str(std.json.encode(layout)), .Stable)?
     layout
 }
 

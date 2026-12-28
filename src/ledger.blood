@@ -135,6 +135,12 @@ pub fn Ledger.open(dir: str, partitions: u64, size: u64 = SEGMENT_BYTES) -> Ledg
     }
     let fd = std.sys.Fs.open(segment_path(dir, number), .ReadWrite) catch { _ => fail kv.Error.Io }
     let length = std.sys.Fs.size(fd) ?? 0
+    // An unfinished record may still be there. The next one overwrites it, but only if it still fits into this
+    // segment. Otherwise the rest would look like damage in a finished segment next time.
+    clear_rest(fd, at, length) catch { e => {
+        std.sys.Fs.close_quiet(move fd)
+        fail e
+    } }
     let crowded = Vec.new_linear<Flag>()
     let seats = Vec.new_linear<Seat.Log>()
     for _ in 0..partitions { seats.push_linear(Seat.Log { result: std.sync.Mutex.new<Option<Option<kv.Error>>>(.None), bell: std.sync.Semaphore.new(0) }) }
@@ -145,6 +151,17 @@ pub fn Ledger.open(dir: str, partitions: u64, size: u64 = SEGMENT_BYTES) -> Ledg
         found: std.sync.Mutex.new<Vec<Vec<raft.Entry>>>(logs)
         crowded: move crowded, was_crowded: std.sync.Atomic.new<bool>(false)
     }
+}
+
+priv fn clear_rest(fd: std.os.Fd, at: u64, length: u64) needs { std.sys.Fs } fails { kv.Error } {
+    if at + RECORD_HEAD_BYTES > length { return }
+    let head = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, at, RECORD_HEAD_BYTES, mut head) catch { _ => fail kv.Error.Io }
+    if head.view_of() == Vec.filled<u8>(RECORD_HEAD_BYTES, 0).view_of() { return }
+    let done: u64 = 0
+    let zeros: Vec<u8> = Vec.filled(RECORD_HEAD_BYTES, 0)
+    while done < RECORD_HEAD_BYTES { done += std.sys.Fs.write_at(fd, at + done, zeros.view_of()[done..]) catch { _ => fail kv.Error.Io } }
+    std.sys.Fs.sync(fd, lasting_sync()) catch { _ => fail kv.Error.Io }
 }
 
 pub fn Ledger.close(move l: Ledger) needs { std.sys.Fs } {

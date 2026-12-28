@@ -190,6 +190,9 @@ documents have been overwritten. The partition pauses during that last step; up 
 - **`blood test`**: key order, index maintenance, ETags, batches, expiry, change feed, broken network messages. Random
   queries across all pages are compared with a full scan, and random groups with a second, simple implementation. Two
   partitions that get the same commands in different portions must end up byte-identical.
+- **Simulated power loss**: a simulated disk forgets whatever was not synced, or keeps parts of it, and also refuses to write
+  at random moments. Afterwards a single server must still have every confirmed change, and Raft its log and votes. Rebuilding
+  the data itself is covered for a single server, not for a whole cluster.
 - **Raft model checking**: all orders and losses of messages for small cases with three servers, about 2 million states,
   including a voter that joins, leaves or is wiped.
   The checker drives the real code, not a separate model. Larger cases are only covered by random simulation, with loss,
@@ -207,12 +210,12 @@ documents have been overwritten. The partition pauses during that last step; up 
   before it began. The last one is restored into another cluster, also with failures, and compared.
 - **`tests/e2e.py`**: the HTTP interface, backups including damaged files, and `kill -9` in the middle of writing.
 - **`tests/image.sh`**: the container image: start, restart, clean stop, backup and restore.
-- **`tests/mutants.py`**: plants 59 bugs and demands that the tests find every one.
+- **`tests/mutants.py`**: plants 67 bugs and demands that the tests find every one.
 
 GitHub runs all of this except the planted bugs for every pull request on Linux x86-64 and arm64, and without the chaos
 tests on macOS.
 
-Not tested: power loss, full or failing disks, data larger than memory, long-term operation.
+Not tested: power loss on real hardware, full or failing disks, data larger than memory, long-term operation.
 
 ## Comparison with MongoDB
 

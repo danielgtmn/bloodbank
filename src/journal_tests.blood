@@ -1,7 +1,7 @@
 namespace bloodbank
 
-test "after a restart Raft knows what it knew before" (seed: u64) {
-    provide { std.sys.MemFs } {
+test "after a power loss Raft knows what it knew before" (seed: u64) {
+    provide { std.sim.SimDisk } { provide { std.sys.SimFs } {
         let x: u64 = seed * 977 + 3
         let r = raft.Raft.new(1, 3, raft.Saved { term: 1, base: 1, base_term: 1, base_config: raft.Config { voters: 7 } })
         std.sys.Fs.make_dir_all("/log")?
@@ -38,7 +38,9 @@ test "after a restart Raft knows what it knew before" (seed: u64) {
                 r.outbox.clear()
                 j.save(l, mut r, state)?
             }
+            // A power loss instead of a proper end.
+            std.sim.Disk.crash(x)
         }
         assert r.last_index() > 20 && r.base > 0
-    }
+    } }
 }

@@ -57,6 +57,33 @@ test "an unfinished record at the end is dropped, a damaged one before it is rep
     }
 }
 
+test "an unfinished record does not matter if the next one starts a new segment" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/log")?
+        {
+            let l = Ledger.open("/log", 1, 1000)?
+            defer Ledger.close(move l)
+            for n in 1..=4 { log(l, 0, n)? }
+        }
+        let raw = std.sys.Fs.read("/log/wal-1")?
+        let at: u64 = 0
+        let last: u64 = 0
+        while record_end(raw, at, 1) is .Some(end) { last = at; at = end }
+        raw[at - 1] = raw[at - 1] ^ 1
+        std.sys.Fs.write("/log/wal-1", raw)?
+        {
+            let l = Ledger.open("/log", 1, 1000)?
+            defer Ledger.close(move l)
+            let big = raft.Entry { term: 1, data: Vec.filled(1000 - last, 7) }
+            l.write(Change.Log { partition: 0, head: Head { term: 1 }, first: 4, last: 4, entries: [encode_entry(big)] })?
+            assert segments("/log")? == ["wal-1", "wal-2"]
+        }
+        let l = Ledger.open("/log", 1, 1000)?
+        defer Ledger.close(move l)
+        assert l.take_entries(0).len() == 4
+    }
+}
+
 test "segments are used again, and a quiet partition does not lose anything" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/log")?
@@ -112,5 +139,36 @@ test "a record larger than a segment gets one of its own" {
         let l = Ledger.open("/log", 1, 2000)?
         defer Ledger.close(move l)
         assert l.take_entries(0) == [entry(1), big, entry(3)]
+    }
+}
+
+test "old records in a reused segment never count, even where they fit exactly" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/log")?
+        // All records have the same size, so the old ones begin exactly where the new ones end.
+        for n in 1..=120 {
+            let l = Ledger.open("/log", 2, 1500)?
+            defer Ledger.close(move l)
+            assert l.head(0) == (if n == 1 { Head {} } else { Head { term: 1, base: n - 2 } })
+            assert l.take_entries(0).len() == (if n == 1 { 0 } else { 1 })
+            l.write(Change.Log { partition: 0, head: Head { term: 1, base: n - 1 }, first: n, last: n, entries: [encode_entry(raft.Entry { term: 1, data: b"same" })] })?
+        }
+        assert segments("/log")? != ["wal-1"]
+    }
+}
+
+test "a vote survives although its segment is long gone" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/log")?
+        {
+            let l = Ledger.open("/log", 3, 1500)?
+            defer Ledger.close(move l)
+            l.write(Change.Log { partition: 2, head: Head { term: 9, vote: 3 }, first: 0, last: 0, entries: [] })?
+            for n in 1..=100 { log(l, 0, n, n - 1)? }
+            assert !segments("/log")?.contains("wal-1")
+        }
+        let l = Ledger.open("/log", 3, 1500)?
+        defer Ledger.close(move l)
+        assert l.head(2) == Head { term: 9, vote: 3 }
     }
 }
