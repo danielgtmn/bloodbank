@@ -78,7 +78,8 @@ collections and, in a cluster, the cluster map.
 - The index only yields candidates; the filters are checked again on the document. This is skipped only if the range in
   the index expresses all filters exactly (`Query.is_exact_on`): all of them on the same field, not inside an array, and no
   text as long as the 256 bytes the index keeps. Expiry and leftovers of a split are always checked.
-- In a cluster, a query that uses an index or sorts asks each server once for all partitions it leads.
+- In a cluster, a query that uses an index or sorts asks each server once for all partitions it leads. Along with their
+  pages, the others say whether the asking server still leads its own.
 - `=` with a partition key reads an exact range. Ranges such as `<` with a partition key also read index keys of other
   partition keys, but not their documents. `!=` and `contains` use no index.
 - If a range matches several elements of an array, only the smallest matching index key counts. A document therefore

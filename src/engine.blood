@@ -574,10 +574,10 @@ pub fn Engine.serve(e: Engine, q: Request, sender: u64) -> Reply needs { std.sys
                 .None => .NotLeader(.None)
             }
         }
-        .Scan { collection, source, room, parts } => {
+        .Scan { collection, source, room, parts, leads } => {
             for p in parts { if p.0 >= e.lanes.len_linear() { return .NotLeader(.None) } }
             match (try { Query.parse(parse_json(std.bytes.of_str(source))?, collection)? }) {
-                .Ok(query) => .Pages(e.scan(collection, query, query.plan(collection), room, parts, sender))
+                .Ok(query) => .Pages { all: e.scan(collection, query, query.plan(collection), room, parts, sender), agreed: e.agree(leads) is .Ready }
                 .Err(fault) => .Failed(fault)
             }
         }
@@ -676,11 +676,18 @@ priv fn Engine.scan(e: Engine, c: Collection, q: Query, plan: Plan, room: u64, p
         let confirmed = e.confirm([parts[i].0 for i in open])
         for k in 0..open.len() { sure[open[k]] = confirmed[k] }
     }
+    e.read_parts(c, q, plan, room, parts, sure)
+}
+
+/// The first pages of the partitions that are marked in `wanted`, from the data of this server.
+priv fn Engine.read_parts(e: Engine, c: Collection, q: Query, plan: Plan, room: u64, parts: Vec<(u64, Range, u64)>, wanted: Vec<bool>) -> Vec<Option<(Step.Page, u64)>>
+    needs { std.sys.Fs, std.sys.Clock }
+{
     let now = wall_ms()
     let out: Vec<Option<(Step.Page, u64)>> = []
     for i in 0..parts.len() {
         let (id, range, _) = parts[i]
-        out.push(if !sure[i] { .None } else {
+        out.push(if !wanted[i] { .None } else {
             match (try { e.lanes[id].part.with { mut p => (p.read(q, c, plan, plan.from, room, now, range)?, p.counter()) } }) { .Ok(got) => .Some(got), .Err(_) => .None }
         })
     }
@@ -951,20 +958,40 @@ priv fn Engine.read_early(e: Engine, c: Collection, q: Query, plan: Plan, cur: C
     }
     let early = Early {}
     if total < 2 { return early }
+    // What this server leads itself. The others say along with their pages whether it still does.
+    let own: Vec<(u64, Range, u64)> = []
+    for g in groups { if g.0 == e.cluster.me { own = g.1.clone() } }
+    if own.len() > 0 && groups.len() == 1 {
+        early.add(own, e.scan(c, q, plan, room, own, e.cluster.me))
+        return early
+    }
+    let claims = [e.lead(p.0) for p in own]
+    let leads: Vec<(u64, u64)> = []
+    for i in 0..own.len() { if claims[i] is .Some(l) { leads.push((own[i].0, l.term)) } }
     let tickets: Vec<Option<Ticket>> = []
     for g in groups {
         let ticket: Option<Ticket> = if g.0 == e.cluster.me { .None } else { e.waiters.open() }
-        if ticket is .Some(t) { e.peers.send(g.0, .Request { ticket: t, request: .Scan { collection: c.clone(), source: q.source.clone(), room, parts: g.1.clone() } }) }
+        if ticket is .Some(t) { e.peers.send(g.0, .Request { ticket: t, request: .Scan { collection: c.clone(), source: q.source.clone(), room, parts: g.1.clone(), leads: leads.clone() } }) }
         tickets.push(ticket)
     }
-    // The others are at work meanwhile.
-    for g in groups { if g.0 == e.cluster.me { early.add(g.1, e.scan(c, q, plan, room, g.1, e.cluster.me)) } }
+    // The others are at work meanwhile. Reading before they agree is fine: they only have to agree after the
+    // query began, and `claims` is from before reading.
+    let pages = e.read_parts(c, q, plan, room, own, [l is .Some(_) for l in claims])
+    let agreeing: u64 = 1 << e.cluster.me
     for i in 0..groups.len() {
         let .Some(t) = tickets[i] else { continue }
         let (to, parts) = groups[i]
         let first = parts[0].0
-        if e.waiters.wait(t, REPLY_MS, { => e.lanes[first].leader_now() != to }) is .Some(.Pages(pages)) { early.add(parts, pages) }
+        if e.waiters.wait(t, REPLY_MS, { => e.lanes[first].leader_now() != to }) is .Some(.Pages { all, agreed }) {
+            early.add(parts, all)
+            if agreed { agreeing |= 1 << to }
+        }
     }
+    for i in 0..own.len() {
+        let backed = match claims[i] { .Some(l) => l.is_backed(agreeing), .None => false }
+        if !backed { pages[i] = .None }
+    }
+    early.add(own, pages)
     early
 }
 

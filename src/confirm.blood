@@ -16,7 +16,7 @@ priv const CONFIRM_MS: u64 = 100
 pub fn Engine.vouch(e: Engine, partition: u64) -> u64 { if e.clustered() && e.hosts(partition) { e.lanes[partition].term_now() } else { 0 } }
 
 /// Set if this server leads the partition as far as it knows.
-priv fn Engine.lead(e: Engine, partition: u64) -> Option<raft.Lead> {
+pub fn Engine.lead(e: Engine, partition: u64) -> Option<raft.Lead> {
     let lead = e.lanes[partition].lead.with { mut l => l }
     if lead is .Some(l) { if l.term == e.vouch(partition) { return lead } }
     .None

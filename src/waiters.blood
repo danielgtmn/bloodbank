@@ -20,7 +20,8 @@ pub enum Reply {
     Doc { doc: Option<Stored>, counter: u64 }
     Page { page: Step.Page, counter: u64 }
     /// For [[Request.Scan]], in the same order. Whatever is missing has to be asked for on its own.
-    Pages(Vec<Option<(Step.Page, u64)>>)
+    /// `agreed` is the answer to its `leads`.
+    Pages { all: Vec<Option<(Step.Page, u64)>>, agreed: bool }
     Catalog(Vec<str>)
     /// The state for a backup is pinned on `server`. `range` is what it covers.
     Pinned { server: u64, export: u64, range: Range }

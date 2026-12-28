@@ -46,8 +46,8 @@ priv fn samples() -> Vec<Frame> fails { Fault } {
     out.push(.Request { ticket: t, request: .Run { partition: 4, command: Command.Restore([Write { collection: c.clone(), pk: "p", now: 1, changes: [Change { action: .Upsert, id: "ä", doc: .Some(prepare(parse_json(r#"{"id":"ä","pk":"p"}"#)?, c, .None)?) }] }]).encode() } })
     out.push(.Reply { ticket: t, reply: .Pinned { server: 1, export: 2, range: Range { first: 3, last: 4 } } })
     out.push(.Reply { ticket: t, reply: .Entries { entries: [([1], [2, 3])], next: .Some([4]) } })
-    out.push(.Request { ticket: t, request: .Scan { collection: c.clone(), source: "{}", room: 9, parts: [(4, Range { first: 1, last: 2 }, 3), (5, Range { first: 3, last: 4 }, 0)] } })
-    out.push(.Reply { ticket: t, reply: .Pages([.None, .Some((Step.Page { hits: [Hit { text: "{}" }], next: .Some([9]), keys_read: 1, docs_read: 2 }, 3))]) })
+    out.push(.Request { ticket: t, request: .Scan { collection: c.clone(), source: "{}", room: 9, parts: [(4, Range { first: 1, last: 2 }, 3), (5, Range { first: 3, last: 4 }, 0)], leads: [(6, 7)] } })
+    out.push(.Reply { ticket: t, reply: .Pages { all: [.None, .Some((Step.Page { hits: [Hit { text: "{}" }], next: .Some([9]), keys_read: 1, docs_read: 2 }, 3))], agreed: true } })
     out.push(.Confirm { ticket: t, leads: [(4, 9), (5, 2)] })
     out
 }
