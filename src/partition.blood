@@ -75,6 +75,10 @@ pub linear struct Part {
     /// Dropped collections. Writers that still knew them are turned away.
     priv dropped: Vec<u32>
     priv dead_bytes: u64
+    /// Up to where `kv` had moved changes into tables when [[Part.map_tables]] last looked.
+    priv mapped_to: u64
+    /// Documents written since then, as hashes of their keys. See [[Part.is_in_memory]].
+    priv fresh: Set<u64>
     priv hash_key: std.crypto.SipKey
 }
 
@@ -103,7 +107,7 @@ pub fn Part.config(durability: kv.Durability) -> kv.Config { kv.Config { durabil
 pub fn Part.open(dir: str, durability: kv.Durability, hash_key: std.crypto.SipKey) -> Part
     needs { std.sys.Fs } fails { kv.Error }
 {
-    let db = kv.KvDb.open_with(dir, Part.config(durability))?
+    let db = kv.KvDb.open_mapped(dir, Part.config(durability))?
     errdefer kv.KvDb.close_quiet(move db)
     let counter = match db.get(COUNTER_KEY)? { .Some(raw) => u64_of(raw), .None => 0 }
     let applied = match db.get(APPLIED_KEY)? {
@@ -112,7 +116,7 @@ pub fn Part.open(dir: str, durability: kv.Durability, hash_key: std.crypto.SipKe
     }
     let range = match db.get(RANGE_KEY)? { .Some(raw) => Range { first: u64_of(raw), last: u64_of(raw.view_of()[8..]) }, .None => Range {} }
     let dropped = [u32_of(entry.key.view_of()[1..]) for entry in db.scan_prefix([TAG_DROPPED])?]
-    Part { db: move db, durability, counter, applied, range, config: raft.Config {}, dropped, dead_bytes: 0, hash_key }
+    Part { db: move db, durability, counter, applied, range, config: raft.Config {}, dropped, dead_bytes: 0, mapped_to: db.stats().flushed_seq, fresh: Set.new(), hash_key }
 }
 
 pub fn Part.close(move p: Part) needs { std.sys.Fs } {
@@ -204,8 +208,9 @@ pub fn Part.execute(mut p: Part, commands: [Option<Command>], last: Option<Mark>
 
 priv fn Part.flush_group(mut p: Part, mut pending: Pending, mark: Option<Mark>, before: u64) needs { std.sys.Fs } fails { kv.Error } {
     let batch = std.mem.replace(mut pending.batch, kv.WriteBatch.new())
-    pending.docs = std.SecureMap.with_key(p.hash_key)
+    let docs = std.mem.replace(mut pending.docs, std.SecureMap.with_key(p.hash_key))
     p.write(mut batch, mark, before)?
+    if p.mapped_to != 0 { for key in docs.keys_view() { p.fresh.insert(p.hash_key.hash13(key)) } }
 }
 
 /// Writes `batch` together with counter and mark. If that fails, the counter is `before` again.
@@ -215,11 +220,37 @@ priv fn Part.write(mut p: Part, mut batch: kv.WriteBatch, mark: Option<Mark>, be
         batch.put(APPLIED_KEY, pair(m.index, m.term))
     }
     if batch.is_empty() { return }
-    p.db.write_batch_with(batch, p.durability) catch { e => {
+    p.commit(batch, p.durability) catch { e => {
         p.counter = before
         fail e
     } }
     if mark is .Some(m) { p.applied = m }
+}
+
+/// Everything that is written goes through here, because each time `kv` may first move into tables what it had
+/// in memory.
+priv fn Part.commit(mut p: Part, batch: kv.WriteBatch, durability: kv.Durability) needs { std.sys.Fs } fails { kv.Error } {
+    let wrote = try p.db.write_batch_with(batch, durability)
+    p.map_tables()
+    wrote?
+}
+
+/// Maps tables that `kv` has written since the last time. It reads those through several system calls per
+/// lookup until then, which cost more than everything else about an update.
+priv fn Part.map_tables(mut p: Part) needs { std.sys.Fs } {
+    let now = p.db.stats().flushed_seq
+    if now == p.mapped_to { return }
+    p.mapped_to = now
+    p.fresh = Set.new()
+    // What cannot be mapped is still read the slow way.
+    p.db.remap_tables() ?? ()
+}
+
+/// Whether reading this document certainly does not have to wait for the disk. A mapped table does not help
+/// there: reading a page that is not in memory stops the thread, and nobody can tell beforehand or afterwards.
+/// So only what `kv` has not moved into a table yet counts.
+pub fn Part.is_in_memory(p: Part, collection: u32, pk: str, id: str) -> bool {
+    p.mapped_to == 0 || p.fresh.contains(p.hash_key.hash13(doc_key(collection, pk, id)))
 }
 
 priv fn Part.special(mut p: Part, c: Command, mut batch: kv.WriteBatch) -> Outcome needs { std.sys.Fs } fails { Fault } {
@@ -617,7 +648,7 @@ pub fn Part.read_range(mut p: Part, range: Range, from: [u8], max_entries: u64, 
 pub fn Part.fill(mut p: Part, entries: Vec<(Vec<u8>, Vec<u8>)>) needs { std.sys.Fs } fails { kv.Error } {
     let batch = kv.WriteBatch.new()
     for e in entries { batch.put(e.0, e.1) }
-    if !batch.is_empty() { p.db.write_batch_with(batch, .Async)? }
+    if !batch.is_empty() { p.commit(batch, .Async)? }
 }
 
 /// Continues counting where another partition is.
@@ -647,7 +678,7 @@ pub fn Part.trim(mut p: Part, from: [u8]) -> Option<Vec<u8>> needs { std.sys.Fs 
         if seen >= CLEAN_STEP * 5 { next = .Some(after_key(key)) }
         next is .None
     }?
-    if !batch.is_empty() { p.db.write_batch_with(batch, .Async)? }
+    if !batch.is_empty() { p.commit(batch, .Async)? }
     p.dead_bytes += dead
     next
 }
@@ -676,7 +707,7 @@ priv fn Part.purge(mut p: Part, id: u32, mut batch: kv.WriteBatch) -> bool needs
 pub fn Part.sync(mut p: Part) needs { std.sys.Fs } fails { kv.Error } {
     let batch = kv.WriteBatch.new()
     batch.put(COUNTER_KEY, u64_bytes(p.counter))
-    p.db.write_batch_with(batch, .Stable)?
+    p.commit(batch, .Stable)?
 }
 
 /// Pins the current state so it can be copied at leisure. [[Part.unpin]] follows afterwards.
@@ -771,5 +802,8 @@ pub fn Part.reclaim(mut p: Part, min_dead: u64) -> u64 needs { std.sys.Fs } fail
     // Only after compaction does the storage notice that nobody needs the old values any more.
     p.db.compact()?
     p.dead_bytes = 0
-    p.db.blob_gc(30)?
+    let freed = p.db.blob_gc(30)?
+    p.mapped_to = 0
+    p.map_tables()
+    freed
 }

@@ -451,5 +451,12 @@ test "the reactor only answers from memory and never waits for a partition" {
         let _ = e.lanes[0].part.with { mut p => p.reclaim(0)? }
         assert e.get_at_once("customers", "x", "1")? is .None
         assert e.get("customers", "x", "1")?.0 == doc
+        // The table is mapped into memory, but whether its pages are there, nobody knows. Newer changes surely are.
+        assert e.lanes[0].part.with { mut p => p.db.stats().flushed_seq > 0 && p.mapped_to == p.db.stats().flushed_seq }
+        let next = change(e, "customers", .Upsert, r#"{"id":"1","city":"x","n":2}"#)?
+        assert e.get_at_once("customers", "x", "1")? is .Some(found) && found.0.etag == next.etag
+        let _ = change(e, "customers", .Create, r#"{"id":"2","city":"x"}"#)?
+        e.lanes[0].part.with { mut p => { p.db.flush()?; p.sync()? } }
+        assert e.get_at_once("customers", "x", "1")? is .None && e.get_at_once("customers", "x", "2")? is .None
     }
 }

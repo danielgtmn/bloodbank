@@ -89,6 +89,8 @@ MUTANTS = [
     ("log: replaced entries come back", "ledger.blood", "if old >= first { shorten(mut logs[p], old - (first - 1)) } else if", "if", LOG),
     ("log: nothing caught up after a crash", "engine.blood", "for i in applied + 1..=last {", "for i in last + 1..=last {", LOG),
     ("log: let go before the data is stored", "engine.blood", "    e.lanes[partition].part.with { mut p => p.sync()? }\n    e.ledger", "    e.ledger", LOG),
+    ("reads: reactor waits for a mapped page", "engine.blood", "if !p.is_in_memory(c, pk, id) {", "if false {", []),
+    ("reads: flushed documents count as in memory", "partition.blood", "    p.fresh = Set.new()\n", "", []),
     ("backup: split goes unnoticed", "partition.blood", "    if !p.range.contains(first) { fail moved() }\n", "", BACKUP),
     ("backup: leftovers of a split included", "partition.blood", "if doc.is_expired(now) || !is_own(range, e.key.view_of()[5..]) { continue }", "if doc.is_expired(now) { continue }", BACKUP),
     ("backup: reads the current state", "partition.blood", "for e in p.db.scan_at(.Some(at.view_of()), .Some(end.view_of()), snap)? {", "let _ = snap.seq()\n        for e in p.db.scan(.Some(at.view_of()), .Some(end.view_of()))? {", BACKUP),

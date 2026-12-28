@@ -845,9 +845,10 @@ pub fn Engine.get_at_once(e: Engine, collection: str, pk: str, id: str) -> Optio
     let (at, _) = e.find(pk_hash(pk))
     if !e.lanes[at].worth_trying() { return .None }
     let now = wall_ms()
-    // Whatever is not in memory fails here, and a worker then reads it properly.
+    // Mapped tables can be read without the file system, hence the question. Anything else that is not in memory
+    // fails here. In both cases a worker reads it properly.
     let seen = provide { std.sys.Fs.Empty } {
-        e.lanes[at].part.try_with { mut p => match (try p.get(c, pk, id, now)) { .Ok(doc) => Option<(Option<Stored>, u64)>.Some((doc, p.counter())), .Err(_) => Option<(Option<Stored>, u64)>.None } }
+        e.lanes[at].part.try_with { mut p => if !p.is_in_memory(c, pk, id) { Option<(Option<Stored>, u64)>.None } else { match (try p.get(c, pk, id, now)) { .Ok(doc) => Option<(Option<Stored>, u64)>.Some((doc, p.counter())), .Err(_) => Option<(Option<Stored>, u64)>.None } } }
     }
     let .Some(answer) = seen else { return .None }
     e.lanes[at].tried(answer is .Some(_))
