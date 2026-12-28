@@ -7,6 +7,7 @@ import http.client
 import json
 import math
 import os
+import random
 import signal
 import socket
 import subprocess
@@ -19,10 +20,21 @@ from urllib.parse import quote
 BINARY = sys.argv[1]
 
 
+given_out = set()
+
+
 def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    """A port below the ones the system gives to outgoing connections. Those could take it before the server does."""
+    while True:
+        port = random.randrange(12000, 32000)
+        with socket.socket() as s:
+            try:
+                s.bind(("127.0.0.1", port))
+            except OSError:
+                continue
+        if port not in given_out:
+            given_out.add(port)
+            return port
 
 
 class Server:

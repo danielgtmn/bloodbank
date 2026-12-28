@@ -121,7 +121,10 @@ class Cluster:
             except (OSError, http.client.HTTPException) as e:
                 last = repr(e)
             time.sleep(0.1)
-        raise SystemExit(f"ERROR: {what} not reached after {seconds} s: {last}")
+        self.log.flush()
+        state = [p.poll() if p else "none" for p in self.running]
+        said = open(self.log.name).read()[-1500:]
+        raise SystemExit(f"ERROR: {what} not reached after {seconds} s: {last}\nservers (None means running): {state}\n{said}")
 
     def close(self):
         for p in self.running:
@@ -380,6 +383,7 @@ def growing_and_shrinking():
     alive, acked, tried = [0], {}, {}
     counts = {"written": 0, "read": 0, "scans": 0, "aggregates": 0, "feeds": 0, "unknown": 0, "refused": 0, "unclear splits": 0}
     feed = {}
+    written = threading.Event()
 
     def attempt(*args, **kw):
         try:
@@ -478,7 +482,8 @@ def growing_and_shrinking():
     def follower():
         token = None
         while not problems:
-            last_round = done.is_set()
+            # Only once nobody writes any more, an empty answer means the end.
+            last_round = written.is_set()
             status, data, _ = attempt("POST", "/collections/c/changes", {"continuation": token, "limit": 50})
             if status == 200:
                 token = data["continuation"]
@@ -493,8 +498,9 @@ def growing_and_shrinking():
                 problems.append(f"changes return {status} {data}")
 
     threads = [threading.Thread(target=writer, args=(w,)) for w in range(8)] + [threading.Thread(target=reader) for _ in range(5)]
-    threads += [threading.Thread(target=scanner, args=(o,)) for o in (False, True)] + [threading.Thread(target=follower), threading.Thread(target=counter)]
-    for t in threads:
+    threads += [threading.Thread(target=scanner, args=(o,)) for o in (False, True)] + [threading.Thread(target=counter)]
+    reading = threading.Thread(target=follower)
+    for t in threads + [reading]:
         t.start()
 
     def goal(what, *args, ok=(200, 201, 202)):
@@ -571,6 +577,8 @@ def growing_and_shrinking():
         done.set()
         for t in threads:
             t.join()
+        written.set()
+        reading.join()
     if problems:
         raise SystemExit(f"ERROR: {problems[:3]}")
     if counts["aggregates"] < 20:
@@ -744,7 +752,7 @@ if __name__ == "__main__":
             print(name, "ok", job() or "", flush=True)
         except BaseException as e:
             failed.append(name)
-            print(name, "FAILED:", repr(e), flush=True)
+            print(name, "FAILED:", e, flush=True)
 
     jobs = [("failures", failures), ("straggler", left_behind), ("sessions and majority", sessions_and_minority), ("many servers", many_servers), ("growing and shrinking", growing_and_shrinking), ("backups", backups)]
     if len(sys.argv) > 3:
