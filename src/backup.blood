@@ -8,12 +8,17 @@ namespace bloodbank
 pub const BACKUP_TYPE: str = "application/x-ndjson"
 priv const BACKUP_VERSION: u64 = 1
 priv const BLOCK_BYTES: u64 = 2_097_152
+/// Until the disk has taken it, everything written counts as memory of a container. Without a sync in between,
+/// saving 2 GB in a container with 256 MB ended with the program being killed.
+priv const SYNC_BYTES: u64 = 33_554_432
 priv const BLOCK_LINES: u64 = 5000
 /// Restoring sends this many blocks at the same time.
 priv const BLOCKS_AT_ONCE: u64 = 4
 /// How often a request is repeated, for example while a cluster elects a new leader.
 priv const TRIES: u64 = 40
 priv const TRY_EVERY_MS: i64 = 500
+/// After this long, no further attempt. Without a majority, every single one takes eight seconds.
+priv const GIVE_UP_MS: u64 = 60_000
 priv const MAX_REPLY_BYTES: u64 = 33_554_432
 
 /// Response to the start of a backup.
@@ -77,10 +82,11 @@ priv fn Refused.is_temporary(r: Refused) -> bool { r.status == 0 || r.status == 
 priv fn Remote.post(r: Remote, path: str, kind: str, body: [u8]) -> (http.ClientResponse, u64) needs { http.Client, std.sys.Clock } fails { Refused } {
     let q = r.request(path, kind, body)?
     let tried: u64 = 1
+    let end = now_ms() + GIVE_UP_MS
     loop {
         match (try accept(try http.Client.execute(q))) {
             .Ok(got) => return (got.clone(), tried)
-            .Err(why) => if !why.is_temporary() || tried == TRIES { fail Refused { status: why.status, code: why.code.clone(), message: why.message.clone() } }
+            .Err(why) => if !why.is_temporary() || tried == TRIES || now_ms() > end { fail Refused { status: why.status, code: why.code.clone(), message: why.message.clone() } }
         }
         tried += 1
         std.sys.Clock.sleep(std.time.millis(TRY_EVERY_MS))
@@ -101,7 +107,9 @@ priv fn Output.add(mut o: Output, fd: std.os.Fd, bytes: [u8]) needs { std.sys.Fs
         let n = std.sys.Fs.write_at(fd, o.at + done, bytes[done..]) catch { e => fail file_fault("write", o.path, e) }
         done += n
     }
+    let before = o.at / SYNC_BYTES
     o.at += done
+    if o.at / SYNC_BYTES > before { std.sys.Fs.sync(fd, .Ordered) catch { e => fail file_fault("write", o.path, e) } }
     o.crc = std.hash.crc32c_from(o.crc, bytes)
 }
 

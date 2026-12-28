@@ -1,0 +1,70 @@
+/// What has to be asked of the operating system directly.
+namespace bloodbank
+
+pub extern service System {
+    @target(os: "linux") fn mallopt(option: i32, value: i32) -> i32 = "mallopt"
+    @target(os: "linux", os: "macos") fn getrlimit(what: i32, mut limit: Limit) -> i32 = "getrlimit"
+    @target(os: "linux", os: "macos") fn setrlimit(what: i32, limit: Limit) -> i32 = "setrlimit"
+    @target(os: "linux", os: "macos") fn write(fd: i32, text: [u8]) -> i64 = "write"
+    @target(os: "linux", os: "macos") fn signal(what: i32, handler: u64) -> u64 = "signal"
+    @c_symbol("bloodbank_on_bus_error") fn on_bus_error() -> std.ffi.CFn<fn(i32)>
+}
+
+/// The limit in force and the highest one the program may ask for.
+@repr(C) @derive(Copy)
+pub struct Limit { now: u64, most: u64 }
+
+priv const RLIMIT_NOFILE: i32 = if std.os.linux() { 7 } else { 8 }
+priv const MANY_FILES: u64 = 1_048_576
+/// macOS says "unlimited" but refuses more than this.
+priv const MAC_FILES: u64 = 10_240
+
+/// Every data file stays open, so the number of files grows with the data. Many systems allow only 256 or 1024
+/// until a program asks for more, and that was the end after a few gigabytes.
+pub fn allow_many_files() needs { System } {
+    let limit = Limit { now: 0, most: 0 }
+    if System.getrlimit(RLIMIT_NOFILE, mut limit) != 0 { return }
+    for n in [std.num.min(limit.most, MANY_FILES), std.num.min(limit.most, MAC_FILES)] {
+        if n <= limit.now || System.setrlimit(RLIMIT_NOFILE, Limit { now: n, most: limit.most }) == 0 { return }
+    }
+}
+
+priv const SIGBUS: i32 = if std.os.linux() { 7 } else { 10 }
+/// Tables are mapped into memory. If the disk does not deliver a page, there is no error to handle, only this
+/// signal, and the process ends. Whoever starts it again over and over should at least find out why.
+@c_fn("bloodbank_on_bus_error", signal_safe: true)
+priv fn on_bus_error(_signal: i32) needs { System } {
+    let _ = System.write(2, b"bloodbank: The disk does not deliver a part of the data. It may be damaged, or a file has been cut off. The server is stopping.\n")
+    // Back to normal: the same access fails again right away, and that ends the process.
+    let _ = System.signal(SIGBUS, 0)
+}
+
+pub fn explain_bus_errors() needs { System } { let _ = System.signal(SIGBUS, std.ffi.CFn.raw(System.on_bus_error())) }
+
+// The allocator of the C library on Linux
+
+/// Blocks from this size on go back to the system as soon as they are free.
+priv const LARGE_BLOCK: i32 = 262_144
+/// One pool for this much memory. Whatever a thread needs for a moment stays in its pool for a while, which is
+/// about 24 MB for a page of 8 MB. With 512 MB of memory, eight pools were too many.
+priv const POOL_BYTES: u64 = 268_435_456
+priv const MAX_POOLS: u64 = 64
+
+// From malloc.h of glibc.
+priv const M_TRIM_THRESHOLD: i32 = -1
+priv const M_MMAP_THRESHOLD: i32 = -3
+priv const M_ARENA_MAX: i32 = -8
+
+/// By default, every worker thread gets a pool of its own and keeps the most it ever needed. With large
+/// requests that was over 1 GB for nothing. Has to run before other threads start.
+pub fn limit_allocator(memory: u64) needs { System } {
+    if std.os.linux() {
+        // The runtime of Blood sets the threshold to 32 MB, once, when it needs its first large block. Its
+        // turn has to be over, otherwise it would replace the values from here.
+        let first = std.bytes.Bytes.with_capacity(LARGE_BLOCK.to_u64())
+        first.push_byte(1)
+        let _ = System.mallopt(M_MMAP_THRESHOLD, LARGE_BLOCK)
+        let _ = System.mallopt(M_TRIM_THRESHOLD, LARGE_BLOCK)
+        let _ = System.mallopt(M_ARENA_MAX, std.num.clamp(memory / POOL_BYTES, 2, MAX_POOLS).to_i32())
+    }
+}

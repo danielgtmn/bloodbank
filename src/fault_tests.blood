@@ -1,0 +1,174 @@
+/// Lets every single access to the disk fail once. Whatever a client was told has to be true afterwards.
+namespace bloodbank
+
+priv fn write_of(c: Collection, id: str, n: u64) -> Option<Command> fails { Fault } {
+    // Some are large enough for a file of their own.
+    let doc = prepare(parse_json("{\"id\":\"$id\",\"pk\":\"p\",\"n\":$n,\"fill\":\"${std.text.repeat("x", n % 3 * 700)}\"}")?, c, .None)?
+    .Some(.Write(Write { collection: c.clone(), pk: "p", now: 0, changes: [Change { action: .Upsert, id: id.clone(), doc: .Some(doc) }] }))
+}
+
+priv fn stored_number(mut p: Part, id: str) -> u64 needs { std.sys.Fs } fails { Fault } {
+    let .Some(d) = p.get(1, "p", id, 0)? else { return 0 }
+    let v = std.json.Value.parse(d.text) ?? std.json.Value.Null
+    match v.get_view("n") { .Some(n) => n.as_u64() ?? 0, .None => 0 }
+}
+
+priv fn some_collection() -> Collection fails { Fault } { Collection.new(1, CollectionInfo { name: "c", partition_key: "pk" })? }
+
+priv const DOCS: u64 = 6
+
+/// Only writing. Tables are mapped into memory, and a page the disk does not deliver ends the process.
+priv fn failing(at: u64) -> std.sim.SimFsFaults { std.sim.SimFsFaults { eio_at: at, space: 0 } }
+priv fn healthy() -> std.sim.SimFsFaults { failing(0) }
+
+/// Leaves a partition with data in files, not only in the log.
+priv fn prepared(c: Collection) -> Part needs { std.sys.Fs } fails { kv.Error, Fault } {
+    let p = Part.open("/p", .Stable, std.crypto.SipKey.from_bytes([7u8; 16]))?
+    errdefer Part.close(move p)
+    for i in 0..DOCS { let _ = p.execute([write_of(c, "$i", i + 1)?], .None)? }
+    p.dead_bytes = 1
+    let _ = p.reclaim(1)?
+    p
+}
+
+/// Writes in groups with other commands in between while access number `at` fails. Returns whether all of
+/// it worked.
+priv fn survives(at: u64) -> bool needs { std.sys.Fs, std.sim.Disk } fails { kv.Error, Fault } {
+    let c = some_collection()?
+    let before: Vec<u64> = []
+    let after: Vec<u64> = []
+    let clean = true
+    {
+        let p = prepared(c)?
+        defer Part.close(move p)
+        for i in 0..DOCS { before.push(stored_number(mut p, "$i")?) }
+        after = before.clone()
+        std.sim.Disk.faults(failing(at))
+        for round in 1..4 {
+            let commands: Vec<Option<Command>> = []
+            // A command in the middle is written on its own.
+            for i in 0..DOCS {
+                commands.push(write_of(c, "$i", round * 100 + i)?)
+                if i == 2 { commands.push(.Some(.Purge { id: (50 + round).to_u32() })) }
+            }
+            let results = p.execute_alone(commands)
+            assert results.len() == commands.len()
+            for i in 0..DOCS {
+                match results[if i > 2 { i + 1 } else { i }] {
+                    .Ok(_) => {
+                        before[i] = round * 100 + i
+                        after[i] = before[i]
+                    }
+                    .Err(f) => {
+                        clean = false
+                        // Only this answer leaves it open.
+                        if f.status == 504 { after[i] = round * 100 + i } else { assert f.status == 500 || f.status == 503 }
+                    }
+                }
+            }
+            if results[3] is .Err(_) { clean = false }
+        }
+        std.sim.Disk.faults(healthy())
+    }
+    std.sim.Disk.crash(at)
+    let q = Part.open("/p", .Stable, std.crypto.SipKey.from_bytes([7u8; 16]))?
+    defer Part.close(move q)
+    for i in 0..DOCS {
+        let n = stored_number(mut q, "$i")?
+        assert n == before[i] || n == after[i]
+    }
+    clean
+}
+
+test "whatever access to the disk fails, answers stay true" {
+    let failed: u64 = 0
+    for at in 1..200 { if !provide { std.sim.SimDisk, std.sys.SimFs } { survives(at)? } { failed += 1 } }
+    assert failed > 5
+}
+
+/// Runs the same commands as every other member of a group. Either with the same results or not at all.
+priv fn agrees(at: u64) -> bool needs { std.sys.Fs, std.sim.Disk } fails { kv.Error, Fault } {
+    let c = some_collection()?
+    let p = prepared(c)?
+    defer Part.close(move p)
+    let commands = [write_of(c, "$i", 100 + i)? for i in 0..DOCS]
+    std.sim.Disk.faults(failing(at))
+    let got = try p.execute(commands, .Some(Mark { index: DOCS, term: 1 }))
+    std.sim.Disk.faults(healthy())
+    match got {
+        .Ok(results) => {
+            for r in results { assert r is .Ok(_) }
+            true
+        }
+        .Err(_) => {
+            // Not applied, so the server can start over from the log.
+            assert p.applied() == Mark {}
+            false
+        }
+    }
+}
+
+test "a server that cannot read its disk does not reject what the others accept" {
+    let failed: u64 = 0
+    for at in 1..200 { if !provide { std.sim.SimDisk, std.sys.SimFs } { agrees(at)? } { failed += 1 } }
+    assert failed > 0
+}
+
+test "neither does a server with a damaged table" {
+    let noticed: u64 = 0
+    provide { std.sys.MemFs } {
+        let c = some_collection()?
+        Part.close(prepared(c)?)
+        let names = [f.name.clone() for f in std.sys.Fs.list("/p")? if f.name.ends_with(".sst") || f.name.ends_with(".b2b")]
+        assert names.len() > 1
+        for name in names {
+            let good = std.sys.Fs.read("/p/$name")?
+            for at in 0..good.len() / 50 {
+                let bad = good.clone()
+                bad[at * 50] = bad[at * 50] ^ 0x5a
+                std.sys.Fs.write("/p/$name", bad)?
+                // Often noticed right when opening.
+                if move (try Part.open("/p", .Stable, std.crypto.SipKey.from_bytes([7u8; 16]))) is .Ok(p) {
+                    defer Part.close(move p)
+                    let commands = [write_of(c, "$i", 100 + i)? for i in 0..DOCS]
+                    match (try p.execute(commands, .Some(Mark { index: DOCS, term: 1 }))) {
+                        .Ok(results) => for r in results { assert r is .Ok(_) }
+                        .Err(_) => {
+                            assert p.applied() == Mark {}
+                            noticed += 1
+                        }
+                    }
+                }
+                // What was written may be in the log of `kv` now.
+                std.sys.Fs.remove_tree("/p")?
+                Part.close(prepared(c)?)
+            }
+        }
+    }
+    assert noticed > 3
+}
+
+test "only an answer that is certain says that nothing has happened" {
+    // The change is in the log, but could be neither confirmed nor taken out again.
+    assert storage_fault(.CommitUnknown).status == 504
+    for e in [kv.Error.Io, .Poisoned] { assert storage_fault(e).message.ends_with("This request changed nothing.") || storage_fault(e).message.ends_with("Nothing has happened.") }
+}
+
+test "a restart does not forget how much there is to clean up" {
+    provide { std.sys.MemFs } {
+        let c = some_collection()?
+        let open = "/p"
+        for restart in 0..4 {
+            let p = Part.open(open, .Async, std.crypto.SipKey.from_bytes([7u8; 16]))?
+            defer Part.close(move p)
+            // Every round replaces 5 MB, which alone would never be enough.
+            let commands: Vec<Option<Command>> = []
+            for i in 0..5 {
+                let doc = prepare(parse_json("{\"id\":\"$i\",\"pk\":\"p\",\"n\":$restart,\"fill\":\"${std.text.repeat("x", 1_000_000)}\"}")?, c, .None)?
+                commands.push(.Some(.Write(Write { collection: c.clone(), pk: "p", now: 0, changes: [Change { action: .Upsert, id: "$i", doc: .Some(doc) }] })))
+            }
+            let _ = p.execute(commands, .None)?
+            assert p.reclaim(12_000_000)? == (restart == 3)
+        }
+    }
+}

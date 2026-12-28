@@ -204,3 +204,40 @@ test "a server that is behind votes for somebody who was added since" {
     led.receive(vote)
     assert led.term == 2 && led.outbox.is_empty()
 }
+
+test "whoever needs all the data gets no entries it would only refuse" {
+    let r = Raft.new(0, 3, blank(7))
+    r.campaign()
+    r.receive(Message { from: 1, to: 0, term: r.term, body: .VoteReply { granted: true } })
+    assert r.propose([b"a", b"b", b"c"]) is .Some(_)
+    let last = r.last_index()
+    r.receive(Message { from: 1, to: 0, term: r.term, body: .AppendReply { ok: true, index: last, prev: 0, read: 0, stay: 0 } })
+    r.compact(last - 1)
+    // Server 2 has nothing beyond entry 1, and that is no longer in the log.
+    r.receive(Message { from: 2, to: 0, term: r.term, body: .AppendReply { ok: false, index: 1, prev: last, read: 0, stay: 0 } })
+    if !r.needs_snapshot[2] { r.receive(Message { from: 2, to: 0, term: r.term, body: .AppendReply { ok: false, index: 1, prev: r.base, read: 0, stay: 0 } }) }
+    assert r.needs_snapshot[2] && r.base == last - 1
+    r.outbox.clear()
+    r.heartbeat()
+    let _ = r.read()
+    let sent: u64 = 0
+    for m in r.outbox { if m.to == 2 { if m.body is .Append { entries, .. } { assert entries.is_empty(); sent += 1 } } }
+    assert sent == 2
+    // As soon as it has the data, it gets the rest.
+    r.receive(Message { from: 2, to: 0, term: r.term, body: .AppendReply { ok: true, index: r.base, prev: r.base, read: 0, stay: 0 } })
+    assert r.outbox.len() > 0
+    if r.outbox[r.outbox.len() - 1].body is .Append { entries, .. } { assert entries.len() == 1 } else { assert false }
+}
+
+test "signs of life say what a heartbeat says, and only a leader gives them" {
+    let r = Raft.new(0, 3, blank(7))
+    assert r.signs_of_life().is_empty()
+    r.campaign()
+    assert r.signs_of_life().is_empty()
+    r.receive(Message { from: 1, to: 0, term: r.term, body: .VoteReply { granted: true } })
+    for i in 1..3 { r.receive(Message { from: i, to: 0, term: r.term, body: .AppendReply { ok: true, index: r.last_index(), prev: 1, read: 0, stay: 0 } }) }
+    let signs = r.signs_of_life()
+    r.outbox.clear()
+    r.heartbeat()
+    assert signs.len() == 2 && signs == r.outbox
+}

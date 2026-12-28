@@ -1,0 +1,44 @@
+namespace bloodbank
+
+test "the limit of a container counts, and without any hint there is a sensible value" {
+    provide { std.sys.MemFs } {
+        assert memory_limit() == PLENTY
+        std.sys.Fs.make_dir_all("/proc")?
+        std.sys.Fs.write("/proc/meminfo", b"MemTotal:       16483396 kB\nMemFree:         1 kB\n")?
+        assert memory_limit() == 16_483_396 * 1024
+        std.sys.Fs.make_dir_all("/sys/fs/cgroup")?
+        std.sys.Fs.write("/sys/fs/cgroup/memory.max", b"max\n")?
+        assert memory_limit() == 16_483_396 * 1024
+        std.sys.Fs.write("/sys/fs/cgroup/memory.max", b"536870912\n")?
+        assert memory_limit() == 536_870_912
+    }
+}
+
+test "more partitions do not need more memory" {
+    let small: u64 = 536_870_912
+    for n in [1u64, 4, 16] {
+        assert buffer_share(small, n) * n <= small / 8
+        assert log_share(small, n) * n <= small / 8
+    }
+    // With plenty of memory, everything is as large as `kv` recommends.
+    assert buffer_share(PLENTY, 16) == kv.DEFAULT_MEMTABLE_BYTES && page_share(PLENTY) == PAGE_BYTES
+    assert page_share(small) * 64 <= small / 4
+}
+
+test "large requests get memory only as long as there is some, small ones always" {
+    let a = Allowance.new(536_870_912)
+    let taken: Vec<Reserved> = []
+    // 64 MB for bodies, and a batch needs eight times its size to work with.
+    let one = a.for_body(7_000_000)
+    let two = a.for_body(7_000_000)
+    assert one is .Some(_) && two is .Some(_)
+    for _ in 0..1000 { assert a.for_body(2000) is .Some(_) && a.for_page(100, true) is .Some(_) }
+    if one is .Some(r) { a.give_back(r) }
+    if two is .Some(r) { a.give_back(r) }
+    for _ in 0..2 { if a.for_page(1000, true) is .Some(r) { taken.push(r) } }
+    assert taken.len() == 2
+    for r in taken { a.give_back(r) }
+    // Everything is back, and even the smallest server takes the largest request.
+    assert a.for_body(8_388_608) is .Some(_)
+    assert Allowance.new(1).for_body(8_388_608) is .Some(_)
+}

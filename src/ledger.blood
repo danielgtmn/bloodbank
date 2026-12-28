@@ -17,6 +17,7 @@ priv const CROWDED_SEGMENTS: u64 = 4
 /// Partitions with fewer entries than this are asked as soon as their entries are old. For them it is cheap, and
 /// one that hardly ever changes would otherwise hold on to a segment until all others have to let go as well.
 priv const QUIET_ENTRIES: u64 = 1024
+priv const STARVED_CHANGES: u64 = 50
 
 /// What a partition has to remember besides its entries.
 @derive(Copy, Eq, Show)
@@ -66,6 +67,9 @@ priv linear struct LogFile {
     /// All segments on disk, oldest first.
     segments: Vec<u64>
     has_spare: bool
+    /// How many more changes to refuse before trying to create a segment again. Every attempt on a full disk
+    /// first fills it completely.
+    starved: u64
     tracks: Vec<Track>
     /// After a failed write nobody knows what is on disk.
     failed: bool
@@ -122,6 +126,8 @@ pub fn Ledger.open(dir: str, partitions: u64, size: u64 = SEGMENT_BYTES) -> Ledg
     let has_spare = false
     for f in (std.sys.Fs.list(dir) catch { _ => fail kv.Error.Io }) {
         if f.name == "spare" { has_spare = true }
+        // A crash interrupted [[Ledger.prepare]].
+        if f.name == "next" { std.sys.Fs.remove("$dir/next") ?? () }
         if f.name.starts_with("wal-") { 
             let n: Option<u64> = try std.num.parse_u64(f.name[4..])
             if n is .Some(number) { numbers.push(number) }
@@ -155,7 +161,7 @@ pub fn Ledger.open(dir: str, partitions: u64, size: u64 = SEGMENT_BYTES) -> Ledg
     for _ in 0..partitions { seats.push_linear(Seat.Log { result: std.sync.Mutex.new<Option<Option<kv.Error>>>(.None), bell: std.sync.Semaphore.new(0) }) }
     for _ in 0..partitions { crowded.push_linear(Flag { on: std.sync.Atomic.new<bool>(false) }) }
     Ledger {
-        file: std.sync.Mutex.new<LogFile>(LogFile { dir: dir.clone(), size, sync: lasting_sync(), fd: move fd, number, length, at, segments: numbers, has_spare, tracks, failed: false })
+        file: std.sync.Mutex.new<LogFile>(LogFile { dir: dir.clone(), size, sync: lasting_sync(), fd: move fd, number, length, at, segments: numbers, has_spare, starved: 0, tracks, failed: false })
         queue: std.sync.Mutex.new<Waiting>(Waiting {}), seats: move seats
         found: std.sync.Mutex.new<Vec<Vec<raft.Entry>>>(logs)
         crowded: move crowded, was_crowded: std.sync.Atomic.new<bool>(false), need: std.sync.Atomic.new<u64>(0)
@@ -403,8 +409,13 @@ priv fn LogFile.start_segment(mut f: LogFile, room: u64) needs { std.sys.Fs } fa
         std.sys.Fs.rename(spare_path(f.dir), path) catch { _ => fail kv.Error.Io }
         f.has_spare = false
     } else {
+        if f.starved > 0 {
+            f.starved -= 1
+            fail kv.Error.Exhausted
+        }
         create_full(path, std.num.max(f.size, need), { _ => true }) catch { _ => {
             std.sys.Fs.remove(path) ?? ()
+            f.starved = STARVED_CHANGES
             fail kv.Error.Exhausted
         } }
     }
@@ -437,6 +448,7 @@ pub fn Ledger.prepare(l: Ledger, pause: () -> bool) needs { std.sys.Fs } fails {
         fail e
     }
     l.file.with { mut f =>
+        f.starved = 0
         // A used segment may have taken the place in the meantime.
         if f.has_spare { std.sys.Fs.remove(path) ?? () } else {
             std.sys.Fs.rename(path, spare_path(dir)) catch { _ => fail kv.Error.Io }

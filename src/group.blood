@@ -4,13 +4,18 @@
 namespace bloodbank
 
 priv const TICK_MS: u64 = 50
+/// The thread of a leader may be busy with its disk for this long before the others look for a new one. They
+/// would hardly do better: their disks are usually just as busy.
+priv const BUSY_MS: u64 = 10_000
+priv const PULSE_MS: u64 = 100
 priv const EVENTS_PER_TURN: u64 = 1024
 priv const APPLY_PER_TURN: u64 = 512
-/// From this many entries or bytes on, the data is synced just to compact the log. Usually that is not necessary,
+/// From this many entries on, or from [[log_share]], the data is synced just to compact the log. Usually that is not necessary,
 /// because the data moves into tables before.
 priv const LOG_ENTRIES: u64 = 24_576
-pub const LOG_BYTES: u64 = 67_108_864
-/// This many entries are kept for servers that are slightly behind.
+/// Entries from other servers that wait for a slow disk. Beyond that they are dropped and come again.
+priv const WAITING_BYTES: u64 = 33_554_432
+/// This many entries are kept for servers that are slightly behind, but at most half of the bytes.
 priv const LOG_KEEP: u64 = 2048
 /// How often a leader compares its members with the cluster map.
 priv const STEER_TICKS: u64 = 4
@@ -22,6 +27,12 @@ priv const EAGER_CAMPAIGNS: u64 = 10
 priv const BUILDERS: u64 = 4
 /// After this many attempts to let somebody else lead, a leader that does not belong here just leaves.
 priv const MAX_HAND_OVERS: u64 = 10
+/// After a failed transfer, the next one waits this long at first, and longer after every further failure.
+priv const SHIP_PAUSE_TICKS: u64 = 20
+priv const SHIP_PAUSE_MAX_TICKS: u64 = 600
+/// The same for copying the other half of a split.
+priv const BUILD_PAUSE_TICKS: u64 = 100
+priv const BUILD_PAUSE_MAX_TICKS: u64 = 1200
 priv const CHUNK_ENTRIES: u64 = 5000
 priv const CHUNK_BYTES: u64 = 2_097_152
 
@@ -37,7 +48,7 @@ pub enum Event {
     /// Transferred data is complete in `state`.
     Installed { state: u64, mark: Mark, config: raft.Config, ticket: Ticket }
     /// The transfer to this member is over, successful or not.
-    Shipped { member: u64 }
+    Shipped { member: u64, complete: bool }
     /// The partition can be used again, see [[Engine.tend_memory]] and [[Engine.run_builder]].
     Stored
     /// This server should try to lead without waiting for a timeout.
@@ -88,6 +99,9 @@ priv struct Desk {
     /// By the entry that must have been applied.
     confirmed: Vec<Readers> = []
     shipping: Vec<bool>
+    /// By member, for transfers that failed: how many ticks to wait, and until when.
+    ship_pause: Vec<u64>
+    ship_after: Vec<u64>
     ticks: u64 = 0
     unwanted: u64 = 0
     /// No further request to change the map before this check.
@@ -98,8 +112,15 @@ priv struct Desk {
     hand_overs: u64 = 0
     /// So many more times this server campaigns without waiting for a timeout.
     eager: u64 = 0
+    /// Set while there is no room for the other half of a split: how many ticks to wait, and until when. Whatever
+    /// follows in the log builds on the split, so nothing is applied until then.
+    build_pause: u64 = 0
+    build_after: u64 = 0
+    /// When to offer the lead to the next server, which may have room.
+    offer_after: u64 = 0
     /// The last entry was a split, and the map has to know.
     was_split: bool = false
+    /// The size of all entries that are applied and still in the log.
     applied_bytes: u64 = 0
     /// See [[Part.stored]].
     stored: u64 = 0
@@ -118,12 +139,14 @@ priv fn Engine.answer_all(e: Engine, mut tickets: Vec<Ticket>, reply: Reply) {
 /// have forgotten whatever it would still confirm after that.
 pub fn Engine.run_group(e: Engine, partition: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } {
     try { e.drive(partition)? } catch {
-        err => e.fail_stop("Partition $partition can no longer be stored ($err).")
+        err => e.fail_stop("The data of partition $partition can no longer be stored or read. The disk may be full or damaged, or too many files are open ($err).")
     }
+    e.lanes[partition].pulse.with { mut p => p = Pulse {} }
     // Whoever still waits gets an answer that is certainly true: nothing was proposed.
     let left: Vec<Event> = []
     let _ = e.lanes[partition].events.drain(mut left)
     for ev in left {
+        if ev is .Peer(m) { e.waiting.sub(m.size()) }
         if ev is .Propose { by, .. } { e.tell(by, .NotLeader(.None)) }
         if ev is .Barrier { ticket } { e.waiters.answer(ticket, .NotLeader(.None)) }
     }
@@ -137,7 +160,10 @@ priv fn roll() -> u64 needs { std.sys.Random } { u64_of(std.sys.Random.bytes(8) 
 priv fn Engine.drive(e: Engine, partition: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } fails { kv.Error } {
     let (journal, saved) = Journal.open(e.ledger, partition)
     let r = raft.Raft.new(e.cluster.me, MAX_SERVERS, saved)
-    let d = Desk { partition, shipping: Vec.filled(MAX_SERVERS, false) }
+    let d = Desk { partition, shipping: Vec.filled(MAX_SERVERS, false), ship_pause: Vec.filled(MAX_SERVERS, 0), ship_after: Vec.filled(MAX_SERVERS, 0) }
+    // Entries that were applied before the restart. The others are added when they are.
+    let applied = e.lanes[partition].part.with { mut p => p.applied().index }
+    for i in r.base + 1..=std.num.min(applied, r.last_index()) { d.applied_bytes += r.entry(i).data.len() }
     let pace = raft.Pace.new(roll())
     let tick_at = now_ms() + TICK_MS
     let events: Vec<Event> = []
@@ -161,10 +187,13 @@ priv fn Engine.drive(e: Engine, partition: u64) needs { std.sys.Fs, std.sys.Net,
                 d.eager -= 1
                 r.campaign()
             }
+            let messages = r.signs_of_life()
+            e.lanes[partition].pulse.with { mut p => p = Pulse { messages, at: now_ms() } }
             d.ticks += 1
             if d.ticks % STEER_TICKS == 0 || d.was_split {
                 d.was_split = false
-                e.steer(mut d, mut r)
+                e.check_backlog(d, r)?
+                if d.build_pause > 0 { d.offer_lead(mut r) } else { e.steer(mut d, mut r) }
                 if e.is_unwanted(mut d, r) {
                     e.retire(partition, mut journal)?
                     return
@@ -219,7 +248,10 @@ priv fn Engine.take_events(e: Engine, mut d: Desk, mut r: raft.Raft, mut journal
     let callers: Vec<Caller> = []
     for ev in move std.mem.take(mut events) {
         match move ev {
-            .Peer(m) => r.receive(m)
+            .Peer(m) => {
+                e.waiting.sub(m.size())
+                r.receive(m)
+            }
             .Propose { command, by } => {
                 commands.push(command)
                 callers.push(by)
@@ -229,8 +261,11 @@ priv fn Engine.take_events(e: Engine, mut d: Desk, mut r: raft.Raft, mut journal
                 e.install(mut d, mut r, mut journal, state, mark, config)?
                 e.waiters.answer(ticket, .Ready)
             }
-            .Shipped { member } => {
+            .Shipped { member, complete } => {
                 d.shipping[member] = false
+                // A server without enough room would otherwise receive everything again and again.
+                d.ship_pause[member] = if complete { 0 } else { std.num.clamp(d.ship_pause[member] * 2, SHIP_PAUSE_TICKS, SHIP_PAUSE_MAX_TICKS) }
+                d.ship_after[member] = d.ticks + d.ship_pause[member]
                 // If something is still missing, the next reply will say so.
                 r.needs_snapshot[member] = false
             }
@@ -240,6 +275,12 @@ priv fn Engine.take_events(e: Engine, mut d: Desk, mut r: raft.Raft, mut journal
                 if r.leader is .None { r.campaign() }
             }
         }
+    }
+    if d.build_pause > 0 && r.role == .Leader {
+        // This server could not say what became of it. Whoever asks tries again, until somebody else leads.
+        for who in std.mem.take(mut callers) { e.tell(who, .NotLeader(.None)) }
+        commands.clear()
+        e.answer_all(mut d.barriers, .NotLeader(.None))
     }
     let leader = r.leader
     match r.propose(move commands) {
@@ -256,6 +297,23 @@ priv fn Engine.take_events(e: Engine, mut d: Desk, mut r: raft.Raft, mut journal
     }
 }
 
+/// While a split waits for room, a leader cannot answer anybody. It offers the lead to one server after the other.
+priv fn Desk.offer_lead(mut d: Desk, mut r: raft.Raft) {
+    if r.role != .Leader || d.ticks < d.offer_after { return }
+    d.offer_after = d.ticks + BUILD_PAUSE_TICKS
+    for k in 1..MAX_SERVERS { if r.hand_over((r.id + k) % MAX_SERVERS) { return } }
+}
+
+/// While a split waits for room, the log grows with what the others confirm, and none of it can go. That has to
+/// end somewhere.
+priv fn Engine.check_backlog(e: Engine, d: Desk, r: raft.Raft) fails { kv.Error } {
+    if d.build_pause == 0 { return }
+    let applied = e.lanes[d.partition].part.with { mut p => p.applied().index }
+    let bytes: u64 = 0
+    for i in std.num.max(applied, r.base) + 1..=r.last_index() { bytes += r.entry(i).data.len() }
+    if bytes > e.log_bytes * 2 || r.last_index() - std.num.min(applied, r.last_index()) > LOG_ENTRIES { fail kv.Error.Exhausted }
+}
+
 /// Applies what is committed and passes on the results.
 priv fn Engine.apply(e: Engine, mut d: Desk, r: raft.Raft) needs { std.sys.Fs, std.sys.Net } fails { kv.Error } {
     let lane = d.partition
@@ -263,6 +321,7 @@ priv fn Engine.apply(e: Engine, mut d: Desk, r: raft.Raft) needs { std.sys.Fs, s
     d.stored = stored
     while applied < r.commit {
         let end = applied
+        let size: u64 = 0
         let commands: Vec<Option<Command>> = []
         let child: Option<(u64, u64)> = .None
         while end < r.commit && commands.len() < APPLY_PER_TURN {
@@ -275,7 +334,7 @@ priv fn Engine.apply(e: Engine, mut d: Desk, r: raft.Raft) needs { std.sys.Fs, s
                 if commands.len() > 0 { break }
                 child = .Some((id, at))
             }
-            d.applied_bytes += entry.data.len()
+            size += entry.data.len()
             commands.push(command)
             end += 1
             if child is .Some(_) { break }
@@ -283,6 +342,11 @@ priv fn Engine.apply(e: Engine, mut d: Desk, r: raft.Raft) needs { std.sys.Fs, s
         let config = r.config_before(end)
         if child is .Some(c) {
             if !e.is_built(lane, c.0, c.1) {
+                if e.lanes[lane].take_unbuilt() {
+                    d.build_pause = std.num.clamp(d.build_pause * 2, BUILD_PAUSE_TICKS, BUILD_PAUSE_MAX_TICKS)
+                    d.build_after = d.ticks + d.build_pause
+                }
+                if d.ticks < d.build_after { return }
                 // Another thread copies, and until then the group goes on without the partition.
                 e.lanes[lane].set_building(true)
                 if e.builds.try_send(Build { parent: lane, child: c.0, at: c.1, applied, config }) is .Err(_) { e.lanes[lane].set_building(false) }
@@ -296,6 +360,8 @@ priv fn Engine.apply(e: Engine, mut d: Desk, r: raft.Raft) needs { std.sys.Fs, s
             out
         }
         if child is .Some(_) {
+            d.build_pause = 0
+            d.build_after = 0
             e.start_trim(lane)
             d.was_split = true
             d.quiet_until = 0
@@ -310,6 +376,7 @@ priv fn Engine.apply(e: Engine, mut d: Desk, r: raft.Raft) needs { std.sys.Fs, s
             })
         }
         d.pending = kept
+        d.applied_bytes += size
         applied = end
     }
 }
@@ -330,28 +397,48 @@ priv fn Engine.release_readers(e: Engine, mut d: Desk, mut r: raft.Raft) {
 priv fn Engine.ship_and_compact(e: Engine, mut d: Desk, mut r: raft.Raft, mut journal: Journal) needs { std.sys.Fs } fails { kv.Error } {
     let busy = false
     for m in 0..MAX_SERVERS {
-        if r.role == .Leader && r.needs_snapshot[m] && !d.shipping[m] {
+        if r.role == .Leader && r.needs_snapshot[m] && !d.shipping[m] && d.ticks >= d.ship_after[m] {
             if e.shipments.try_send(Shipment { partition: d.partition, member: m }) is .Ok(_) { d.shipping[m] = true }
         }
         if d.shipping[m] { busy = true }
     }
     // After the data, the receiver needs the entries that arrive in the meantime.
     let crowded = e.ledger.is_crowded_by(d.partition)
-    if !busy && d.stored > r.base + LOG_KEEP * 2 {
-        // The next turn stores the new beginning of the log, usually together with new entries.
-        r.compact(d.stored - LOG_KEEP)
-        d.applied_bytes = 0
-        return
+    let full = r.log.len() >= LOG_ENTRIES || d.applied_bytes >= e.log_bytes
+    if !busy && d.stored > r.base && (full || d.stored > r.base + LOG_KEEP * 2) {
+        let from = e.keep_from(r, d.stored)
+        if from > r.base {
+            // The next turn stores the new beginning of the log, usually together with new entries.
+            r.compact(from)
+            d.applied_bytes = 0
+            for i in from + 1..=r.commit { d.applied_bytes += r.entry(i).data.len() }
+            return
+        }
     }
-    if busy || (!crowded && r.log.len() < LOG_ENTRIES && d.applied_bytes < LOG_BYTES) { return }
+    if busy || (!crowded && !full) { return }
     // Nothing to let go of. Whatever has not been applied yet has to stay.
     if crowded && r.commit <= r.base { return }
     // Whatever disappears from the log must be durable in the data.
     let applied = e.lanes[d.partition].part.with { mut p => p.sync()?; p.applied().index }
-    let keep = if crowded || d.applied_bytes >= LOG_BYTES { 0 } else { LOG_KEEP }
+    // Entries in old segments would keep the log from shrinking.
+    let from = if crowded { applied } else { e.keep_from(r, applied) }
+    r.compact(from)
     d.applied_bytes = 0
-    if applied > keep { r.compact(applied - keep) }
+    for i in from + 1..=applied { d.applied_bytes += r.entry(i).data.len() }
     journal.save(e.ledger, mut r, journal.state())?
+}
+
+/// Where the log can begin if everything up to `end` is durable in the data. Dropping all of that would mean that
+/// a server that is one entry behind needs all the data again.
+priv fn Engine.keep_from(e: Engine, r: raft.Raft, end: u64) -> u64 {
+    let kept: u64 = 0
+    let from = end
+    while from > r.base && end - from < LOG_KEEP {
+        kept += r.entry(from).data.len()
+        if kept > e.log_bytes / 2 { break }
+        from -= 1
+    }
+    from
 }
 
 /// Swaps the own data for transferred data.
@@ -364,7 +451,7 @@ priv fn Engine.install(e: Engine, mut d: Desk, mut r: raft.Raft, mut journal: Jo
         return
     }
     let old = journal.state()
-    let fresh = Part.open(path, .Async, e.hash_key)?
+    let fresh = Part.open(path, .Async, e.hash_key, e.buffer)?
     // From here on, the new data counts after a crash.
     try { journal.save(e.ledger, mut r, state)? } catch { err => {
         Part.close(move fresh)
@@ -478,7 +565,14 @@ priv fn Engine.is_built(e: Engine, parent: u64, child: u64, at: u64) -> bool {
 priv fn Engine.run_builder(e: Engine) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     while !std.tasks.scope_cancelled() {
         let .Ok(b) = e.builds.recv_timeout(200_000_000) else { continue }
-        if (try e.build_child(b)) is .Err(err) { e.fail_stop("Partition ${b.parent} can not be split ($err).") }
+        if (try e.build_child(b)) is .Err(err) {
+            // Every server has to split at the same place in the log, so there is no going on without the copy. But
+            // the group can wait there: it still stores and votes.
+            if err == .Corrupt { e.fail_stop("Partition ${b.parent} cannot be split, because its data is damaged.") } else {
+                e.set_notice("Partition ${b.parent} cannot be split yet. The disk may be full ($err). Until there is room, this server applies no changes to it and keeps trying.")
+                e.lanes[b.parent].set_unbuilt()
+            }
+        }
         e.lanes[b.parent].set_building(false)
         let _ = e.lanes[b.parent].events.try_send(.Stored)
     }
@@ -511,7 +605,11 @@ pub fn Engine.copy_child(e: Engine, b: Build) -> Option<u64> needs { std.sys.Fs,
     let state = roll() | 1
     let path = state_dir(e.dir, b.child, state)
     std.sys.Fs.make_dir_all(path) catch { _ => fail kv.Error.Io }
-    e.copy_half(b.parent, path, Range { first: b.at, last })?
+    e.copy_half(b.parent, path, Range { first: b.at, last }) catch { err => {
+        // Others need the room.
+        std.sys.Fs.remove_tree(path) ?? ()
+        fail err
+    } }
     // The group does not touch the data meanwhile, unless it received a newer copy or gave up its own. Then this
     // one may be a mixture.
     let applied = e.lanes[b.parent].part.with { mut p => p.applied().index }
@@ -521,7 +619,7 @@ pub fn Engine.copy_child(e: Engine, b: Build) -> Option<u64> needs { std.sys.Fs,
 }
 
 priv fn Engine.copy_half(e: Engine, parent: u64, path: str, half: Range) needs { std.sys.Fs } fails { kv.Error } {
-    let part = Part.open(path, .Async, e.hash_key)?
+    let part = Part.open(path, .Async, e.hash_key, e.buffer)?
     defer Part.close(move part)
     let from: Option<Vec<u8>> = .Some([])
     while from is .Some(at) {
@@ -555,7 +653,7 @@ priv fn Engine.retire(e: Engine, partition: u64, mut journal: Journal) needs { s
     let state = roll() | 1
     let path = state_dir(e.dir, partition, state)
     std.sys.Fs.make_dir_all(path) catch { _ => fail kv.Error.Io }
-    let blank = Part.open(path, .Async, e.hash_key)?
+    let blank = Part.open(path, .Async, e.hash_key, e.buffer)?
     try { journal.retire(e.ledger)? } catch { err => {
         Part.close(move blank)
         fail err
@@ -573,8 +671,8 @@ pub fn Engine.run_shipper(e: Engine) needs { std.sys.Fs, std.sys.Net, std.sys.Cl
         let next = e.shipments.recv_timeout(200_000_000)
         let .Ok(s) = next else { continue }
         // If the transfer fails, the receiver asks for a new one with its next reply.
-        e.ship(s) ?? ()
-        while e.lanes[s.partition].events.try_send(.Shipped { member: s.member }) is .Err(_) {
+        let complete = (try e.ship(s)) is .Ok(_)
+        while e.lanes[s.partition].events.try_send(.Shipped { member: s.member, complete }) is .Err(_) {
             if std.tasks.scope_cancelled() { return }
             std.sys.Clock.sleep(std.time.millis(20))
         }
@@ -621,7 +719,10 @@ priv fn Engine.store_chunk(e: Engine, partition: u64, transfer: u64, seq: u64, e
             e.discard(partition, mut i)
             let path = state_dir(e.dir, partition, transfer)
             std.sys.Fs.make_dir_all(path) catch { _ => fail kv.Error.Io }
-            i.keep(kv.KvDb.open_with(path, Part.config(.Async))?)
+            i.keep(kv.KvDb.open_with(path, Part.config(.Async)) catch { err => {
+                std.sys.Fs.remove_tree(path) ?? ()
+                fail err
+            } })
             i.transfer = transfer
             i.chunks = 0
         }
@@ -632,7 +733,11 @@ priv fn Engine.store_chunk(e: Engine, partition: u64, transfer: u64, seq: u64, e
         let .Some(db) = move taken else { fail kv.Error.Usage }
         let wrote = try db.write_batch_with(batch, .Async)
         i.keep(move db)
-        if wrote is .Err(err) { fail err }
+        if wrote is .Err(err) {
+            // Give back the room at once. The log and the other partitions need it.
+            e.discard(partition, mut i)
+            fail err
+        }
         i.chunks += 1
     }
 }
@@ -659,11 +764,27 @@ priv fn Engine.complete_transfer(e: Engine, partition: u64, transfer: u64, chunk
         i.transfer = 0
         let .Some(db) = move taken else { fail kv.Error.Usage }
         // Closing makes everything written durable.
-        kv.KvDb.close(move db)?
+        kv.KvDb.close(move db) catch { err => {
+            std.sys.Fs.remove_tree(state_dir(e.dir, partition, transfer)) ?? ()
+            fail err
+        } }
     }
 }
 
 // Connecting to the other servers
+
+/// Speaks for leaders whose threads are waiting for the disk. Without this, every long pause while files are
+/// merged led to an election, and under constant load there soon was no leader at all.
+pub fn Engine.run_pulse(e: Engine) needs { std.sys.Net, std.sys.Clock } {
+    while !std.tasks.scope_cancelled() {
+        std.sys.Clock.sleep(std.time.millis(PULSE_MS.to_i64()))
+        let now = now_ms()
+        for i in 0..e.lanes.len_linear() {
+            let late: Vec<raft.Message> = e.lanes[i].pulse.with { mut p => if now > p.at + PULSE_MS && now < p.at + BUSY_MS { p.messages.clone() } else { [] } }
+            for m in move late { e.send_raft(i, m) }
+        }
+    }
+}
 
 /// Distributes what arrives from `from`. Must not wait, otherwise the connection stalls.
 pub fn Engine.on_frame(e: Engine, from: u64, move f: Frame) needs { std.sys.Net } {
@@ -676,7 +797,11 @@ pub fn Engine.on_frame(e: Engine, from: u64, move f: Frame) needs { std.sys.Net 
                 e.lanes[partition].want()
                 return
             }
-            let _ = e.lanes[partition].events.try_send(.Peer(message))
+            // Otherwise everything the others confirm among themselves would pile up here.
+            let size = message.size()
+            if size > 0 && e.waiting.now() > WAITING_BYTES { return }
+            e.waiting.add(size)
+            if e.lanes[partition].events.try_send(.Peer(message)) is .Err(_) { e.waiting.sub(size) }
         }
         // Goes straight to the group, which also answers. Otherwise a thread would have to wait for each one,
         // and there are only so many.
@@ -699,11 +824,16 @@ pub fn Engine.on_frame(e: Engine, from: u64, move f: Frame) needs { std.sys.Net 
 /// Handles requests from other servers.
 pub fn Engine.run_inbound(e: Engine) needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
     while !std.tasks.scope_cancelled() {
-        if e.inbound.recv_timeout(200_000_000) is .Ok(job) {
-            let reply = e.serve(job.request, job.from)
-            e.peers.send(job.from, .Reply { ticket: job.ticket, reply })
-        }
+        if move e.inbound.recv_timeout(200_000_000) is .Ok(job) { e.handle(move job) }
     }
+}
+
+/// A function of its own, because only its end frees the reply. In the loop, every idle thread kept its last
+/// one until the next request came: up to 8 MB in each of 32 threads.
+@inline(never)
+priv fn Engine.handle(e: Engine, move job: Inbound) needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    let reply = e.serve(job.request, job.from)
+    e.peers.send(job.from, .Reply { ticket: job.ticket, reply })
 }
 
 /// This many threads answer requests from other servers.
@@ -719,10 +849,12 @@ pub fn Engine.run_cluster(e: Engine, listener: std.os.Fd)
         running.push_linear(fork { e.run_shipper() })
         running.push_linear(fork { e.run_chores() })
         for _ in 0..BUILDERS { running.push_linear(fork { e.run_builder() }) }
+        running.push_linear(fork { e.run_pulse() })
         running.push_linear(fork { e.peers.run_listener(listener, { from, move f => e.on_frame(from, move f) }) })
         // Partitions and servers come and go while the cluster is running.
         while !std.tasks.scope_cancelled() {
-            for i in 0..e.lanes.len_linear() {
+            // Messages from others would otherwise start a group again right after it gave up.
+            for i in 0..(if e.broken() is .Some(_) { 0 } else { e.lanes.len_linear() }) {
                 if !e.lanes[i].is_active() && e.lanes[i].take_wanted() {
                     e.lanes[i].set_active(true)
                     running.push_linear(fork { e.run_group(i) })

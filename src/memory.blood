@@ -1,0 +1,116 @@
+/// How much memory there is and what it is used for.
+///
+/// Every partition collects changes in memory before it writes them to files, and in a cluster its log is in
+/// memory as well. All partitions share a fixed part of what the server may use, however many there are.
+namespace bloodbank
+
+/// Assumed if the system does not say. Nothing grows any further from here on.
+pub const PLENTY: u64 = 2_147_483_648
+priv const MB: u64 = 1_048_576
+
+/// What this server may use: the limit of its container, or else everything the machine has.
+pub fn memory_limit() -> u64 needs { std.sys.Fs } {
+    let least = PLENTY * 512
+    // Containers, in the new and in the old way.
+    for path in ["/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"] {
+        let text = std.sys.Fs.read_text(path) ?? ""
+        least = std.num.min(least, std.num.parse_u64(text.trim()) ?? least)
+    }
+    if proc_bytes("/proc/meminfo", "MemTotal:") is .Some(all) { least = std.num.min(least, all) }
+    if least == PLENTY * 512 { PLENTY } else { least }
+}
+
+/// A value like `MemTotal:   123 kB` in a file of the Linux kernel.
+priv fn proc_bytes(path: str, name: str) -> Option<u64> needs { std.sys.Fs } {
+    for line in (std.sys.Fs.read_text(path) ?? "").split("\n") {
+        if !line.starts_with(name) { continue }
+        for word in line.split(" ") {
+            let kb: Option<u64> = try std.num.parse_u64(word)
+            if kb is .Some(n) { return .Some(n * 1024) }
+        }
+    }
+    .None
+}
+
+/// What one of `partitions` may collect before it writes a file. Below the minimum, it would mostly write
+/// small files.
+pub fn buffer_share(memory: u64, partitions: u64) -> u64 {
+    std.num.clamp(memory / 8 / std.num.max(partitions, 1), MB, kv.DEFAULT_MEMTABLE_BYTES)
+}
+
+/// How large the log of one of `partitions` may become. Below the minimum, a server that was away for a
+/// moment would soon need all the data again.
+pub fn log_share(memory: u64, partitions: u64) -> u64 { std.num.clamp(memory / 8 / std.num.max(partitions, 1), 4 * MB, 64 * MB) }
+
+/// How large the documents of a page may become. Finished answers wait in memory until the client has taken them,
+/// and nobody can refuse them any more. With 512 MB, 64 pages of 8 MB were too much.
+pub fn page_share(memory: u64) -> u64 { std.num.clamp(memory / 256, MB, PAGE_BYTES) }
+
+/// The size of a segment of the log. A start reads all of them, up to six, and holds their entries in memory.
+pub fn segment_share(memory: u64) -> u64 { std.num.clamp(memory / 16, 16 * MB, 64 * MB) }
+
+/// Lets only as many large requests run at the same time as there is memory for. Eight batches of 7 MB or
+/// sixteen sorted queries were enough to kill a server with 512 MB. Counts in megabytes.
+pub struct Allowance {
+    /// Bodies of requests that are running or waiting.
+    priv bodies: std.sync.Semaphore
+    priv work: std.sync.Semaphore
+    priv all_bodies: u64
+    priv all_work: u64
+}
+
+/// Requests below this size do not count.
+priv const SMALL_BODY: u64 = 65_536
+/// A batch needs about this many times the size of its body: parsed, as a command, for log and index.
+priv const WORK_PER_BYTE: u64 = 8
+priv const WAIT_MS: i64 = 5000
+
+pub fn Allowance.new(memory: u64) -> Allowance {
+    // At least one request of the largest size always has to fit.
+    let bodies = std.num.max(memory / 8 / MB, 8)
+    let work = std.num.max(memory / 4 / MB, 64)
+    Allowance { bodies: std.sync.Semaphore.new(bodies), work: std.sync.Semaphore.new(work), all_bodies: bodies, all_work: work }
+}
+
+/// What a request has reserved. Has to be given back.
+@derive(Copy)
+pub struct Reserved { priv body: u64 = 0, priv work: u64 = 0 }
+
+/// Reserves memory for a request with a body of `bytes`, or `.None` if there are too many already.
+pub fn Allowance.for_body(a: Allowance, bytes: u64) -> Option<Reserved> {
+    if bytes < SMALL_BODY { return .Some(Reserved {}) }
+    let body = std.num.min(bytes / MB + 1, a.all_bodies)
+    // Whoever waits keeps its body in memory, so there is a limit for waiting as well.
+    if !a.bodies.try_acquire(body) { return .None }
+    let work = std.num.min(bytes * WORK_PER_BYTE / MB + 1, a.all_work)
+    if a.work.acquire_timeout(work, std.time.millis(WAIT_MS)) { return .Some(Reserved { body, work }) }
+    a.bodies.release(body)
+    .None
+}
+
+/// The same for a request that returns up to `limit` documents.
+pub fn Allowance.for_page(a: Allowance, limit: u64, sorted: bool) -> Option<Reserved> { a.for_work(if limit <= 100 { 0 } else if sorted { 48 } else { 8 }) }
+
+/// The same for a query that computes groups. All of them are in memory for every page.
+pub fn Allowance.for_groups(a: Allowance) -> Option<Reserved> { a.for_work(24) }
+
+priv fn Allowance.for_work(a: Allowance, work: u64) -> Option<Reserved> {
+    if work == 0 || a.work.acquire_timeout(work, std.time.millis(WAIT_MS)) { .Some(Reserved { work }) } else { .None }
+}
+
+pub fn Allowance.give_back(a: Allowance, r: Reserved) {
+    if r.body > 0 { a.bodies.release(r.body) }
+    if r.work > 0 { a.work.release(r.work) }
+}
+
+priv const TRIM_EVERY_NS: u64 = 100_000_000
+
+/// Gives free memory back to the system as long as the server uses more than half of `limit`. Pools keep what
+/// one thread allocated and another one freed. While pages of documents were read one after the other, that
+/// alone was several hundred megabytes.
+pub fn trim_loop(limit: u64, stop: std.sync.WaitFlag) needs { std.sys.Fs } {
+    if !std.os.linux() { return }
+    while !stop.wait_timeout(TRIM_EVERY_NS) {
+        if (proc_bytes("/proc/self/status", "RssAnon:") ?? 0) > limit / 2 { let _ = std.mem.trim_heap() }
+    }
+}

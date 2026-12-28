@@ -25,6 +25,8 @@ pub const RANGE_KEY: [u8; 1] = b"r"
 /// The cluster map, next to the collections.
 pub const MAP_KEY: [u8; 1] = b"t"
 pub const NEXT_ID_KEY: [u8; 1] = b"n"
+/// How many bytes are waiting to be cleaned up on this server. Never copied to others.
+pub const DEAD_KEY: [u8; 1] = b"g"
 pub const TAG_UNCLEAN: u8 = 'q'
 
 /// The index keeps no more of a text than this. Filters on longer ones therefore re-check the document.

@@ -92,3 +92,12 @@ pub fn Waiters.wait(w: Waiters, t: Ticket, timeout_ms: u64, give_up: () -> bool)
     w.free.with { mut f => f.push(t.slot) }
     got
 }
+
+
+/// Counts the bytes in a queue that only limits the number of messages.
+pub struct Backlog { priv bytes: std.sync.Atomic<u64> }
+
+pub fn Backlog.new() -> Backlog { Backlog { bytes: std.sync.Atomic.new<u64>(0) } }
+pub fn Backlog.now(t: Backlog) -> u64 { t.bytes.load(.Relaxed) }
+pub fn Backlog.add(t: Backlog, n: u64) { let _ = t.bytes.fetch_add(n, .Relaxed) }
+pub fn Backlog.sub(t: Backlog, n: u64) { let _ = t.bytes.fetch_sub(n, .Relaxed) }

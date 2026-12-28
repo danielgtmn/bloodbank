@@ -577,3 +577,78 @@ test "a partition that no longer changes does not keep the log from being used a
         assert n <= 6
     }
 }
+
+/// Writes to a disk with little room. Whoever was told that nothing has happened must be right, now and after a
+/// restart, and the server must start again even if the disk is still full. Returns how many changes were refused,
+/// and how many of those answers were unclear.
+priv fn refuses_honestly(room: u64) -> (u64, u64) needs { std.sim.Disk, std.sys.Random, std.sys.Clock, std.sys.Net } fails { Fault, OpenFault, std.sys.IoError } {
+    let options = EngineOptions { partitions: .Some(2), segment_bytes: 40_000, memory: 1 }
+    let sure: Map<str, u64> = Map.new()
+    let maybe: Map<str, u64> = Map.new()
+    let refused: u64 = 0
+    let unclear: u64 = 0
+    let healthy = std.sim.SimFsFaults { eio_at: 0, space: 0 }
+    provide { std.sys.SimFs } {
+        {
+            let e = Engine.open("/db", options)?
+            defer Engine.close(move e)
+            e.create_collection(info("c", "pk"))?
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: room })
+            for n in 1..200 {
+                let id = "${n % 7}"
+                // The thread that moves data into tables gets no room either.
+                if n % 40 == 0 { for i in 0..3 { let _ = e.store(i) } }
+                match (try change(e, "c", .Upsert, "{\"id\":\"$id\",\"pk\":\"p$id\",\"n\":$n,\"fill\":\"${std.text.repeat("x", n % 5 * 3000)}\"}")) {
+                    .Ok(_) => {
+                        let _ = maybe.remove(id)
+                        sure.insert(id, n)
+                    }
+                    .Err(f) => {
+                        refused += 1
+                        if f.status == 504 {
+                            unclear += 1
+                            maybe.insert(id, n)
+                        } else { assert f.status == 500 || f.status == 503 || f.status == 507 }
+                    }
+                }
+            }
+            check_known(e, sure, maybe)?
+        }
+        // Still full.
+        {
+            let e = Engine.open("/db", options)?
+            defer Engine.close(move e)
+            check_known(e, sure, maybe)?
+        }
+        std.sim.Disk.faults(healthy)
+        let e = Engine.open("/db", options)?
+        defer Engine.close(move e)
+        check_known(e, sure, maybe)?
+        let _ = change(e, "c", .Upsert, r#"{"id":"new","pk":"p"}"#)?
+    }
+    (refused, unclear)
+}
+
+priv fn check_known(e: Engine, sure: Map<str, u64>, maybe: Map<str, u64>) needs { std.sys.Fs, std.sys.Clock, std.sys.Net } fails { Fault } {
+    let found: Map<str, u64> = Map.new()
+    for text in run(e, "c", "{\"limit\":1000}")?.documents {
+        let v = parse_json(std.bytes.of_str(text))?
+        found.insert(text_field(v, "id")? ?? "", number_field(v, "n")?)
+    }
+    for i in 0..7 {
+        let n = found.get_cloned("$i")
+        assert n == sure.get_cloned("$i") || (n is .Some(_) && n == maybe.get_cloned("$i"))
+    }
+}
+
+@timeout(ms: 300000)
+test "on a full disk every answer is true and the server still starts" {
+    let refusals: u64 = 0
+    for step in 0..24 {
+        let (refused, unclear) = provide { std.sys.Net.Live, std.sim.SimDisk, std.sys.Random.Live, std.sys.Clock.Test } { refuses_honestly(230_000 + step * 17_001)? }
+        refusals += refused
+        // The log has its room already, so it can always take back what could not be applied.
+        assert unclear == 0
+    }
+    assert refusals > 100
+}

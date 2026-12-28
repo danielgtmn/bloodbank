@@ -43,6 +43,9 @@ pub struct Query {
     pub fingerprint: u64
 }
 
+/// Whether the answer may consist of many groups, all of which have to be in memory.
+pub fn Query.is_grouped(q: Query) -> bool { match q.grouping { .Some(g) => g.by.len() > 0, .None => false } }
+
 /// The key range a query reads in every partition: from `from` up to but excluding `to`.
 pub struct Plan {
     pub from: Vec<u8>
