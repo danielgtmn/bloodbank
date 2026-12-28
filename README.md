@@ -302,19 +302,33 @@ If `BLOODBANK_KEY` is set, every request except `/health` needs `Authorization: 
 
 ## Performance
 
-MongoDB is faster in most cases. Operations per second with 64 clients, both databases in containers on the same machine,
-MongoDB with an index on all fields, writes confirmed after syncing to disk:
+Operations per second with 64 clients, writes confirmed after syncing to disk, MongoDB with an index on all fields. Everything
+runs in containers on one GitHub machine with four processors.
 
-| | Bloodbank | MongoDB | Bloodbank, 3 servers | MongoDB, 3 servers |
-|---|---|---|---|---|
-| Read one document | 151,456 | 171,342 | 80,305 | 85,362 |
-| Query within a partition key | 90,658 | 84,476 | 49,210 | 67,906 |
-| Query across all partitions | 57,986 | 83,652 | 11,366 | 65,445 |
-| Update | 19,666 | 37,338 | 4,978 | 18,166 |
-| Insert | 16,044 | 42,074 | 5,026 | 20,662 |
+| Three servers | Bloodbank | MongoDB, equally strict reads | MongoDB, default reads |
+|---|---|---|---|
+| Read one document | 43,633 | 22,484 | **55,544** |
+| Query within a partition key | 24,320 | 15,954 | **29,182** |
+| Query across all partitions | 12,429 | 15,929 | **28,030** |
+| Update | **12,441** | 7,190 | 7,340 |
+| Insert | **12,422** | 9,035 | 8,999 |
 
-In the cluster, Bloodbank confirms every read with a majority; MongoDB reads from its primary without doing so.
-[Setup, ranges and latencies](docs/architecture.md#comparison-with-mongodb)
+Before every read, Bloodbank confirms with a majority that the leader still leads, so by default you never get
+outdated data. MongoDB can do the same for single documents (`linearizable`), but not by default.
+
+| One server | Bloodbank | MongoDB |
+|---|---|---|
+| Read one document | **63,431** | 13,600 |
+| Query within a partition key | **23,433** | 10,937 |
+| Query across all partitions | 10,459 | **10,532** |
+| Update | **16,035** | 9,060 |
+| Insert | **15,779** | 11,843 |
+
+**It depends on the machine.** On a laptop with more processors, MongoDB was faster at writing on one server (42,597 inserts
+per second against 22,845), and Bloodbank read faster with three servers even against MongoDB's default reads (130,460
+against 83,987). With a single client and three servers, MongoDB's default
+reads are 2 to 4 times as fast. All data fits into memory here; larger amounts have not been compared.
+[All numbers and the setup](docs/architecture.md#comparison-with-mongodb)
 
 ## Compared with Cosmos DB and MongoDB
 
