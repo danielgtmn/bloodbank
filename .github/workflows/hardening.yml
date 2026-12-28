@@ -1,0 +1,41 @@
+# What happens when something runs out: disk space, memory, open files or patience. Takes about an hour.
+# Runs for branches named harden/…, together with the usual tests and the planted bugs.
+name: Hardening
+on:
+  push:
+    branches: ["harden/**"]
+
+permissions:
+  contents: read
+
+jobs:
+  usual:
+    uses: ./.github/workflows/ci.yml
+
+  containers:
+    name: ${{ matrix.name }} ${{ matrix.arch }}
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64, amd64]
+        name: [disk, cluster-disk, memory, large, large-cluster, soak, soak-512]
+        include:
+          - { name: disk, jobs: full-disk backup file-size damaged open-files }
+          - { name: cluster-disk, jobs: cluster-one-full cluster-all-full transfer split }
+          - { name: memory, jobs: burst burst }
+          - { name: large, jobs: large --gigabytes 2 }
+          - { name: large-cluster, jobs: large-cluster --gigabytes 1 }
+          - { name: soak, jobs: soak --minutes 50 }
+          - { name: soak-512, jobs: soak --minutes 50 --megabytes 512 }
+    env:
+      JOBS: ${{ matrix.jobs }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: df -h / && free -m && python3 -B tests/hardening.py $JOBS
+
+  mutants:
+    uses: ./.github/workflows/mutants.yml
