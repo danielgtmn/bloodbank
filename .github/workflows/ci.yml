@@ -1,0 +1,63 @@
+name: CI
+on:
+  pull_request:
+  push:
+    branches: [main]
+  # The release runs the same tests and publishes the programs that passed them.
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.system }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { system: linux-x86_64, runner: ubuntu-24.04 }
+          - { system: linux-arm64, runner: ubuntu-24.04-arm }
+          - { system: macos-arm64, runner: macos-15 }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang lld
+      - run: |
+          tools/install-blood.sh "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+      - run: blood pkg fetch
+      - run: blood check
+      - run: blood lint
+      - run: blood test
+      - run: blood build -o ./bbank
+      - run: python3 tests/e2e.py ./bbank
+      - if: runner.os == 'Linux'
+        run: python3 tests/chaos.py ./bbank 20
+      - run: tar -czf bbank-${{ matrix.system }}.tar.gz bbank LICENSE README.md
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bbank-${{ matrix.system }}
+          path: bbank-${{ matrix.system }}.tar.gz
+          retention-days: 7
+
+  image:
+    name: image ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: docker build -t bloodbank .
+      - run: tests/image.sh bloodbank

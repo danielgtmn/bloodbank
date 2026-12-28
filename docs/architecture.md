@@ -187,9 +187,12 @@ documents have been overwritten. The partition pauses during that last step; up 
   backup must contain every unchanged document exactly once, no batch in part and nothing older than what was confirmed
   before it began. The last one is restored into another cluster, also with failures, and compared.
 - **`tests/e2e.py`**: the HTTP interface, backups including damaged files, and `kill -9` in the middle of writing.
+- **`tests/image.sh`**: the container image: start, restart, clean stop, backup and restore.
 - **`tests/mutants.py`**: plants 48 bugs and demands that the tests find every one.
 
-Not tested: power loss, full or failing disks, x86-64, data larger than memory, long-term operation.
+On x86-64, all of this except the planted bugs has passed under emulation, but not yet on a real processor.
+
+Not tested: power loss, full or failing disks, data larger than memory, long-term operation.
 
 ## Comparison with MongoDB
 

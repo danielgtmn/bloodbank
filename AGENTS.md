@@ -10,6 +10,9 @@ A document database in Blood, modelled after Cosmos DB. An experiment, not for p
   `python3 tests/e2e.py ./bbank` and `python3 tests/chaos.py ./bbank`.
 - After changes to Raft or queries also run `python3 tests/mutants.py`: a planted bug that goes unnoticed means the tests
   have a gap.
+- After changes to the `Dockerfile`: `docker build -t bbank-test .`, then `tests/image.sh bbank-test`.
+- The Blood version for the image and the GitHub workflows is set in `tools/install-blood.sh`, with its checksums.
+- To release, set the version in `package.blood` and push the tag `v<version>`.
 - Commands must be deterministic: every server applies them on its own. No clock, no randomness, no iteration over
   hash maps inside `Part.execute`.
 - Whatever a split leaves behind differs between servers. Commands must not depend on it.

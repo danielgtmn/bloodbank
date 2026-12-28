@@ -82,7 +82,7 @@ def check(mutant):
         if old:
             path.write_text(text.replace(old, new))
         # The large models are left out, they would slow down every run.
-        run = subprocess.run(["blood", "test", *(tests or ["src/query_tests.blood", "src/engine_tests.blood"])], cwd=folder, capture_output=True, text=True, timeout=300)
+        run = subprocess.run(["blood", "test", *(tests or ["src/query_tests.blood", "src/engine_tests.blood"])], cwd=folder, capture_output=True, text=True, timeout=1500)
         out = run.stdout + run.stderr
         if "refused=0" not in out:
             return name, "INVALID: does not build\n" + out[-1500:]
@@ -99,7 +99,8 @@ if __name__ == "__main__":
             print(f"{name}: {'passed' if verdict == 'NOT FOUND' else 'FAILED ' + verdict}")
         if any(verdict != "NOT FOUND" for _, verdict in baseline):
             sys.exit(1)
-        results = list(pool.map(check, chosen))
-    for name, verdict in results:
-        print(f"{name}: {verdict}")
+        results = []
+        for name, verdict in pool.map(check, chosen):
+            print(f"{name}: {verdict}", flush=True)
+            results.append((name, verdict))
     sys.exit(any(v != "found" for _, v in results))
