@@ -129,23 +129,37 @@ priv fn Engine.drive(e: Engine, partition: u64) needs { std.sys.Fs, std.sys.Net,
                 }
             }
         }
-        // Before anything is sent, above all a vote: others rely on this server not having voted in a later
-        // term than the one it shows, see confirm.blood.
-        e.lanes[partition].set_term(r.term)
-        // The order matters: store first, then send. The only exception are new entries of a leader. The
-        // followers may store them while this server does; a reply is not looked at before the next
-        // turn, so the own copy never counts before it is durable.
-        let later: Vec<raft.Message> = []
-        for m in std.mem.take(mut r.outbox) {
-            if m.body is .Append { .. } && journal.term() == r.term { e.peers.send(m.to, .Raft { partition, message: m.clone() }) } else { later.push(m.clone()) }
-        }
-        journal.save(e.ledger, mut r, journal.state())?
-        for m in later { e.peers.send(m.to, .Raft { partition, message: m.clone() }) }
+        e.store_and_send(partition, mut r, mut journal)?
         e.lanes[partition].set_leader(r.leader)
         e.apply(mut d, r)?
         e.release_readers(mut d, mut r)
         e.ship_and_compact(mut d, mut r, mut journal)?
     }
+}
+
+/// Shows the term, stores what is new and sends. The order matters.
+///
+/// Before anything is sent, above all a vote, the term must be visible: others rely on this server not
+/// having voted in a later term than the one it shows, see confirm.blood.
+///
+/// Nothing is sent before it is stored. The only exception are new entries of a leader. The followers may
+/// store them while this server does; a reply is not looked at before the next turn, so the own copy never
+/// counts before it is durable.
+pub fn Engine.store_and_send(e: Engine, partition: u64, mut r: raft.Raft, mut journal: Journal) needs { std.sys.Fs, std.sys.Net } fails { kv.Error } {
+    e.lanes[partition].set_term(r.term)
+    let later: Vec<raft.Message> = []
+    for m in std.mem.take(mut r.outbox) {
+        if m.body is .Append { .. } && journal.term() == r.term { e.send_raft(partition, m) } else { later.push(m.clone()) }
+    }
+    journal.save(e.ledger, mut r, journal.state())?
+    for m in later { e.send_raft(partition, m) }
+}
+
+/// Keeps back what is from a term this server does not show yet. That never happens as long as
+/// [[Engine.store_and_send]] keeps to its order.
+pub fn Engine.send_raft(e: Engine, partition: u64, m: raft.Message) needs { std.sys.Net } {
+    if m.term > e.lanes[partition].term_now() { return }
+    e.peers.send(m.to, .Raft { partition, message: m.clone() })
 }
 
 priv fn Engine.take_events(e: Engine, mut d: Desk, mut r: raft.Raft, mut journal: Journal, mut events: Vec<Event>)

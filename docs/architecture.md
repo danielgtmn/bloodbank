@@ -78,8 +78,9 @@ collections and, in a cluster, the cluster map.
 - The index only yields candidates; the filters are checked again on the document. This is skipped only if the range in
   the index expresses all filters exactly (`Query.is_exact_on`): all of them on the same field, not inside an array, and no
   text as long as the 256 bytes the index keeps. Expiry and leftovers of a split are always checked.
-- In a cluster, a query that uses an index or sorts asks each server once for all partitions it leads. Along with their
-  pages, the others say whether the asking server still leads its own.
+- In a cluster, a query that uses an index, sorts or computes groups asks each server once for all partitions it leads. Along with their
+  pages, the others say whether the asking server still leads its own. A server stops after 2 seconds or 16 MiB, and
+  whatever is missing then, or has moved away, is asked for on its own.
 - `=` with a partition key reads an exact range. Ranges such as `<` with a partition key also read index keys of other
   partition keys, but not their documents. `!=` and `contains` use no index.
 - If a range matches several elements of an array, only the smallest matching index key counts. A document therefore
@@ -171,14 +172,18 @@ Strong reads do not rely on clocks, and usually take a single round trip (`src/c
 
 This is enough because of an order: **a server shows a new term before it sends a vote in it.** So whoever is still in the
 old term after the read began has not helped to elect a newer leader before that, and such a leader cannot have confirmed
-anything the read would miss. The leader itself only answers this way once it has applied an entry from its own term. In
-all other cases, such as a change of leader or four voters during a move, the read goes through the
-thread of the Raft group, which asks a majority itself. The rule is in `src/raft/lead.blood`, and the model checker tests it together with Raft.
+anything the read would miss. `Engine.send_raft` keeps back every message from a term that does not show yet, so a wrong
+order would mean no votes instead of stale reads. The leader itself only answers this way once it has applied an entry
+from its own term.
+
+In all other cases, such as a change of leader or four voters during a move, the read goes through the thread of the Raft
+group, which asks a majority itself. The rule is in `src/raft/lead.blood`, and the model checker tests it together with
+Raft. A server whose copy is still on its way, or was just removed, passes on every read.
 
 ## Connections between servers
 
-Every server dials every other one and only sends on its own connections. Whoever has a message sends it right away; a thread per connection only steps in when the network takes no
-more. Each message has a length and a checksum. The
+Every server dials every other one and only sends on its own connections. Whoever has a message sends it right away; a thread
+per connection only steps in when the network takes no more. Each message has a length and a checksum. The
 first one carries the shared key and the list the cluster was started with; it identifies the cluster, and a server with a
 different list is refused. Whatever cannot be delivered is dropped, Raft and the timeouts deal with it. Traffic is **not
 encrypted**, so the servers belong in a trusted network.
@@ -239,7 +244,7 @@ documents have been overwritten. The partition pauses during that last step; up 
   before it began. The last one is restored into another cluster, also with failures, and compared.
 - **`tests/e2e.py`**: the HTTP interface, backups including damaged files, and `kill -9` in the middle of writing.
 - **`tests/image.sh`**: the container image: start, restart, clean stop, backup and restore.
-- **`tests/mutants.py`**: plants 67 bugs and demands that the tests find every one.
+- **`tests/mutants.py`**: plants 79 bugs and demands that the tests find every one.
 
 GitHub runs all of this except the planted bugs for every pull request on Linux x86-64 and arm64, and without the chaos
 tests on macOS.

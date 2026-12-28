@@ -30,6 +30,7 @@ drives it: collect events, decide, store, send, apply.
   queueing for a lock to learn the result would mean sitting through the syncs of others.
 - A server that cannot store stops instead of confirming something it might forget.
 - Show a new term before sending anything in it, above all a vote. Strong reads rely on that, see `src/confirm.blood`.
+  `Engine.send_raft` keeps back everything else.
 - Members change one voter at a time, and only after the previous change is committed.
 - A blank server does not vote, see [blank servers](/decisions/blank-servers-do-not-vote.md).
 

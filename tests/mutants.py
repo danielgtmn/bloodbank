@@ -17,6 +17,7 @@ SPLIT = ["src/split_tests.blood"]
 BACKUP = ["src/export_tests.blood"]
 LOG = ["src/ledger_tests.blood", "src/journal_tests.blood", "src/engine_tests.blood"]
 RULES = ["src/raft/raft_tests.blood"]
+CONFIRM = ["src/confirm_tests.blood"]
 GROUPS = ["src/aggregate_tests.blood", "src/query_tests.blood"]
 # name, file, old, new, tests
 MUTANTS = [
@@ -44,6 +45,9 @@ MUTANTS = [
     ("raft: read before the first own entry", RAFT, "    if r.role != .Leader || r.term_at(r.commit) != r.term { return .None }", "    if r.role != .Leader { return .None }", SIM),
     ("raft: agreement of a minority is enough", "raft/lead.blood", "Config { voters: l.voters }.quorum()", "Config { voters: l.voters }.quorum() - 1", SIM),
     ("raft: answers before the first own entry", "raft/lead.blood", " && r.term_at(r.commit) == r.term", "", SIM),
+    ("raft: vote leaves before its term shows", "group.blood", "    e.lanes[partition].set_term(r.term)\n", "    defer e.lanes[partition].set_term(r.term)\n", CONFIRM),
+    ("raft: messages from a term that does not show yet", "group.blood", "    if m.term > e.lanes[partition].term_now() { return }\n", "", CONFIRM),
+    ("raft: leader of an outdated term answers", "confirm.blood", "if l.term == e.vouch(partition) { return lead }", "return lead", CONFIRM),
     ("raft: transfer replaces newer data", RAFT, "if index <= r.commit { return false }", "", RULES),
     ("raft: transfer keeps a contradicting log", RAFT, "if index <= r.last_index() && r.term_at(index) == term {", "if index <= r.last_index() {", RULES),
     ("raft: wrong position after compaction", RAFT, "if i >= drop { kept.push(e) }", "if i > drop { kept.push(e) }", SIM),
@@ -53,6 +57,9 @@ MUTANTS = [
     ("query: duplicate matches from arrays", "query.blood", "if in_range && std.bytes.cmp(other, key) is .Less { return false }", "", []),
     ("query: cut-off length of texts", "query.blood", "t.len() < INDEX_TEXT_BYTES", "t.len() <= INDEX_TEXT_BYTES", []),
     ("query: bounds in arrays combined", "query.blood", "if !f.path.has_items() {", "if true {", []),
+    ("query: empty copy passes for no data", "engine.blood", "if e.clustered() && p.applied().index == 0 { fail moved() }", "", GROUPS),
+    ("query: pages do not fit into one message", "engine.blood", "wanted[i] && bytes < SCAN_BYTES &&", "wanted[i] &&", CONFIRM),
+    ("groups: fields missing with an exact index", "partition.blood", "|| q.order is .Some(_) || grouped {", "|| q.order is .Some(_) {", GROUPS),
     ("groups: sums lose what does not fit", "aggregate.blood", "            parts[kept] = rest\n            kept += 1\n", "", GROUPS),
     ("groups: exact halves rounded wrongly", "aggregate.blood", "if twice == next - sum { sum = next }", "", GROUPS),
     ("groups: merging forgets the other sum", "aggregate.blood", "    for part in other.parts { add_exactly(mut t.parts, part) }\n", "", GROUPS),

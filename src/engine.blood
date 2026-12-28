@@ -27,6 +27,10 @@ priv const GROUPS_MS: u64 = 250
 /// Partial groups in one reply. With many partitions, all of them together may need [[SORT_BYTES]].
 priv const MIN_GROUPS_BYTES: u64 = 1_048_576
 priv const MAX_GROUPS_BYTES: u64 = 8_388_608
+/// A server reads no further partition for the same request after this time or this much data. The asking
+/// server waits for at most [[REPLY_MS]], and a message holds at most [[MAX_FRAME_BYTES]].
+priv const SCAN_MS: u64 = 2000
+priv const SCAN_BYTES: u64 = 16_777_216
 priv const MISSES_IN_A_ROW: u64 = 8
 priv const RETRY_EVERY: u64 = 64
 priv const NO_LEADER: u64 = 0xffff_ffff_ffff_ffff
@@ -599,14 +603,20 @@ priv fn Engine.answer(e: Engine, partition: u64, ask: Ask) -> Reply needs { std.
     let now = wall_ms()
     try {
         match ask {
-            .Doc { collection, pk, id } => e.lanes[partition].part.with { mut p => .Doc { doc: p.get(collection, pk, id, now)?, counter: p.counter() } }
+            .Doc { collection, pk, id } => e.lanes[partition].part.with { mut p =>
+                e.check_filled(p)?
+                .Doc { doc: p.get(collection, pk, id, now)?, counter: p.counter() }
+            }
             .Page { collection, source, from, room, range } => {
                 let q = Query.parse(parse_json(std.bytes.of_str(source))?, collection)?
                 let plan = q.plan(collection)
                 let at = if std.bytes.cmp(from, plan.from) is .Greater { from.clone() } else { plan.from.clone() }
                 e.read_own(partition, collection, q, plan, at, room, range)?
             }
-            .Changes { collection, after, room, range } => e.lanes[partition].part.with { mut p => .Page { page: p.changes(collection, after, room, now, range)?, counter: p.counter() } }
+            .Changes { collection, after, room, range } => e.lanes[partition].part.with { mut p =>
+                e.check_filled(p)?
+                .Page { page: p.changes(collection, after, room, now, range)?, counter: p.counter() }
+            }
             .Pin { first, known } => e.pin_export(partition, first, known)?
             .Catalog => .Catalog([c.encode() for c in e.lanes[partition].part.with { mut p => p.collections()? }])
             .Map => .Catalog([std.json.encode(t) for t in [e.lanes[partition].part.with { mut p => p.map()? }] if t is .Some(_)])
@@ -647,13 +657,19 @@ priv fn Engine.answer_groups(e: Engine, partition: u64, q: Query, g: Grouping, c
     }
 }
 
+/// A server that has to give up its copy puts an empty one in its place, which would look like no data.
+priv fn Engine.check_filled(e: Engine, p: Part) fails { Fault } { if e.clustered() && p.applied().index == 0 { fail moved() } }
+
 /// Reads a page from the data of this server, however up to date it is.
 priv fn Engine.read_own(e: Engine, partition: u64, c: Collection, q: Query, plan: Plan, from: [u8], room: u64, range: Range) -> Reply
     needs { std.sys.Fs, std.sys.Clock } fails { Fault }
 {
     let now = wall_ms()
     if q.grouping is .Some(g) { return e.answer_groups(partition, q, g, c, plan, from.to_vec(), room, now, range)? }
-    e.lanes[partition].part.with { mut p => .Page { page: p.read(q, c, plan, from, room, now, range)?, counter: p.counter() } }
+    e.lanes[partition].part.with { mut p =>
+        e.check_filled(p)?
+        .Page { page: p.read(q, c, plan, from, room, now, range)?, counter: p.counter() }
+    }
 }
 
 /// Reads from a partition, as up to date as requested.
@@ -679,17 +695,24 @@ priv fn Engine.scan(e: Engine, c: Collection, q: Query, plan: Plan, room: u64, p
     e.read_parts(c, q, plan, room, parts, sure)
 }
 
-/// The first pages of the partitions that are marked in `wanted`, from the data of this server.
-priv fn Engine.read_parts(e: Engine, c: Collection, q: Query, plan: Plan, room: u64, parts: Vec<(u64, Range, u64)>, wanted: Vec<bool>) -> Vec<Option<(Step.Page, u64)>>
+/// The first pages of the partitions that are marked in `wanted`, from the data of this server. The rest is
+/// missing if reading takes too long or yields too much.
+pub fn Engine.read_parts(e: Engine, c: Collection, q: Query, plan: Plan, room: u64, parts: Vec<(u64, Range, u64)>, wanted: Vec<bool>) -> Vec<Option<(Step.Page, u64)>>
     needs { std.sys.Fs, std.sys.Clock }
 {
-    let now = wall_ms()
+    let end = now_ms() + SCAN_MS
+    let bytes: u64 = 0
     let out: Vec<Option<(Step.Page, u64)>> = []
     for i in 0..parts.len() {
         let (id, range, _) = parts[i]
-        out.push(if !wanted[i] { .None } else {
-            match (try { e.lanes[id].part.with { mut p => (p.read(q, c, plan, plan.from, room, now, range)?, p.counter()) } }) { .Ok(got) => .Some(got), .Err(_) => .None }
-        })
+        let got: Option<(Step.Page, u64)> = .None
+        if wanted[i] && bytes < SCAN_BYTES && now_ms() < end {
+            if move (try e.read_own(id, c, q, plan, plan.from, room, range)) is .Ok(.Page { page, counter }) {
+                bytes += page.size()
+                got = .Some((page, counter))
+            }
+        }
+        out.push(got)
     }
     out
 }
@@ -699,11 +722,14 @@ priv fn Engine.is_fresh(e: Engine, partition: u64, level: Level) -> bool needs {
     let .AtLeast(floor) = level else { return false }
     if !e.hosts(partition) { return false }
     let end = now_ms() + CATCH_UP_MS
-    while e.lanes[partition].part.with({ mut p => p.counter() }) < floor {
+    loop {
+        let (filled, counter) = e.lanes[partition].part.with { mut p => (p.applied().index > 0, p.counter()) }
+        // This server is about to receive its copy or has just given it up. The others have the data.
+        if !filled { return false }
+        if counter >= floor { return true }
         if now_ms() >= end { return false }
         std.sys.Clock.sleep(std.time.millis(5))
     }
-    true
 }
 
 // Collections

@@ -413,6 +413,14 @@ pub struct Step.Page {
     pub docs_read: u64 = 0
 }
 
+/// About how much space the page takes in a message.
+pub fn Step.Page.size(page: Step.Page) -> u64 {
+    let n: u64 = 0
+    for h in page.hits { n += h.text.len() + h.sort_key.len() }
+    for g in page.groups { n += g.size() }
+    n
+}
+
 /// After a split, documents of the new partition stay here until they are cleaned up. Nobody may see them.
 priv fn is_own(own: Range, doc_tail: [u8]) -> bool {
     if own == (Range {}) { return true }

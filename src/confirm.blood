@@ -1,7 +1,7 @@
 /// Strong reads with a single round trip. A leader may answer once a majority has said, after the read
 /// began, that it still accepts the term of this leader. No clock is involved.
 ///
-/// Why that is enough: a server publishes its term before it sends a vote (see [[Engine.drive]]). If a newer
+/// Why that is enough: a server publishes its term before it sends a vote (see [[Engine.store_and_send]]). If a newer
 /// leader had confirmed something before the read began, a majority would have moved to a newer term by
 /// then, and one of them would be missing here. Whatever this leader or an earlier one has confirmed is
 /// already part of its data, because [[raft.Lead]] is only published after that.
