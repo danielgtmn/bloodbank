@@ -23,7 +23,11 @@ pub enum Ask {
 /// A request to another server. It handles it itself or refuses, but never forwards it.
 pub enum Request {
     Run { partition: u64, command: Vec<u8> }
-    Read { partition: u64, ask: Ask }
+    /// `vouch` is the term the asking server is in, see [[Engine.vouch]].
+    Read { partition: u64, ask: Ask, vouch: u64 }
+    /// The first page of the same query from several partitions, with the hashes expected in each and the
+    /// term the asking server is in. `leads` is the same question as in [[Frame.Confirm]].
+    Scan { collection: Collection, source: str, room: u64, parts: Vec<(u64, Range, u64)>, leads: Vec<(u64, u64)> }
     /// A piece of data for a server that has fallen too far behind.
     Chunk { partition: u64, transfer: u64, seq: u64, entries: Vec<(Vec<u8>, Vec<u8>)> }
     Finish { partition: u64, transfer: u64, chunks: u64, mark: Mark, config: raft.Config }
@@ -39,6 +43,8 @@ pub enum Frame {
     Raft { partition: u64, message: raft.Message }
     Request { ticket: Ticket, request: Request }
     Reply { ticket: Ticket, reply: Reply }
+    /// Asks whether the sender still leads these partitions in these terms, see [[Engine.confirm]].
+    Confirm { ticket: Ticket, leads: Vec<(u64, u64)> }
 }
 
 priv fn malformed() -> std.Malformed { std.Malformed { at: 0 } }
@@ -167,14 +173,33 @@ priv fn read_pairs(mut r: Reader) -> Vec<(Vec<u8>, Vec<u8>)> fails { std.Malform
     entries
 }
 
+priv fn put_leads(mut b: std.bytes.Bytes, leads: Vec<(u64, u64)>) {
+    b.push_u32_be(leads.len().to_u32())
+    for l in leads { b.push_u64_be(l.0); b.push_u64_be(l.1) }
+}
+
+priv fn read_leads(mut r: Reader) -> Vec<(u64, u64)> fails { std.Malformed } {
+    let n = r.count(MAX_CLUSTER_PARTITIONS + 1)?
+    [(r.u64()?, r.u64()?) for _ in 0..n]
+}
+
 priv fn put_request(mut b: std.bytes.Bytes, q: Request) {
     match q {
         .Run { partition, command } => { b.push_byte(0); b.push_u64_be(partition); put_bytes(mut b, command) }
-        .Read { partition, ask } => { b.push_byte(1); b.push_u64_be(partition); put_ask(mut b, ask) }
+        .Read { partition, ask, vouch } => { b.push_byte(1); b.push_u64_be(partition); put_ask(mut b, ask); b.push_u64_be(vouch) }
         .Chunk { partition, transfer, seq, entries } => {
             b.push_byte(2)
             for n in [partition, transfer, seq] { b.push_u64_be(n) }
             put_pairs(mut b, entries)
+        }
+        .Scan { collection, source, room, parts, leads } => {
+            b.push_byte(5)
+            put_bytes(mut b, collection.encode())
+            put_bytes(mut b, source)
+            b.push_u64_be(room)
+            b.push_u32_be(parts.len().to_u32())
+            for p in parts { for n in [p.0, p.1.first, p.1.last, p.2] { b.push_u64_be(n) } }
+            put_leads(mut b, leads)
         }
         .Export { export, from } => { b.push_byte(4); b.push_u64_be(export); put_bytes(mut b, from) }
         .Finish { partition, transfer, chunks, mark, config } => {
@@ -187,10 +212,18 @@ priv fn put_request(mut b: std.bytes.Bytes, q: Request) {
 priv fn read_request(mut r: Reader) -> Request fails { std.Malformed } {
     let kind = r.u8()?
     if kind == 4 { return .Export { export: r.u64()?, from: r.bytes()? } }
+    if kind == 5 {
+        let collection = read_collection(mut r)?
+        let source = r.text()?
+        let room = r.u64()?
+        let n = r.count(MAX_CLUSTER_PARTITIONS)?
+        let parts = [(r.u64()?, Range { first: r.u64()?, last: r.u64()? }, r.u64()?) for _ in 0..n]
+        return .Scan { collection, source, room, parts, leads: read_leads(mut r)? }
+    }
     let partition = r.u64()?
     match kind {
         0 => .Run { partition, command: r.bytes()? }
-        1 => .Read { partition, ask: read_ask(mut r)? }
+        1 => .Read { partition, ask: read_ask(mut r)?, vouch: r.u64()? }
         2 => {
             let transfer = r.u64()?
             let seq = r.u64()?
@@ -209,6 +242,28 @@ priv fn put_fault(mut b: std.bytes.Bytes, f: Fault) {
 }
 priv fn read_fault(mut r: Reader) -> Fault fails { std.Malformed } {
     Fault { status: r.u32()?.to_u16(), code: r.text()?, message: r.text()?, operation: read_opt(mut r)? }
+}
+
+priv fn put_page(mut b: std.bytes.Bytes, page: Step.Page, counter: u64) {
+    for n in [counter, page.keys_read, page.docs_read] { b.push_u64_be(n) }
+    match page.next { .Some(k) => { b.push_byte(1); put_bytes(mut b, k) }, .None => b.push_byte(0) }
+    b.push_u32_be(page.hits.len().to_u32())
+    for h in page.hits { put_bytes(mut b, h.text); put_bytes(mut b, h.sort_key) }
+    b.push_u32_be(page.groups.len().to_u32())
+    for g in page.groups { put_group(mut b, g) }
+}
+
+priv fn read_page(mut r: Reader) -> (Step.Page, u64) fails { std.Malformed } {
+    let counter = r.u64()?
+    let page = Step.Page { keys_read: r.u64()?, docs_read: r.u64()? }
+    if r.bool()? { page.next = .Some(r.bytes()?) }
+    let n = r.count(1_000_000)?
+    for _ in 0..n {
+        let text = r.text()?
+        page.hits.push(Hit { text, sort_key: r.bytes()? })
+    }
+    for _ in 0..r.count(1_000_000)? { page.groups.push(read_group(mut r)?) }
+    (page, counter)
 }
 
 priv fn put_reply(mut b: std.bytes.Bytes, a: Reply) {
@@ -241,12 +296,13 @@ priv fn put_reply(mut b: std.bytes.Bytes, a: Reply) {
         }
         .Page { page, counter } => {
             b.push_byte(5)
-            for n in [counter, page.keys_read, page.docs_read] { b.push_u64_be(n) }
-            match page.next { .Some(k) => { b.push_byte(1); put_bytes(mut b, k) }, .None => b.push_byte(0) }
-            b.push_u32_be(page.hits.len().to_u32())
-            for h in page.hits { put_bytes(mut b, h.text); put_bytes(mut b, h.sort_key) }
-            b.push_u32_be(page.groups.len().to_u32())
-            for g in page.groups { put_group(mut b, g) }
+            put_page(mut b, page, counter)
+        }
+        .Pages { all, agreed } => {
+            b.push_byte(9)
+            put_bool(mut b, agreed)
+            b.push_u32_be(all.len().to_u32())
+            for one in all { match one { .Some(p) => { b.push_byte(1); put_page(mut b, p.0, p.1) }, .None => b.push_byte(0) } }
         }
         .Catalog(all) => {
             b.push_byte(6)
@@ -292,15 +348,7 @@ priv fn read_reply(mut r: Reader) -> Reply fails { std.Malformed } {
             .Doc { doc, counter }
         }
         5 => {
-            let counter = r.u64()?
-            let page = Step.Page { keys_read: r.u64()?, docs_read: r.u64()? }
-            if r.bool()? { page.next = .Some(r.bytes()?) }
-            let n = r.count(1_000_000)?
-            for _ in 0..n {
-                let text = r.text()?
-                page.hits.push(Hit { text, sort_key: r.bytes()? })
-            }
-            for _ in 0..r.count(1_000_000)? { page.groups.push(read_group(mut r)?) }
+            let (page, counter) = read_page(mut r)?
             .Page { page, counter }
         }
         6 => {
@@ -311,6 +359,13 @@ priv fn read_reply(mut r: Reader) -> Reply fails { std.Malformed } {
         8 => {
             let entries = read_pairs(mut r)?
             .Entries { entries, next: if r.bool()? { .Some(r.bytes()?) } else { .None } }
+        }
+        9 => {
+            let agreed = r.bool()?
+            let n = r.count(MAX_CLUSTER_PARTITIONS)?
+            let all: Vec<Option<(Step.Page, u64)>> = []
+            for _ in 0..n { all.push(if r.bool()? { .Some(read_page(mut r)?) } else { .None }) }
+            .Pages { all, agreed }
         }
         _ => fail malformed()
     }
@@ -332,6 +387,11 @@ pub fn Frame.encode(f: Frame) -> Vec<u8> {
         .Raft { partition, message } => { b.push_byte(2); b.push_u64_be(partition); put_raft(mut b, message) }
         .Request { ticket, request } => { b.push_byte(3); b.push_u64_be(ticket.slot); b.push_u64_be(ticket.stamp); put_request(mut b, request) }
         .Reply { ticket, reply } => { b.push_byte(4); b.push_u64_be(ticket.slot); b.push_u64_be(ticket.stamp); put_reply(mut b, reply) }
+        .Confirm { ticket, leads } => {
+            b.push_byte(5)
+            for n in [ticket.slot, ticket.stamp] { b.push_u64_be(n) }
+            put_leads(mut b, leads)
+        }
     }
     let out = std.bytes.Bytes.with_capacity(FRAME_HEAD_BYTES + b.len())
     out.push_u32_be(b.len().to_u32())
@@ -350,6 +410,10 @@ pub fn Frame.decode(raw: [u8]) -> Frame fails { std.Malformed } {
         2 => .Raft { partition: r.u64()?, message: read_raft(mut r)? }
         3 => .Request { ticket: Ticket { slot: r.u64()?, stamp: r.u64()? }, request: read_request(mut r)? }
         4 => .Reply { ticket: Ticket { slot: r.u64()?, stamp: r.u64()? }, reply: read_reply(mut r)? }
+        5 => {
+            let ticket = Ticket { slot: r.u64()?, stamp: r.u64()? }
+            .Confirm { ticket, leads: read_leads(mut r)? }
+        }
         _ => fail malformed()
     }
     r.end()?

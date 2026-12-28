@@ -6,7 +6,7 @@ priv fn info(name: str, pk: str, exclude: Vec<str> = []) -> CollectionInfo {
 }
 
 priv fn change(e: Engine, coll: str, action: Action, text: str, guard: Guard = .Always) -> Written
-    needs { std.sys.Fs, std.sys.Clock } fails { Fault }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Fault }
 {
     let c = e.collection(coll)?
     let doc = prepare(parse_json(text)?, c, .None)?
@@ -16,19 +16,19 @@ priv fn change(e: Engine, coll: str, action: Action, text: str, guard: Guard = .
     out[0].clone()
 }
 
-priv fn delete(e: Engine, coll: str, pk: str, id: str, guard: Guard = .Always) needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+priv fn delete(e: Engine, coll: str, pk: str, id: str, guard: Guard = .Always) needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Fault } {
     let c = e.collection(coll)?
     let _ = e.write(Write { collection: c, pk: pk.clone(), changes: [Change { action: .Delete, id: id.clone(), doc: .None, guard: guard.clone() }], now: wall_ms() })?
 }
 
-priv fn run(e: Engine, coll: str, text: str) -> QueryResult needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+priv fn run(e: Engine, coll: str, text: str) -> QueryResult needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Fault } {
     let c = e.collection(coll)?
     let q = Query.parse(parse_json(text)?, c)?
     e.query(c, q)?
 }
 
 /// Adds `continuation` and reads to the end. Returns the ids in the order they were delivered.
-priv fn all_ids(e: Engine, coll: str, body: str, limit: u64) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+priv fn all_ids(e: Engine, coll: str, body: str, limit: u64) -> Vec<str> needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Fault } {
     let ids: Vec<str> = []
     let next: str = ""
     for _ in 0..10_000 {
@@ -53,7 +53,7 @@ priv fn status_of_write(r: Result<Written, Fault>) -> u64 {
 }
 
 test "create, read, update and delete, also after a restart" {
-    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
+    provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
         let last: u64 = 0
         {
             let e = Engine.open("/db", EngineOptions { partitions: .Some(4) })?
@@ -82,7 +82,7 @@ test "create, read, update and delete, also after a restart" {
 }
 
 test "the same id under different partition keys means different documents" {
-    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
+    provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
         let e = Engine.open("/db", EngineOptions { partitions: .Some(2) })?
         defer Engine.close(move e)
         e.create_collection(info("c", "a.pk"))?
@@ -93,7 +93,7 @@ test "the same id under different partition keys means different documents" {
 }
 
 test "ETag conditions" {
-    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
+    provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
         let e = Engine.open("/db", EngineOptions { partitions: .Some(1) })?
         defer Engine.close(move e)
         e.create_collection(info("c", "pk"))?
@@ -114,7 +114,7 @@ test "ETag conditions" {
 }
 
 test "a failed batch changes nothing, a successful one sees its own changes" {
-    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
+    provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
         let e = Engine.open("/db", EngineOptions { partitions: .Some(1) })?
         defer Engine.close(move e)
         e.create_collection(info("c", "pk"))?
@@ -143,7 +143,7 @@ test "a failed batch changes nothing, a successful one sees its own changes" {
 }
 
 test "dropped collections are gone at once and are cleaned up even after a restart" {
-    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
+    provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
         {
             let e = Engine.open("/db", EngineOptions { partitions: .Some(2) })?
             defer Engine.close(move e)
@@ -192,7 +192,7 @@ priv fn leftover(e: Engine, id: u32) -> u64 needs { std.sys.Fs } fails { kv.Erro
 }
 
 test "overwritten large documents are cleaned up, current ones stay" {
-    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
+    provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
         let e = Engine.open("/db", EngineOptions { partitions: .Some(1), durability: .Async })?
         defer Engine.close(move e)
         e.create_collection(info("c", "pk"))?
@@ -220,7 +220,7 @@ priv fn blob_bytes() -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
 }
 
 test "the number of partitions is fixed after creation" {
-    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
+    provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
         Engine.close(Engine.open("/db", EngineOptions { partitions: .Some(3) })?)
         let other = try { Engine.close(Engine.open("/db", EngineOptions { partitions: .Some(4) })?); false } catch { OpenFault { .. } => true, _ => ? }
         assert other
@@ -265,7 +265,7 @@ test "in a write group, every request only sees successful changes of the others
 }
 
 test "documents expire: first invisible, then removed" {
-    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
+    provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
         let e = Engine.open("/db", EngineOptions { partitions: .Some(2) })?
         defer Engine.close(move e)
         e.create_collection(CollectionInfo { name: "c", partition_key: "pk", ttl: 10 })?
@@ -294,7 +294,7 @@ test "documents expire: first invisible, then removed" {
 }
 
 test "the change feed returns every document with its last change" {
-    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
+    provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
         let e = Engine.open("/db", EngineOptions { partitions: .Some(3) })?
         defer Engine.close(move e)
         e.create_collection(info("c", "pk"))?
@@ -318,7 +318,7 @@ test "the change feed returns every document with its last change" {
 }
 
 test "a single server gets everything confirmed back from the log alone" (seed: u64) {
-    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
+    provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
         let options = EngineOptions { partitions: .Some(3), segment_bytes: 20_000 }
         {
             let e = Engine.open("/db", options)?
@@ -367,7 +367,7 @@ priv struct Known { docs: Map<str, u64> = Map.new(), unsure: Option<(str, u64)> 
 
 /// Compares the database with what is known and then writes until the power fails. With `fault`, the disk
 /// refuses to write at some point before that.
-priv fn until_power_loss(mut d: Dice, mut known: Known, fault: bool) needs { std.sim.Disk, std.sys.Random, std.sys.Clock, std.test.Asserts }
+priv fn until_power_loss(mut d: Dice, mut known: Known, fault: bool) needs { std.sys.Net, std.sim.Disk, std.sys.Random, std.sys.Clock, std.test.Asserts }
     fails { Fault, OpenFault, std.sys.IoError }
 {
     provide { std.sys.SimFs } {
@@ -413,7 +413,7 @@ priv fn until_power_loss(mut d: Dice, mut known: Known, fault: bool) needs { std
 
 @timeout(ms: 300000)
 test "a power loss takes nothing that was confirmed" (seed: u64) {
-    provide { std.sim.SimDisk, std.sys.Random.Live, std.sys.Clock.Test } {
+    provide { std.sys.Net.Live, std.sim.SimDisk, std.sys.Random.Live, std.sys.Clock.Test } {
         let d = Dice { x: seed * 7919 + 5 }
         let known = Known {}
         for _ in 0..12 { until_power_loss(mut d, mut known, false)? }
@@ -423,7 +423,7 @@ test "a power loss takes nothing that was confirmed" (seed: u64) {
 
 @timeout(ms: 300000)
 test "a write error followed by a power loss takes nothing that was confirmed" (seed: u64) {
-    provide { std.sim.SimDisk, std.sys.Random.Live, std.sys.Clock.Test } {
+    provide { std.sys.Net.Live, std.sim.SimDisk, std.sys.Random.Live, std.sys.Clock.Test } {
         let d = Dice { x: seed * 104729 + 11 }
         let known = Known {}
         for _ in 0..12 { until_power_loss(mut d, mut known, true)? }
@@ -432,7 +432,7 @@ test "a write error followed by a power loss takes nothing that was confirmed" (
 }
 
 test "the reactor only answers from memory and never waits for a partition" {
-    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
+    provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
         let e = Engine.open("/db", EngineOptions { partitions: .Some(1) })?
         defer Engine.close(move e)
         assert e.get_at_once("customers", "x", "1")? is .None

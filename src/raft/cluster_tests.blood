@@ -156,6 +156,13 @@ priv fn Cluster.settle(mut c: Cluster, at: u64) {
             c.broken = "a committed entry has changed"
         }
     }
+    // Whoever may answer a strong read by the rule of [[Lead]] must know everything that is committed.
+    for l in c.nodes {
+        let .Some(lead) = l.lead() else { continue }
+        let agreeing: u64 = 0
+        for o in c.nodes { if o.term == lead.term { agreeing |= 1 << o.id } }
+        if lead.is_backed(agreeing) && l.commit < c.fixed.len() { c.broken = "a leader with a majority behind it misses a committed entry" }
+    }
     let done = std.mem.take(mut c.nodes[at].ready_reads)
     for r in done {
         for s in c.started {
@@ -310,6 +317,23 @@ priv fn Cluster.shuffle(mut c: Cluster, mut d: Dice, cut: u64) {
     }
 }
 
+/// A strong read that collects agreement one server at a time, in any order. `floor` is what was committed
+/// when it began. `known` is what the leader had committed when it was asked.
+priv struct Question { floor: u64, lead: Option<Lead> = .None, known: u64 = 0, terms: Vec<(u64, u64)> = [] }
+
+/// Asks server `i`. Returns whether the read is answered.
+priv fn Question.ask(mut q: Question, n: Raft) -> bool {
+    q.terms.push((n.id, n.term))
+    if q.lead is .None && n.lead() is .Some(l) {
+        q.lead = .Some(l)
+        q.known = n.commit
+    }
+    let .Some(l) = q.lead else { return false }
+    let agreeing: u64 = 0
+    for t in q.terms { if t.1 == l.term { agreeing |= 1 << t.0 } }
+    l.is_backed(agreeing)
+}
+
 @timeout(ms: 300000)
 test "simulation: loss, duplication, partitions and crashes break nothing, and it recovers" (seed: u64) {
     let d = Dice { x: seed * 7_368_787 + 5 }
@@ -319,6 +343,7 @@ test "simulation: loss, duplication, partitions and crashes break nothing, and i
     let snapshots: u64 = 0
     let changes: u64 = 0
     let retired: u64 = 0
+    let answered: u64 = 0
     for round in 0..30 {
         let size: u64 = 5
         let c = Cluster.new(size, if round % 2 == 0 { 3 } else { 5 })
@@ -326,7 +351,17 @@ test "simulation: loss, duplication, partitions and crashes break nothing, and i
         for n in mut c.nodes { n.max_batch = 1 + d.roll(3) }
         let paces = [Pace.new(d.roll(1000)) for _ in 0..size]
         let cut: u64 = 0
+        let questions: Vec<Question> = []
         for _ in 0..1500 {
+            if d.roll(8) == 0 { questions.push(Question { floor: c.fixed.len() }) }
+            if questions.len() > 0 {
+                let k = d.roll(questions.len())
+                if questions[k].ask(c.nodes[d.roll(size)]) {
+                    assert questions[k].known >= questions[k].floor
+                    answered += 1
+                    let _ = questions.remove(k)?
+                }
+            }
             match d.roll(40) {
                 0 => cut = if d.roll(2) == 0 { 0 } else { d.roll(1 << size) }
                 1 => if d.roll(5) == 0 { c.apply(.Crash(d.roll(size))) }
@@ -404,7 +439,7 @@ test "simulation: loss, duplication, partitions and crashes break nothing, and i
         for n in c.nodes { if c.nodes[leader].config.has(n.id) { assert n.commit == index && n.last_index() == index } }
     }
     // Otherwise the run would not have tested anything. On average at least one election per round.
-    assert elections > 30 && progress > 300 && reads > 30 && snapshots > 30 && changes > 50 && retired > 10
+    assert elections > 30 && progress > 300 && reads > 30 && snapshots > 30 && changes > 50 && retired > 10 && answered > 100
 }
 
 /// Delivers what is in flight from `from` to `to`. Replies to it stay on the network.

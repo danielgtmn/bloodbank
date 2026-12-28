@@ -83,7 +83,7 @@ priv fn Engine.answer_all(e: Engine, mut tickets: Vec<Ticket>, reply: Reply) {
 
 /// Drives the group until the scope is cancelled. If storing fails, the whole server stops: it might
 /// have forgotten whatever it would still confirm after that.
-pub fn Engine.run_group(e: Engine, partition: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+pub fn Engine.run_group(e: Engine, partition: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } {
     try { e.drive(partition)? } catch {
         err => e.fail_stop("Partition $partition can no longer be stored ($err).")
     }
@@ -92,12 +92,13 @@ pub fn Engine.run_group(e: Engine, partition: u64) needs { std.sys.Fs, std.sys.C
     let _ = e.lanes[partition].events.drain(mut left)
     for ev in left { if ev is .Propose { ticket, .. } | .Barrier { ticket } { e.waiters.answer(ticket, .NotLeader(.None)) } }
     e.lanes[partition].set_leader(.None)
+    e.lanes[partition].set_lead(.None)
     e.lanes[partition].set_active(false)
 }
 
 priv fn roll() -> u64 needs { std.sys.Random } { u64_of(std.sys.Random.bytes(8) ?? []) }
 
-priv fn Engine.drive(e: Engine, partition: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { kv.Error } {
+priv fn Engine.drive(e: Engine, partition: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } fails { kv.Error } {
     let (journal, saved) = Journal.open(e.ledger, partition)
     let r = raft.Raft.new(e.cluster.me, MAX_SERVERS, saved)
     let d = Desk { partition, shipping: Vec.filled(MAX_SERVERS, false) }
@@ -128,21 +129,37 @@ priv fn Engine.drive(e: Engine, partition: u64) needs { std.sys.Fs, std.sys.Cloc
                 }
             }
         }
-        // The order matters: store first, then send. The only exception are new entries of a leader. The
-        // followers may store them while this server does; a reply is not looked at before the next
-        // turn, so the own copy never counts before it is durable.
-        let later: Vec<raft.Message> = []
-        for m in std.mem.take(mut r.outbox) {
-            if m.body is .Append { .. } && journal.term() == r.term { e.peers.send(m.to, .Raft { partition, message: m.clone() }) } else { later.push(m.clone()) }
-        }
-        journal.save(e.ledger, mut r, journal.state())?
-        for m in later { e.peers.send(m.to, .Raft { partition, message: m.clone() }) }
+        e.store_and_send(partition, mut r, mut journal)?
         e.lanes[partition].set_leader(r.leader)
-        e.lanes[partition].set_term(r.term)
         e.apply(mut d, r)?
         e.release_readers(mut d, mut r)
         e.ship_and_compact(mut d, mut r, mut journal)?
     }
+}
+
+/// Shows the term, stores what is new and sends. The order matters.
+///
+/// Before anything is sent, above all a vote, the term must be visible: others rely on this server not
+/// having voted in a later term than the one it shows, see confirm.blood.
+///
+/// Nothing is sent before it is stored. The only exception are new entries of a leader. The followers may
+/// store them while this server does; a reply is not looked at before the next turn, so the own copy never
+/// counts before it is durable.
+pub fn Engine.store_and_send(e: Engine, partition: u64, mut r: raft.Raft, mut journal: Journal) needs { std.sys.Fs, std.sys.Net } fails { kv.Error } {
+    e.lanes[partition].set_term(r.term)
+    let later: Vec<raft.Message> = []
+    for m in std.mem.take(mut r.outbox) {
+        if m.body is .Append { .. } && journal.term() == r.term { e.send_raft(partition, m) } else { later.push(m.clone()) }
+    }
+    journal.save(e.ledger, mut r, journal.state())?
+    for m in later { e.send_raft(partition, m) }
+}
+
+/// Keeps back what is from a term this server does not show yet. That never happens as long as
+/// [[Engine.store_and_send]] keeps to its order.
+pub fn Engine.send_raft(e: Engine, partition: u64, m: raft.Message) needs { std.sys.Net } {
+    if m.term > e.lanes[partition].term_now() { return }
+    e.peers.send(m.to, .Raft { partition, message: m.clone() })
 }
 
 priv fn Engine.take_events(e: Engine, mut d: Desk, mut r: raft.Raft, mut journal: Journal, mut events: Vec<Event>)
@@ -236,6 +253,7 @@ priv fn Engine.apply(e: Engine, mut d: Desk, r: raft.Raft) needs { std.sys.Fs, s
 /// Lets reads proceed whose state is confirmed and applied.
 priv fn Engine.release_readers(e: Engine, mut d: Desk, mut r: raft.Raft) {
     let applied = e.lanes[d.partition].part.with { mut p => p.applied().index }
+    e.lanes[d.partition].set_lead(if applied >= r.commit { r.lead() } else { .None })
     for ready in std.mem.take(mut r.ready_reads) {
         for a in mut d.asked { if a.at == ready.id { d.confirmed.push(Readers { at: ready.index, tickets: std.mem.take(mut a.tickets) }) } }
     }
@@ -360,7 +378,7 @@ priv fn Engine.ask_for(e: Engine, mut d: Desk, c: MapChange) {
 }
 
 /// Passes on what the leaders of partitions want to change in the map.
-pub fn Engine.run_chores(e: Engine) needs { std.sys.Fs, std.sys.Clock } {
+pub fn Engine.run_chores(e: Engine) needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
     while !std.tasks.scope_cancelled() {
         // If it fails, the leader asks again.
         if e.chores.recv_timeout(200_000_000) is .Ok(c) { let _ = e.change_map(c) ?? 0 }
@@ -408,7 +426,7 @@ priv fn Engine.copy_half(e: Engine, parent: u64, path: str, half: Range) needs {
 
 /// Whether the copy on this server has been out of place for a while, according to the server in charge of
 /// the map and not only to the own, possibly outdated one.
-priv fn Engine.is_unwanted(e: Engine, mut d: Desk, r: raft.Raft) -> bool needs { std.sys.Fs, std.sys.Clock } {
+priv fn Engine.is_unwanted(e: Engine, mut d: Desk, r: raft.Raft) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
     let belongs = e.map.with { mut t => t.servers.is_empty() || t.belongs(d.partition, e.cluster.me) || t.placement(d.partition) is .None }
     if belongs || r.role == .Leader || d.partition == e.meta() {
         d.unwanted = 0
@@ -440,7 +458,7 @@ priv fn Engine.retire(e: Engine, partition: u64, mut journal: Journal) needs { s
 // Transferring data
 
 /// Sends data to servers that have fallen behind, one after the other.
-pub fn Engine.run_shipper(e: Engine) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+pub fn Engine.run_shipper(e: Engine) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } {
     while !std.tasks.scope_cancelled() {
         let next = e.shipments.recv_timeout(200_000_000)
         let .Ok(s) = next else { continue }
@@ -453,7 +471,7 @@ pub fn Engine.run_shipper(e: Engine) needs { std.sys.Fs, std.sys.Clock, std.sys.
     }
 }
 
-priv fn Engine.ship(e: Engine, s: Shipment) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Fault } {
+priv fn Engine.ship(e: Engine, s: Shipment) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } fails { Fault } {
     let to = s.member
     let transfer = roll() | 1
     let (snap, mark, config) = e.lanes[s.partition].part.with { mut p => p.pin() }
@@ -477,7 +495,7 @@ priv fn Engine.read_chunk(e: Engine, partition: u64, snap: kv.Snapshot, from: [u
 
 pub fn Engine.unpin(e: Engine, partition: u64, move snap: kv.Snapshot) { e.lanes[partition].part.with { mut p => p.unpin(move snap) } }
 
-priv fn Engine.expect_ready(e: Engine, to: u64, q: Request) needs { std.sys.Clock } fails { Fault } {
+priv fn Engine.expect_ready(e: Engine, to: u64, q: Request) needs { std.sys.Net, std.sys.Clock } fails { Fault } {
     if !(e.call(to, q, { => false })? is .Some(.Ready)) { fail unknown_outcome() }
 }
 
@@ -538,7 +556,7 @@ priv fn Engine.complete_transfer(e: Engine, partition: u64, transfer: u64, chunk
 // Connecting to the other servers
 
 /// Distributes what arrives from `from`. Must not wait, otherwise the connection stalls.
-pub fn Engine.on_frame(e: Engine, from: u64, f: Frame) {
+pub fn Engine.on_frame(e: Engine, from: u64, f: Frame) needs { std.sys.Net } {
     match f {
         .Raft { partition, message } => {
             // Otherwise a misconfigured server could vote on behalf of another one.
@@ -554,15 +572,16 @@ pub fn Engine.on_frame(e: Engine, from: u64, f: Frame) {
             e.peers.send(from, .Reply { ticket, reply: .Failed(busy()) })
         }
         .Reply { ticket, reply } => e.waiters.answer(ticket, reply.clone())
+        .Confirm { ticket, leads } => e.peers.send(from, .Reply { ticket, reply: e.agree(leads) })
         .Hello { .. } | .Ping => {}
     }
 }
 
 /// Handles requests from other servers.
-pub fn Engine.run_inbound(e: Engine) needs { std.sys.Fs, std.sys.Clock } {
+pub fn Engine.run_inbound(e: Engine) needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
     while !std.tasks.scope_cancelled() {
         if e.inbound.recv_timeout(200_000_000) is .Ok(job) {
-            let reply = e.serve(job.request)
+            let reply = e.serve(job.request, job.from)
             e.peers.send(job.from, .Reply { ticket: job.ticket, reply })
         }
     }

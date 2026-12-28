@@ -27,6 +27,10 @@ priv const GROUPS_MS: u64 = 250
 /// Partial groups in one reply. With many partitions, all of them together may need [[SORT_BYTES]].
 priv const MIN_GROUPS_BYTES: u64 = 1_048_576
 priv const MAX_GROUPS_BYTES: u64 = 8_388_608
+/// A server reads no further partition for the same request after this time or this much data. The asking
+/// server waits for at most [[REPLY_MS]], and a message holds at most [[MAX_FRAME_BYTES]].
+priv const SCAN_MS: u64 = 2000
+priv const SCAN_BYTES: u64 = 16_777_216
 priv const MISSES_IN_A_ROW: u64 = 8
 priv const RETRY_EVERY: u64 = 64
 priv const NO_LEADER: u64 = 0xffff_ffff_ffff_ffff
@@ -67,6 +71,8 @@ pub struct Lane {
     leader: std.sync.Atomic<u64>
     /// Counts elections. A number that keeps growing points to an overloaded server or network.
     term: std.sync.Atomic<u64>
+    /// Set while this server may answer strong reads, see confirm.blood.
+    lead: std.sync.Mutex<Option<raft.Lead>>
     /// Whether a thread is driving the group, and whether one should.
     active: std.sync.Atomic<bool>
     wanted: std.sync.Atomic<bool>
@@ -174,10 +180,11 @@ priv fn current_state(dir: str, partition: u64, ledger: Ledger) -> u64 needs { s
 
 priv fn close_lanes(move lanes: Vec<Lane>) needs { std.sys.Fs } {
     Vec.drain_with<Lane>(move lanes) { move lane =>
-        let Lane { part, queue, solo, events, leader: _, term: _, active: _, wanted: _, trim, incoming, misses: _ } = move lane
+        let Lane { part, queue, solo, events, leader: _, term: _, lead, active: _, wanted: _, trim, incoming, misses: _ } = move lane
         let _ = std.sync.Mutex.into_inner<Option<Vec<u8>>>(move trim)
         let _ = std.sync.Mutex.into_inner<Queue>(move queue)
         let _ = std.sync.Mutex.into_inner<Solo>(move solo)
+        let _ = std.sync.Mutex.into_inner<Option<raft.Lead>>(move lead)
         std.sync.Channel.release<Event>(move events)
         Incoming.close(std.sync.Mutex.into_inner<Incoming>(move incoming))
         Part.close(std.sync.Mutex.into_inner<Part>(move part))
@@ -228,6 +235,7 @@ pub fn Engine.open(dir: str, options: EngineOptions = EngineOptions {}) -> Engin
             events: std.sync.Channel.new<Event>(8192)
             leader: std.sync.Atomic.new<u64>(NO_LEADER)
             term: std.sync.Atomic.new<u64>(0)
+            lead: std.sync.Mutex.new<Option<raft.Lead>>(.None)
             active: std.sync.Atomic.new<bool>(false)
             wanted: std.sync.Atomic.new<bool>(has_log)
             trim: std.sync.Mutex.new<Option<Vec<u8>>>(.None)
@@ -299,7 +307,7 @@ priv fn prepare_part(mut part: Part, ledger: Ledger, map: Topology, id: u64, clu
     true
 }
 
-pub fn Engine.close(move e: Engine) needs { std.sys.Fs } {
+pub fn Engine.close(move e: Engine) needs { std.sys.Net, std.sys.Fs } {
     e.release_exports { _ => true }
     if !e.clustered() { for i in 0..e.lanes.len_linear() { e.let_go(i) ?? () } }
     let Engine { exports, lanes, catalog, peers, waiters, inbound, shipments, chores, broken, ledger, map, .. } = move e
@@ -369,7 +377,7 @@ priv fn busy() -> Fault {
 }
 
 /// Runs a command and only returns once it is as durable as configured.
-pub fn Engine.run(e: Engine, partition: u64, move c: Command) -> Outcome needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+pub fn Engine.run(e: Engine, partition: u64, move c: Command) -> Outcome needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Fault } {
     let reply: Reply = if e.clustered() { e.route(partition, .Run { partition, command: c.encode() })? } else { e.run_alone(partition, move c) }
     match move reply {
         .Outcome(o) => {
@@ -492,8 +500,9 @@ pub fn Lane.set_active(lane: Lane, on: bool) { lane.active.store(on, .Release) }
 /// Asks for a thread to drive the group.
 pub fn Lane.want(lane: Lane) { lane.wanted.store(true, .Release) }
 pub fn Lane.take_wanted(lane: Lane) -> bool { lane.wanted.swap(false, .AcqRel) }
-priv fn Lane.term_now(lane: Lane) -> u64 { lane.term.load(.Relaxed) }
-pub fn Lane.set_term(lane: Lane, term: u64) { lane.term.store(term, .Relaxed) }
+pub fn Lane.term_now(lane: Lane) -> u64 { lane.term.load(.SeqCst) }
+pub fn Lane.set_term(lane: Lane, term: u64) { lane.term.store(term, .SeqCst) }
+pub fn Lane.set_lead(lane: Lane, lead: Option<raft.Lead>) { lane.lead.with { mut l => l = lead } }
 
 /// Trying to read from memory in vain is not free. Where most data is on disk, only try now and then.
 priv fn Lane.worth_trying(lane: Lane) -> bool {
@@ -507,7 +516,7 @@ priv fn Lane.tried(lane: Lane, found: bool) {
 }
 
 /// Takes a request to the leader of the partition and waits for the reply.
-priv fn Engine.route(e: Engine, partition: u64, q: Request) -> Reply needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+priv fn Engine.route(e: Engine, partition: u64, q: Request) -> Reply needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Fault } {
     let end = now_ms() + ROUTE_MS
     let others = e.candidates(partition)
     let writes = q is .Run { .. }
@@ -524,7 +533,7 @@ priv fn Engine.route(e: Engine, partition: u64, q: Request) -> Reply needs { std
             turn += 1
             others[turn % others.len()]
         }
-        let reply: Option<Reply> = if to == e.cluster.me { .Some(e.serve(q)) } else if !e.peers.is_reachable(to) { .Some(.NotLeader(.None)) } else {
+        let reply: Option<Reply> = if to == e.cluster.me { .Some(e.serve(q, to)) } else if !e.peers.is_reachable(to) { .Some(.NotLeader(.None)) } else {
             // Once a new leader appears, the old one will not answer any more. What counts is a change
             // since the start: `to` may come from a server that knows more than this one.
             e.call(to, q, { => { let now = e.lanes[partition].leader_now(); now != known && now != NO_LEADER && now != to } })?
@@ -547,25 +556,33 @@ priv fn Engine.route(e: Engine, partition: u64, q: Request) -> Reply needs { std
 }
 
 /// Sends a request to another server.
-pub fn Engine.call(e: Engine, to: u64, q: Request, give_up: () -> bool) -> Option<Reply> needs { std.sys.Clock } fails { Fault } {
+pub fn Engine.call(e: Engine, to: u64, q: Request, give_up: () -> bool) -> Option<Reply> needs { std.sys.Net, std.sys.Clock } fails { Fault } {
     let .Some(ticket) = e.waiters.open() else { fail busy() }
     e.peers.send(to, .Request { ticket, request: q.clone() })
     e.waiters.wait(ticket, REPLY_MS, give_up)
 }
 
-/// Handles a request here without forwarding it.
-pub fn Engine.serve(e: Engine, q: Request) -> Reply needs { std.sys.Fs, std.sys.Clock } {
+/// Handles a request from server `sender` here without forwarding it.
+pub fn Engine.serve(e: Engine, q: Request, sender: u64) -> Reply needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
     match q {
         .Run { partition, command } => {
             if partition >= e.lanes.len_linear() || !e.hosts(partition) { return .NotLeader(.None) }
             e.submit(partition, { ticket => .Propose { command: command.clone(), ticket } }) ?? .Failed(unknown_outcome())
         }
-        .Read { partition, ask } => {
+        .Read { partition, ask, vouch } => {
             if partition >= e.lanes.len_linear() || !e.hosts(partition) { return .NotLeader(.None) }
+            if e.is_vouched(partition, sender, vouch) || e.confirm([partition])[0] { return e.answer(partition, ask) }
             match e.submit(partition, { ticket => .Barrier { ticket } }) {
                 .Some(.Ready) => e.answer(partition, ask)
                 .Some(other) => other.clone()
                 .None => .NotLeader(.None)
+            }
+        }
+        .Scan { collection, source, room, parts, leads } => {
+            for p in parts { if p.0 >= e.lanes.len_linear() { return .NotLeader(.None) } }
+            match (try { Query.parse(parse_json(std.bytes.of_str(source))?, collection)? }) {
+                .Ok(query) => .Pages { all: e.scan(collection, query, query.plan(collection), room, parts, sender), agreed: e.agree(leads) is .Ready }
+                .Err(fault) => .Failed(fault)
             }
         }
         .Export { export, from } => e.read_export(export, from)
@@ -586,15 +603,20 @@ priv fn Engine.answer(e: Engine, partition: u64, ask: Ask) -> Reply needs { std.
     let now = wall_ms()
     try {
         match ask {
-            .Doc { collection, pk, id } => e.lanes[partition].part.with { mut p => .Doc { doc: p.get(collection, pk, id, now)?, counter: p.counter() } }
+            .Doc { collection, pk, id } => e.lanes[partition].part.with { mut p =>
+                e.check_filled(p)?
+                .Doc { doc: p.get(collection, pk, id, now)?, counter: p.counter() }
+            }
             .Page { collection, source, from, room, range } => {
                 let q = Query.parse(parse_json(std.bytes.of_str(source))?, collection)?
                 let plan = q.plan(collection)
                 let at = if std.bytes.cmp(from, plan.from) is .Greater { from.clone() } else { plan.from.clone() }
-                if q.grouping is .Some(g) { return e.answer_groups(partition, q, g, collection, plan, at, room, now, range)? }
-                e.lanes[partition].part.with { mut p => .Page { page: p.read(q, collection, plan, at, room, now, range)?, counter: p.counter() } }
+                e.read_own(partition, collection, q, plan, at, room, range)?
             }
-            .Changes { collection, after, room, range } => e.lanes[partition].part.with { mut p => .Page { page: p.changes(collection, after, room, now, range)?, counter: p.counter() } }
+            .Changes { collection, after, room, range } => e.lanes[partition].part.with { mut p =>
+                e.check_filled(p)?
+                .Page { page: p.changes(collection, after, room, now, range)?, counter: p.counter() }
+            }
             .Pin { first, known } => e.pin_export(partition, first, known)?
             .Catalog => .Catalog([c.encode() for c in e.lanes[partition].part.with { mut p => p.collections()? }])
             .Map => .Catalog([std.json.encode(t) for t in [e.lanes[partition].part.with { mut p => p.map()? }] if t is .Some(_)])
@@ -635,38 +657,62 @@ priv fn Engine.answer_groups(e: Engine, partition: u64, q: Query, g: Grouping, c
     }
 }
 
+/// A server that has to give up its copy puts an empty one in its place, which would look like no data.
+priv fn Engine.check_filled(e: Engine, p: Part) fails { Fault } { if e.clustered() && p.applied().index == 0 { fail moved() } }
+
+/// Reads a page from the data of this server, however up to date it is.
+priv fn Engine.read_own(e: Engine, partition: u64, c: Collection, q: Query, plan: Plan, from: [u8], room: u64, range: Range) -> Reply
+    needs { std.sys.Fs, std.sys.Clock } fails { Fault }
+{
+    let now = wall_ms()
+    if q.grouping is .Some(g) { return e.answer_groups(partition, q, g, c, plan, from.to_vec(), room, now, range)? }
+    e.lanes[partition].part.with { mut p =>
+        e.check_filled(p)?
+        .Page { page: p.read(q, c, plan, from, room, now, range)?, counter: p.counter() }
+    }
+}
+
 /// Reads from a partition, as up to date as requested.
-pub fn Engine.read(e: Engine, partition: u64, ask: Ask, level: Level) -> Reply needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+pub fn Engine.read(e: Engine, partition: u64, ask: Ask, level: Level) -> Reply needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Fault } {
     let reply = if !e.clustered() { e.answer(partition, ask) } else if e.is_fresh(partition, level) { e.answer(partition, ask) } else {
-        e.route(partition, .Read { partition, ask: ask.clone() })?
+        e.route(partition, .Read { partition, ask: ask.clone(), vouch: e.vouch(partition) })?
     }
     if reply is .Failed(f) { fail f.clone() }
     reply
 }
 
-/// Reads from several partitions at once, `.Strong` in a cluster. A missing reply means that somebody
-/// has to ask that partition again.
-priv fn Engine.read_together(e: Engine, asks: Vec<(u64, Ask)>) -> Vec<Option<Reply>> needs { std.sys.Fs, std.sys.Clock } {
-    let sent: Vec<(u64, u64, Option<Ticket>)> = []
-    for a in asks {
-        let p = a.0
-        let to = e.lanes[p].leader_now()
-        let ticket: Option<Ticket> = if to == NO_LEADER { .None } else { e.waiters.open() }
-        if ticket is .Some(t) {
-            if to != e.cluster.me { e.peers.send(to, .Request { ticket: t, request: .Read { partition: p, ask: a.1.clone() } }) } else {
-                if e.lanes[p].events.try_send(.Barrier { ticket: t }) is .Err(_) { e.waiters.answer(t, .NotLeader(.None)) }
+/// The first page of a query from each of several partitions, `.Strong` in a cluster. Where this server does
+/// not lead for sure, the page is missing and the partition has to be asked on its own.
+priv fn Engine.scan(e: Engine, c: Collection, q: Query, plan: Plan, room: u64, parts: Vec<(u64, Range, u64)>, sender: u64) -> Vec<Option<(Step.Page, u64)>>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock }
+{
+    let sure = [e.is_vouched(p.0, sender, p.2) for p in parts]
+    let open = [i for i in 0..parts.len() if !sure[i]]
+    if open.len() > 0 {
+        let confirmed = e.confirm([parts[i].0 for i in open])
+        for k in 0..open.len() { sure[open[k]] = confirmed[k] }
+    }
+    e.read_parts(c, q, plan, room, parts, sure)
+}
+
+/// The first pages of the partitions that are marked in `wanted`, from the data of this server. The rest is
+/// missing if reading takes too long or yields too much.
+pub fn Engine.read_parts(e: Engine, c: Collection, q: Query, plan: Plan, room: u64, parts: Vec<(u64, Range, u64)>, wanted: Vec<bool>) -> Vec<Option<(Step.Page, u64)>>
+    needs { std.sys.Fs, std.sys.Clock }
+{
+    let end = now_ms() + SCAN_MS
+    let bytes: u64 = 0
+    let out: Vec<Option<(Step.Page, u64)>> = []
+    for i in 0..parts.len() {
+        let (id, range, _) = parts[i]
+        let got: Option<(Step.Page, u64)> = .None
+        if wanted[i] && bytes < SCAN_BYTES && now_ms() < end {
+            if move (try e.read_own(id, c, q, plan, plan.from, room, range)) is .Ok(.Page { page, counter }) {
+                bytes += page.size()
+                got = .Some((page, counter))
             }
         }
-        sent.push((p, to, ticket))
-    }
-    let out: Vec<Option<Reply>> = []
-    for i in 0..sent.len() {
-        let (p, to, ticket) = sent[i]
-        let reply: Option<Reply> = .None
-        if ticket is .Some(t) { reply = e.waiters.wait(t, REPLY_MS, { => e.lanes[p].leader_now() != to }) }
-        if reply is .Some(.Ready) { reply = .Some(e.answer(p, asks[i].1)) }
-        if reply is .Some(.NotLeader(_)) { reply = .None }
-        out.push(reply)
+        out.push(got)
     }
     out
 }
@@ -676,11 +722,14 @@ priv fn Engine.is_fresh(e: Engine, partition: u64, level: Level) -> bool needs {
     let .AtLeast(floor) = level else { return false }
     if !e.hosts(partition) { return false }
     let end = now_ms() + CATCH_UP_MS
-    while e.lanes[partition].part.with({ mut p => p.counter() }) < floor {
+    loop {
+        let (filled, counter) = e.lanes[partition].part.with { mut p => (p.applied().index > 0, p.counter()) }
+        // This server is about to receive its copy or has just given it up. The others have the data.
+        if !filled { return false }
+        if counter >= floor { return true }
         if now_ms() >= end { return false }
         std.sys.Clock.sleep(std.time.millis(5))
     }
-    true
 }
 
 // Collections
@@ -702,7 +751,7 @@ priv fn Engine.set_map(e: Engine, move t: Topology) {
 }
 
 /// Fetches the cluster map from the server in charge.
-pub fn Engine.refresh_map(e: Engine) needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+pub fn Engine.refresh_map(e: Engine) needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Fault } {
     if !e.clustered() { return }
     if e.read(e.meta(), .Map, .Strong)? is .Catalog(texts) {
         if texts.is_empty() { fail no_leader() }
@@ -711,7 +760,7 @@ pub fn Engine.refresh_map(e: Engine) needs { std.sys.Fs, std.sys.Clock } fails {
 }
 
 /// Changes the cluster map and returns the id of what was created, or 0.
-pub fn Engine.change_map(e: Engine, c: MapChange) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+pub fn Engine.change_map(e: Engine, c: MapChange) -> u64 needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Fault } {
     if !e.clustered() { fail bad_request("This server is not part of a cluster. Start it with --peers to make it one that can grow.") }
     let done = e.run(e.meta(), .Change(c.clone()))?
     e.refresh_map() ?? ()
@@ -732,7 +781,7 @@ priv fn Engine.set_catalog(e: Engine, move all: Vec<Collection>) {
 }
 
 /// Fetches the collections from the server in charge.
-pub fn Engine.refresh_catalog(e: Engine) needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+pub fn Engine.refresh_catalog(e: Engine) needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Fault } {
     if e.read(e.meta(), .Catalog, .Strong)? is .Catalog(texts) {
         let all: Vec<Collection> = []
         for t in texts { all.push(Collection.decode(t)?) }
@@ -740,7 +789,7 @@ pub fn Engine.refresh_catalog(e: Engine) needs { std.sys.Fs, std.sys.Clock } fai
     }
 }
 
-pub fn Engine.collection(e: Engine, name: str) -> Collection needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+pub fn Engine.collection(e: Engine, name: str) -> Collection needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Fault } {
     if e.known(name) is .Some(c) { return c.clone() }
     // Perhaps just created on another server.
     if e.clustered() { e.refresh_catalog()? }
@@ -749,19 +798,19 @@ pub fn Engine.collection(e: Engine, name: str) -> Collection needs { std.sys.Fs,
 
 priv fn Engine.known(e: Engine, name: str) -> Option<Collection> { e.catalog.with { mut m => m.get_cloned(name) } }
 
-pub fn Engine.collections(e: Engine) -> Vec<CollectionInfo> needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+pub fn Engine.collections(e: Engine) -> Vec<CollectionInfo> needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Fault } {
     if e.clustered() { e.refresh_catalog()? }
     let all = e.catalog.with { mut m => [c.info() for c in m.values_view()] }
     all.sort_by { a, b => a.name.cmp(b.name) }
     all
 }
 
-pub fn Engine.create_collection(e: Engine, info: CollectionInfo) needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+pub fn Engine.create_collection(e: Engine, info: CollectionInfo) needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Fault } {
     let _ = e.run(e.meta(), .Create(info.clone()))?
 }
 
 /// The collection is gone immediately. [[Engine.maintain]] cleans up its data.
-pub fn Engine.drop_collection(e: Engine, name: str) needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+pub fn Engine.drop_collection(e: Engine, name: str) needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Fault } {
     let .Dropped { id } = e.run(e.meta(), .Drop { name: name.clone() })? else { return }
     if e.clustered() { e.catalog.with { mut m => { let _ = m.remove(name) } } }
     for i in [p.id for p in e.placements()] {
@@ -775,7 +824,7 @@ pub fn Engine.drop_collection(e: Engine, name: str) needs { std.sys.Fs, std.sys.
 
 /// Also returns the partition and its counter.
 pub fn Engine.get(e: Engine, collection: str, pk: str, id: str, f: Freshness = .Strong) -> (Stored, u64, u64)
-    needs { std.sys.Fs, std.sys.Clock } fails { Fault }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Fault }
 {
     let c = e.collection(collection)?
     let end = now_ms() + ROUTE_MS
@@ -808,14 +857,14 @@ pub fn Engine.get_at_once(e: Engine, collection: str, pk: str, id: str) -> Optio
 
 /// Waits a moment and fetches the new map if data has moved to another partition. Everything else, or
 /// waiting for too long, is an error.
-pub fn Engine.after_move(e: Engine, fault: Fault, end: u64) needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+pub fn Engine.after_move(e: Engine, fault: Fault, end: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Fault } {
     if fault.code != "partition_moved" || now_ms() > end { fail fault.clone() }
     std.sys.Clock.sleep(std.time.millis(20))
     e.refresh_map() ?? ()
 }
 
 /// Also returns the partition.
-pub fn Engine.write(e: Engine, move w: Write) -> (u64, Vec<Written>) needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+pub fn Engine.write(e: Engine, move w: Write) -> (u64, Vec<Written>) needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Fault } {
     let end = now_ms() + ROUTE_MS
     let hash = pk_hash(w.pk)
     loop {
@@ -863,11 +912,8 @@ pub fn Freshness.level(f: Freshness, partition: u64) -> Level {
     match f { .Strong => .Strong, .Any => .AtLeast(0), .Session(s) => .AtLeast(s.floor(partition)) }
 }
 
-priv fn Engine.read_page(e: Engine, partition: u64, ask: Ask, f: Freshness, mut out: QueryResult, early: Option<Reply> = .None) -> Step.Page
-    needs { std.sys.Fs, std.sys.Clock } fails { Fault }
-{
-    if early is .Some(.Failed(fault)) { fail fault.clone() }
-    let reply = if early is .Some(r) { r.clone() } else { e.read(partition, ask, f.level(partition))? }
+/// Takes the page out of a reply and counts what it took.
+priv fn QueryResult.take_page(mut out: QueryResult, partition: u64, move reply: Reply) -> Step.Page fails { Fault } {
     match move reply {
         .Page { page, counter } => {
             out.keys_read += page.keys_read
@@ -922,22 +968,68 @@ priv fn Early.take(mut early: Early, range: Range) -> Option<Reply> {
     .None
 }
 
-priv fn Engine.read_early(e: Engine, c: Collection, q: Query, plan: Plan, cur: Cursor, room: u64) -> Early needs { std.sys.Fs, std.sys.Clock } {
-    let asks: Vec<(u64, Ask)> = []
-    let ranges: Vec<Range> = []
+priv fn Engine.read_early(e: Engine, c: Collection, q: Query, plan: Plan, cur: Cursor, room: u64) -> Early needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    // By leader: one message is enough for everything a server leads.
+    let groups: Vec<(u64, Vec<(u64, Range, u64)>)> = []
+    let total: u64 = 0
     for p in e.placements() {
         if p.range.first < cur.at || p.range.last > cur.end { continue }
-        ranges.push(p.range)
-        asks.push((p.id, .Page { collection: c.clone(), source: q.source.clone(), from: plan.from.clone(), room, range: p.range }))
+        total += 1
+        let to = e.lanes[p.id].leader_now()
+        if to == NO_LEADER { continue }
+        let at = groups.len()
+        for i in 0..groups.len() { if groups[i].0 == to { at = i } }
+        if at == groups.len() { groups.push((to, [])) }
+        groups[at].1.push((p.id, p.range, e.vouch(p.id)))
     }
-    if asks.len() < 2 { return Early {} }
-    let replies = e.read_together(asks)
-    Early { pages: [(ranges[i], replies[i].clone()) for i in 0..ranges.len()] }
+    let early = Early {}
+    if total < 2 { return early }
+    // What this server leads itself. The others say along with their pages whether it still does.
+    let own: Vec<(u64, Range, u64)> = []
+    for g in groups { if g.0 == e.cluster.me { own = g.1.clone() } }
+    if own.len() > 0 && groups.len() == 1 {
+        early.add(own, e.scan(c, q, plan, room, own, e.cluster.me))
+        return early
+    }
+    let claims = [e.lead(p.0) for p in own]
+    let leads: Vec<(u64, u64)> = []
+    for i in 0..own.len() { if claims[i] is .Some(l) { leads.push((own[i].0, l.term)) } }
+    let tickets: Vec<Option<Ticket>> = []
+    for g in groups {
+        let ticket: Option<Ticket> = if g.0 == e.cluster.me { .None } else { e.waiters.open() }
+        if ticket is .Some(t) { e.peers.send(g.0, .Request { ticket: t, request: .Scan { collection: c.clone(), source: q.source.clone(), room, parts: g.1.clone(), leads: leads.clone() } }) }
+        tickets.push(ticket)
+    }
+    // The others are at work meanwhile. Reading before they agree is fine: they only have to agree after the
+    // query began, and `claims` is from before reading.
+    let pages = e.read_parts(c, q, plan, room, own, [l is .Some(_) for l in claims])
+    let agreeing: u64 = 1 << e.cluster.me
+    for i in 0..groups.len() {
+        let .Some(t) = tickets[i] else { continue }
+        let (to, parts) = groups[i]
+        let first = parts[0].0
+        if e.waiters.wait(t, REPLY_MS, { => e.lanes[first].leader_now() != to }) is .Some(.Pages { all, agreed }) {
+            early.add(parts, all)
+            if agreed { agreeing |= 1 << to }
+        }
+    }
+    for i in 0..own.len() {
+        let backed = match claims[i] { .Some(l) => l.is_backed(agreeing), .None => false }
+        if !backed { pages[i] = .None }
+    }
+    early.add(own, pages)
+    early
+}
+
+priv fn Early.add(mut early: Early, parts: Vec<(u64, Range, u64)>, pages: Vec<Option<(Step.Page, u64)>>) {
+    for i in 0..std.num.min(parts.len(), pages.len()) {
+        if pages[i] is .Some(p) { early.pages.push((parts[i].1, .Some(.Page { page: p.0.clone(), counter: p.1 }))) }
+    }
 }
 
 /// Reads the next piece and moves the cursor. The second value says whether anything is left.
-priv fn Engine.read_next(e: Engine, c: Collection, q: Query, mut cur: Cursor, room: u64, f: Freshness, mut early: Early, mut out: QueryResult) -> (Step.Page, bool)
-    needs { std.sys.Fs, std.sys.Clock } fails { Fault }
+priv fn Engine.read_next(e: Engine, c: Collection, q: Query, plan: Plan, mut cur: Cursor, room: u64, f: Freshness, mut early: Early, mut out: QueryResult) -> (Step.Page, bool)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Fault }
 {
     let deadline = now_ms() + ROUTE_MS
     loop {
@@ -948,8 +1040,15 @@ priv fn Engine.read_next(e: Engine, c: Collection, q: Query, mut cur: Cursor, ro
         // Requested before the room was known: what does not fit any more is read again later.
         if got is .Some(.Page { page, .. }) { if page.hits.len() > room { got = .None } }
         if got is .Some(.Failed(_)) { got = .None }
-        let ask = Ask.Page { collection: c.clone(), source: q.source.clone(), from, room, range }
-        match move (try e.read_page(id, ask, f, mut out, got)) {
+        let step = try {
+            // Without a detour through a request, which would mean parsing the query again.
+            if got is .None && (!e.clustered() || e.is_fresh(id, f.level(id))) { got = .Some(e.read_own(id, c, q, plan, from, room, range)?) }
+            let reply = if got is .Some(ready) { ready } else {
+                e.read(id, .Page { collection: c.clone(), source: q.source.clone(), from, room, range }, .Strong)?
+            }
+            out.take_page(id, reply)?
+        }
+        match move step {
             .Ok(page) => {
                 let more = cur.advance(range.last, page.next)
                 return (page, more)
@@ -959,7 +1058,7 @@ priv fn Engine.read_next(e: Engine, c: Collection, q: Query, mut cur: Cursor, ro
     }
 }
 
-pub fn Engine.query(e: Engine, c: Collection, q: Query, f: Freshness = .Strong) -> QueryResult needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+pub fn Engine.query(e: Engine, c: Collection, q: Query, f: Freshness = .Strong) -> QueryResult needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Fault } {
     let plan = q.plan(c)
     let cur = Cursor { at: 0, end: std.u64.MAX, marks: [], start: plan.from.clone() }
     if q.pk is .Some(pk) {
@@ -986,10 +1085,10 @@ pub fn Engine.query(e: Engine, c: Collection, q: Query, f: Freshness = .Strong) 
     if e.clustered() && f is .Strong && plan.index is .Some(_) { early = e.read_early(c, q, plan, cur, q.limit) }
     let bytes: u64 = 0
     loop {
-        let (page, more) = e.read_next(c, q, mut cur, q.limit - out.documents.len(), f, mut early, mut out)?
-        for hit in page.hits {
+        let (page, more) = e.read_next(c, q, plan, mut cur, q.limit - out.documents.len(), f, mut early, mut out)?
+        for hit in move page.hits {
             bytes += hit.text.len()
-            out.documents.push(hit.text.clone())
+            out.documents.push(hit.text)
         }
         if !more { break }
         if out.documents.len() >= q.limit || bytes >= PAGE_BYTES {
@@ -1002,7 +1101,7 @@ pub fn Engine.query(e: Engine, c: Collection, q: Query, f: Freshness = .Strong) 
 
 /// Only keeps what fits on the page during the scan. Every page reads all candidates again.
 priv fn Engine.query_sorted(e: Engine, c: Collection, q: Query, o: Order, plan: Plan, mut cur: Cursor, f: Freshness, mut out: QueryResult)
-    needs { std.sys.Fs, std.sys.Clock } fails { Fault }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Fault }
 {
     let best: Vec<Hit> = []
     let bytes: u64 = 0
@@ -1013,7 +1112,7 @@ priv fn Engine.query_sorted(e: Engine, c: Collection, q: Query, o: Order, plan: 
     let early = Early {}
     if e.clustered() && f is .Strong { early = e.read_early(c, q, plan, cur, std.u64.MAX) }
     loop {
-        let (page, more) = e.read_next(c, q, mut cur, std.u64.MAX, f, mut early, mut out)?
+        let (page, more) = e.read_next(c, q, plan, mut cur, std.u64.MAX, f, mut early, mut out)?
         for hit in page.hits {
             if after is .Some(key) { if !(o.cmp(key, hit.sort_key) is .Less) { continue } }
             bytes += hit.text.len()
@@ -1041,7 +1140,7 @@ priv fn Engine.query_sorted(e: Engine, c: Collection, q: Query, o: Order, plan: 
 
 /// Merges what the partitions have computed. Every page computes all groups again.
 priv fn Engine.query_groups(e: Engine, c: Collection, q: Query, g: Grouping, plan: Plan, mut cur: Cursor, f: Freshness, mut out: QueryResult)
-    needs { std.sys.Fs, std.sys.Clock } fails { Fault }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Fault }
 {
     let room = std.num.clamp(SORT_BYTES / std.num.max(e.placements().len(), 1), MIN_GROUPS_BYTES, MAX_GROUPS_BYTES)
     let groups = Groups.new(e.hash_key)
@@ -1049,7 +1148,7 @@ priv fn Engine.query_groups(e: Engine, c: Collection, q: Query, g: Grouping, pla
     let early = Early {}
     if e.clustered() && f is .Strong { early = e.read_early(c, q, plan, cur, room) }
     loop {
-        let (page, more) = e.read_next(c, q, mut cur, room, f, mut early, mut out)?
+        let (page, more) = e.read_next(c, q, plan, mut cur, room, f, mut early, mut out)?
         groups.merge(g, page.groups)?
         if groups.bytes() > SORT_BYTES { fail bad_request("Grouping needs too much memory. Narrow the query or group by something with fewer different values.") }
         if !more { break }
@@ -1087,7 +1186,7 @@ priv fn keep_first(mut hits: Vec<Hit>, o: Order, keep: u64) -> u64 {
 /// Changed documents after the state `at`, which says per partition how far has been read. Each one
 /// only appears with its last change, deleted ones not at all. There is only an order within a
 /// partition key. `at` moves forward to the new state.
-pub fn Engine.changes(e: Engine, c: Collection, mut at: Session, limit: u64) -> QueryResult needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+pub fn Engine.changes(e: Engine, c: Collection, mut at: Session, limit: u64) -> QueryResult needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Fault } {
     let out = QueryResult {}
     let bytes: u64 = 0
     let deadline = now_ms() + ROUTE_MS
@@ -1100,7 +1199,7 @@ pub fn Engine.changes(e: Engine, c: Collection, mut at: Session, limit: u64) -> 
         for p in all {
             while complete && out.documents.len() < limit && bytes < PAGE_BYTES {
                 let room = limit - out.documents.len()
-                match move (try e.read_page(p.id, .Changes { collection: c.id, after: at.floor(p.id), room, range: p.range }, .Strong, mut out)) {
+                match move (try { out.take_page(p.id, e.read(p.id, .Changes { collection: c.id, after: at.floor(p.id), room, range: p.range }, .Strong)?)? }) {
                     .Ok(page) => {
                         for hit in page.hits {
                             bytes += hit.text.len()
@@ -1188,7 +1287,7 @@ priv fn Engine.push_placement(e: Engine, mut w: std.json.Writer, p: Placement) {
 /// Expires documents, cleans up data of dropped collections and overwritten documents. Releases every
 /// partition again after a short amount of work and stops as soon as `stop` is set.
 pub fn Engine.maintain(e: Engine, stop: std.sync.WaitFlag, reclaim_bytes: u64 = RECLAIM_BYTES)
-    needs { std.sys.Fs, std.sys.Clock } fails { Fault, kv.Error }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Fault, kv.Error }
 {
     let start = now_ms()
     e.release_exports { last => last + EXPORT_IDLE_MS < start }

@@ -27,7 +27,7 @@ pub const MAP_KEY: [u8; 1] = b"t"
 pub const NEXT_ID_KEY: [u8; 1] = b"n"
 pub const TAG_UNCLEAN: u8 = 'q'
 
-/// The index keeps no more of a text than this. Filters therefore always re-check the document.
+/// The index keeps no more of a text than this. Filters on longer ones therefore re-check the document.
 pub const INDEX_TEXT_BYTES: u64 = 256
 
 priv const KIND_NULL: u8 = 0x10

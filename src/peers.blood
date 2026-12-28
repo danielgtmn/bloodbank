@@ -42,11 +42,33 @@ pub fn PeerAddress.parse(whole: str) -> PeerAddress fails { std.Malformed } {
 /// All servers must be started with the same list. It identifies the cluster and never changes.
 pub fn Cluster.name(c: Cluster) -> str { std.text.join(["${s.host}:${s.port}${if s.read_only { "/read" } else { "" }}" for s in c.servers], ",") }
 
+/// The own connection to another server, for sending. `buffer` holds what the network has not taken yet.
+priv linear struct Wire {
+    /// `.None` while there is no connection.
+    fd: Option<std.os.Fd>
+    buffer: std.bytes.Bytes
+    /// This much of `buffer` has been sent.
+    sent: u64
+    /// The network takes no more right now. The thread of the connection waits until it does.
+    stuck: bool
+    broken: bool
+}
+
+priv fn Wire.new(move fd: Option<std.os.Fd>, move buffer: std.bytes.Bytes) -> Wire { Wire { fd: move fd, buffer, sent: 0, stuck: false, broken: false } }
+
+priv fn Wire.close(move w: Wire) needs { std.sys.Net } {
+    let Wire { fd, .. } = move w
+    if move fd is .Some(open) { std.sys.Net.close_quiet(move open) }
+}
+
 priv struct Link {
     address: std.sync.Mutex<Option<PeerAddress>>
     /// Whether a thread takes care of this connection.
     claimed: std.sync.Atomic<bool>
     out: std.sync.Channel<Vec<u8>>
+    wire: std.sync.Mutex<Wire>
+    /// Wakes the thread that takes care of the connection, because it got stuck or broke.
+    bell: std.sync.Semaphore
     /// When the other side was last heard, in milliseconds.
     heard: std.sync.Atomic<u64>
     /// Whether the own connection to the other side is open.
@@ -66,16 +88,18 @@ pub fn Peers.new(cluster: Cluster) -> Peers {
         let address: Option<PeerAddress> = if i < cluster.servers.len() { .Some(cluster.servers[i].clone()) } else { .None }
         links.push_linear(Link {
             address: std.sync.Mutex.new<Option<PeerAddress>>(address), claimed: std.sync.Atomic.new<bool>(false)
-            out: std.sync.Channel.new<Vec<u8>>(OUTBOX_FRAMES), heard: std.sync.Atomic.new<u64>(0), open: std.sync.Atomic.new<bool>(false)
+            out: std.sync.Channel.new<Vec<u8>>(OUTBOX_FRAMES), wire: std.sync.Mutex.new<Wire>(Wire.new(.None, std.bytes.Bytes.new())), bell: std.sync.Semaphore.new(0)
+            heard: std.sync.Atomic.new<u64>(0), open: std.sync.Atomic.new<bool>(false)
         })
     }
     Peers { links: move links, cluster: cluster.clone() }
 }
 
-pub fn Peers.close(move p: Peers) {
+pub fn Peers.close(move p: Peers) needs { std.sys.Net } {
     let Peers { links, .. } = move p
     Vec.drain_with<Link>(move links) { move l =>
-        let Link { address, claimed: _, out, heard: _, open: _ } = move l
+        let Link { address, claimed: _, out, wire, bell: _, heard: _, open: _ } = move l
+        Wire.close(std.sync.Mutex.into_inner<Wire>(move wire))
         let _ = std.sync.Mutex.into_inner<Option<PeerAddress>>(move address)
         std.sync.Channel.release<Vec<u8>>(move out)
     }
@@ -98,8 +122,57 @@ pub fn Peers.know(p: Peers, servers: Vec<ServerInfo>) {
 /// `true` if server `to` needs a thread for the connection. Whoever gets that answer has to provide it.
 pub fn Peers.claim_sender(p: Peers, to: u64) -> bool { to != p.cluster.me && p.links[to].where_to() is .Some(_) && p.links[to].claim() }
 
-/// Queues the frame. It is lost if the queue is full.
-pub fn Peers.send(p: Peers, to: u64, f: Frame) { let _ = p.links[to].out.try_send(f.encode()) }
+/// Sends the frame, or queues it if that would mean waiting. It is lost if the queue is full.
+pub fn Peers.send(p: Peers, to: u64, f: Frame) needs { std.sys.Net } {
+    let _ = p.links[to].out.try_send(f.encode())
+    p.links[to].flush()
+}
+
+/// Sends what is queued, as far as possible without waiting. Whoever has something to send does it right
+/// away, which saves waking another thread. If somebody else is sending already, that thread also takes
+/// what was queued in the meantime, so many messages still share one call under load.
+///
+/// The fences belong together: either whoever has queued a frame finds the connection free, or whoever lets
+/// go of it finds the frame. Without them, both could miss each other, and the frame would lie there until
+/// the next one.
+priv fn Link.flush(l: Link) needs { std.sys.Net } {
+    loop {
+        std.sync.fence(.SeqCst)
+        // `.None`: whoever is at it looks at the queue again afterwards.
+        let idle = l.wire.try_with { mut w =>
+            if w.stuck || w.broken { false } else {
+                let done = w.push_out(l.out)
+                if w.stuck || w.broken { l.bell.release(1) }
+                done
+            }
+        } ?? return
+        std.sync.fence(.SeqCst)
+        if !idle || l.out.len() == 0 { return }
+    }
+}
+
+/// `false` if something had to stay behind.
+priv fn Wire.push_out(mut w: Wire, out: std.sync.Channel<Vec<u8>>) -> bool needs { std.sys.Net } {
+    if w.fd is .None { return false }
+    loop {
+        while w.buffer.len() < SEND_BYTES {
+            match out.try_recv() { .Ok(f) => w.buffer.push_bytes(f), .Err(_) => break }
+        }
+        if w.buffer.is_empty() { return true }
+        let took: Result<u64, std.sys.IoError> = match w.fd { .Some(fd) => try std.sys.Net.send_from(fd, w.buffer, w.sent), .None => .Ok(0) }
+        match took {
+            .Ok(n) => w.sent += n
+            .Err(e) => {
+                if e.kind is .WouldBlock { w.stuck = true } else { w.broken = true }
+                return false
+            }
+        }
+        if w.sent == w.buffer.len() {
+            w.buffer.clear()
+            w.sent = 0
+        }
+    }
+}
 
 /// Whether a request can reach `to` and its reply can come back. Without this check, a request would be
 /// dropped silently and its sender would have to assume that it might have arrived.
@@ -114,7 +187,7 @@ pub fn wall_ms() -> u64 needs { std.sys.Clock } { (std.num.max(std.sys.Clock.wal
 priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
 
 /// Maintains the connection to `to` until the scope is cancelled or the server is gone.
-pub fn Peers.run_sender(p: Peers, to: u64) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.tasks.Tasks } {
+pub fn Peers.run_sender(p: Peers, to: u64) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
     while !std.tasks.scope_cancelled() && p.links[to].where_to() is .Some(_) {
         p.send_until_broken(to) ?? ()
         p.links[to].mark_open(false)
@@ -134,36 +207,60 @@ priv fn address_of(host: str, port: u16) -> std.sys.SocketAddr needs { std.sys.D
 }
 
 priv fn Peers.send_until_broken(p: Peers, to: u64)
-    needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.tasks.Tasks }
-    fails { std.sys.IoError, std.sys.DnsError, std.Malformed, std.tasks.Timeout }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError, std.sys.DnsError, std.Malformed }
 {
     let .Some(at) = p.links[to].where_to() else { return }
     let mine = p.links[p.cluster.me].where_to() ?? PeerAddress { host: "", port: 0 }
     let addr = address_of(at.host, at.port)?
     let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 1, nsec: 0 }))?
-    defer std.sys.Net.close_quiet(move fd)
+    try { std.sys.Net.set_nonblocking(fd, true)? } catch { e => {
+        std.sys.Net.close_quiet(move fd)
+        fail e
+    } }
     let since = now_ms()
-    let buffer = std.bytes.Bytes.new()
-    buffer.push_bytes(Frame.Hello { key: p.cluster.key.clone(), from: p.cluster.me, cluster: p.cluster.name(), host: mine.host.clone(), port: mine.port }.encode())
+    let greeting = std.bytes.Bytes.new()
+    greeting.push_bytes(Frame.Hello { key: p.cluster.key.clone(), from: p.cluster.me, cluster: p.cluster.name(), host: mine.host.clone(), port: mine.port }.encode())
+    p.links[to].replace_wire(Wire.new(.Some(move fd), greeting))
+    defer p.links[to].replace_wire(Wire.new(.None, std.bytes.Bytes.new()))
+    let stuck_since: Option<u64> = .None
     while !std.tasks.scope_cancelled() {
-        while buffer.len() < SEND_BYTES {
-            match p.links[to].out.try_recv() { .Ok(f) => buffer.push_bytes(f), .Err(_) => break }
-        }
-        if buffer.is_empty() {
-            match p.links[to].out.recv_timeout(PING_MS * 1_000_000) {
-                .Ok(f) => buffer.push_bytes(f)
-                .Err(_) => buffer.push_bytes(Frame.Ping.encode())
-            }
+        p.links[to].flush()
+        let (stuck, broken) = p.links[to].wire.with { mut w => (w.stuck, w.broken) }
+        if broken { return }
+        let now = now_ms()
+        // After a network partition, TCP would otherwise wait on the old connection for minutes.
+        if now > std.num.max(p.links[to].last_heard(), since) + SILENCE_MS || p.links[to].where_to() != .Some(at.clone()) { return }
+        if stuck {
+            if now > (stuck_since ?? now) + SILENCE_MS { return }
+            if stuck_since is .None { stuck_since = .Some(now) }
+            if p.links[to].wait_writable()? { stuck_since = .None }
             continue
         }
-        with_timeout(std.time.millis(SILENCE_MS.to_i64())) { std.sys.Net.send(fd, buffer.view_of())? }
-        buffer.clear()
         // Only after the greeting has been sent.
         p.links[to].mark_open(true)
-        // After a network partition, TCP would otherwise wait on the old connection for minutes.
-        let heard = std.num.max(p.links[to].last_heard(), since)
-        if now_ms() > heard + SILENCE_MS || p.links[to].where_to() != .Some(at.clone()) { return }
+        // Others may have found the connection taken while this thread looked at it.
+        p.links[to].flush()
+        if !p.links[to].bell.acquire_timeout(1, std.time.millis(PING_MS.to_i64())) { let _ = p.links[to].out.try_send(Frame.Ping.encode()) }
     }
+}
+
+/// Puts another connection in place and closes the old one.
+priv fn Link.replace_wire(l: Link, move next: Wire) needs { std.sys.Net } {
+    Wire.close(l.wire.with { mut w => std.mem.replace<Wire>(mut w, move next) })
+}
+
+/// Waits a moment until the network takes more. `false` if it still does not.
+priv fn Link.wait_writable(l: Link) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller) ?? ()
+    l.wire.with { mut w =>
+        if w.fd is .Some(fd) { std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Writable))? }
+    }
+    let events: Vec<std.sys.PollEvent> = []
+    if std.sys.Poll.wait(mut poller, mut events, .Some(POLL_MS * 1_000_000))? == 0 { return false }
+    l.wire.with { mut w => w.stuck = false }
+    true
 }
 
 /// Accepts connections from other servers and hands every frame to `handle`.
@@ -193,7 +290,8 @@ priv const READERS: u64 = 24
 /// How often waiting threads check whether they should stop.
 priv const POLL_MS: u64 = 250
 
-/// Waits at most `timeout_ms` until something arrives on `fd`.
+/// Waits at most `timeout_ms` until something arrives on `fd`. For a single wait; a connection keeps its
+/// poller.
 priv fn is_readable(fd: std.os.Fd, timeout_ms: u64) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
     let poller = std.sys.Poll.open()?
     defer std.sys.Poll.close(mut poller) ?? ()
@@ -218,6 +316,11 @@ priv fn Peers.read_connections(p: Peers, arrivals: std.sync.Channel<std.os.Fd>, 
 
 priv fn Peers.read_frames(p: Peers, fd: std.os.Fd, handle: (u64, Frame) -> ()) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
     let rx = std.bytes.Bytes.new()
+    // Opening one for every wait would cost several system calls per message.
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
     let from: Option<u64> = .None
     let used: u64 = 0
     while !std.tasks.scope_cancelled() {
@@ -254,7 +357,7 @@ priv fn Peers.read_frames(p: Peers, fd: std.os.Fd, handle: (u64, Frame) -> ()) n
         used = 0
         // Whoever does not even send a ping is gone, even if the network does not report it.
         let waited: u64 = 0
-        while !is_readable(fd, POLL_MS)? {
+        while std.sys.Poll.wait(mut poller, mut events, .Some(POLL_MS * 1_000_000))? == 0 {
             waited += POLL_MS
             if waited >= SILENCE_MS || std.tasks.scope_cancelled() { return }
         }

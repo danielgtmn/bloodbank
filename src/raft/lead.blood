@@ -1,0 +1,18 @@
+/// The rule for strong reads that do not go through the log or [[Raft.read]].
+///
+/// A leader may answer once a majority of the voters, itself included, has said **after the read began**
+/// that it still is in the term of this leader. If a newer leader had committed anything before the read
+/// began, a majority would have been in a newer term by then, and terms never go back.
+namespace bloodbank.raft
+
+/// A leader that has committed something from its own term, and with it everything that was committed
+/// before. Once that is applied, its data holds all changes confirmed so far.
+@derive(Copy, Eq, Hash, Show)
+pub struct Lead { pub term: u64, pub voters: u64 }
+
+pub fn Raft.lead(r: Raft) -> Option<Lead> {
+    if r.role == .Leader && r.term_at(r.commit) == r.term { .Some(Lead { term: r.term, voters: r.config.voters }) } else { .None }
+}
+
+/// Whether the servers in `agreeing`, one bit each, are a majority of the voters.
+pub fn Lead.is_backed(l: Lead, agreeing: u64) -> bool { count_bits(l.voters & agreeing) >= Config { voters: l.voters }.quorum() }

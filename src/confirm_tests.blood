@@ -1,0 +1,87 @@
+/// Tests strong reads with one round trip, see confirm.blood. The rule itself is part of the model checker.
+namespace bloodbank
+
+priv fn three_servers() -> EngineOptions {
+    let servers: Vec<PeerAddress> = [PeerAddress { host: "a", port: 1 }, PeerAddress { host: "b", port: 2 }, PeerAddress { host: "c", port: 3 }]
+    EngineOptions { partitions: .Some(2), durability: .Async, cluster: Cluster { servers, me: 0 } }
+}
+
+/// The Raft messages waiting for server `to`. Nothing is connected in these tests, so all of them wait.
+priv fn sent(e: Engine, to: u64) -> Vec<raft.Message> fails { std.Malformed } {
+    let out: Vec<raft.Message> = []
+    while true {
+        let next = e.peers.links[to].out.try_recv()
+        let .Ok(raw) = next else { break }
+        if Frame.decode(raw.view_of()[FRAME_HEAD_BYTES..])? is .Raft { message, .. } { out.push(message.clone()) }
+    }
+    out
+}
+
+test "a vote only leaves the server after it shows the new term" {
+    provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
+        let e = Engine.open("/db", three_servers())?
+        defer Engine.close(move e)
+        let (journal, saved) = Journal.open(e.ledger, 1)
+        let r = raft.Raft.new(0, MAX_SERVERS, saved)
+
+        // What `send_raft` keeps back shows that the order in `store_and_send` was wrong.
+        e.lanes[1].set_term(4)
+        let vote = raft.Message { from: 0, to: 1, term: 5, body: .VoteReply { granted: true } }
+        e.send_raft(1, vote)
+        assert sent(e, 1)?.is_empty()
+
+        // For somebody else.
+        r.receive(raft.Message { from: 1, to: 0, term: 5, body: .Vote { last_index: 9, last_term: 4 } })
+        e.store_and_send(1, mut r, mut journal)?
+        assert e.lanes[1].term_now() == 5 && sent(e, 1)? == [vote]
+
+        // For itself.
+        r.campaign()
+        e.store_and_send(1, mut r, mut journal)?
+        assert e.lanes[1].term_now() == 6 && sent(e, 1)?.len() == 1 && sent(e, 2)?.len() == 1
+    }
+}
+
+test "only a leader that a majority still accepts may answer" {
+    provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
+        let e = Engine.open("/db", three_servers())?
+        defer Engine.close(move e)
+        e.lanes[1].set_term(5)
+        // Without a thread that drives the group, this server cannot say anything.
+        assert e.vouch(1) == 0
+        e.lanes[1].set_active(true)
+        assert e.agree([(1, 5)]) is .Ready
+        assert !(e.agree([(1, 4)]) is .Ready) && !(e.agree([(1, 6)]) is .Ready) && !(e.agree([(1, 5), (0, 5)]) is .Ready) && !(e.agree([(999, 5)]) is .Ready)
+
+        assert !e.is_vouched(1, 1, 5)
+        e.lanes[1].set_lead(.Some(raft.Lead { term: 5, voters: 0b111 }))
+        assert e.is_vouched(1, 1, 5) && !e.is_vouched(1, 1, 4) && !e.is_vouched(1, 1, 0)
+        // Neither this server itself nor one without a vote makes a majority.
+        assert !e.is_vouched(1, 0, 5) && !e.is_vouched(1, 7, 5)
+        // It has voted for somebody else in the meantime.
+        e.lanes[1].set_term(6)
+        assert !e.is_vouched(1, 1, 5) && !e.is_vouched(1, 1, 6)
+    }
+}
+
+test "the pages of several partitions fit into one message" {
+    provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
+        let e = Engine.open("/db", EngineOptions { partitions: .Some(8), durability: .Async })?
+        defer Engine.close(move e)
+        e.create_collection(CollectionInfo { name: "c", partition_key: "pk", exclude: ["text"] })?
+        let c = e.collection("c")?
+        let text = std.text.repeat("x", 1_000_000)
+        for i in 0..80 {
+            let doc = prepare(parse_json("{\"id\":\"$i\",\"pk\":\"p$i\",\"n\":1,\"text\":\"$text\"}")?, c, .None)?
+            let _ = e.write(Write { collection: c.clone(), pk: "p$i", changes: [Change { action: .Create, id: "$i", doc: .Some(doc) }], now: 0 })?
+        }
+        let q = Query.parse(parse_json(r#"{"order_by":{"path":"n"}}"#)?, c)?
+        let parts = [(p.id, p.range, 0u64) for p in e.placements()]
+        let all = e.read_parts(c, q, q.plan(c), std.u64.MAX, parts, Vec.filled(parts.len(), true))
+        let missing = [i for i in 0..all.len() if all[i] is .None]
+        // Whatever is missing is asked for on its own.
+        assert all.len() == 8 && missing.len() > 0 && missing.len() < 8
+        let frame = Frame.Reply { ticket: Ticket { slot: 1, stamp: 1 }, reply: .Pages { all, agreed: true } }.encode()
+        assert frame.len() < MAX_FRAME_BYTES / 2
+    }
+}

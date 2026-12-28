@@ -66,6 +66,12 @@ pub struct Group {
     pub tallies: Vec<Tally>
 }
 
+pub fn Group.size(g: Group) -> u64 {
+    let n = g.key.len()
+    for t in g.tallies { n += 24 + t.size() }
+    n
+}
+
 pub struct Groups {
     priv index: std.SecureMap<Vec<u8>, u64>
     priv list: Vec<Group> = []

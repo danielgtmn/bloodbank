@@ -51,6 +51,8 @@ pub struct Plan {
     pub index: Option<Path>
     /// What the end of a key must start with if the range also contains other partition keys.
     pub tail: Vec<u8> = []
+    /// Everything in the range matches all filters, so the documents need no second look for that.
+    pub is_exact: bool = false
 }
 
 priv fn parse_op(text: str) -> Op fails { Fault } {
@@ -288,11 +290,12 @@ pub fn Query.plan(q: Query, c: Collection) -> Plan {
         return Plan { to: after_prefix(k.view_of()), from: k.into_vec(), index: .None }
     }
     let f = q.filters[at]
+    let is_exact = q.is_exact_on(f.path)
     if f.op == .Eq {
         // In the key, the partition key directly follows the value, so the range is exact.
         let k = value_prefix(c, f.path, f.value)
         k.push_bytes(tail.view_of())
-        return Plan { to: after_prefix(k.view_of()), from: k.into_vec(), index: .Some(f.path.clone()) }
+        return Plan { to: after_prefix(k.view_of()), from: k.into_vec(), index: .Some(f.path.clone()), is_exact }
     }
     let (from, to) = value_range(c, f)
     // Several bounds on the same field apply together. Inside an array they could refer to different
@@ -306,7 +309,17 @@ pub fn Query.plan(q: Query, c: Collection) -> Plan {
             if std.bytes.cmp(hi, to) is .Less { to = hi }
         }
     }
-    Plan { from, to, index: .Some(f.path.clone()), tail: tail.into_vec() }
+    Plan { from, to, index: .Some(f.path.clone()), tail: tail.into_vec(), is_exact }
+}
+
+/// Whether an index range on `path` can express all filters completely. Inside an array, different elements
+/// could match; long texts are cut off in the index. Numbers are the same f64 in the index as when comparing.
+priv fn Query.is_exact_on(q: Query, path: Path) -> bool {
+    if path.has_items() { return false }
+    // `=` only uses its own range, so further filters would go unnoticed.
+    if q.filters.len() > 1 { for f in q.filters { if f.op == .Eq { return false } } }
+    for f in q.filters { if f.path.text != path.text || !exact(f.value) || f.op is .Ne | .Contains { return false } }
+    true
 }
 
 /// The index range for `<`, `<=`, `>` and `>=`.

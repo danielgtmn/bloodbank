@@ -163,7 +163,7 @@ priv fn expected(docs: Map<str, str>, c: Collection, body: str) -> Vec<str> fail
 }
 
 /// Everything a query returns, page by page.
-pub fn all_pages(e: Engine, body: str, limit: u64) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+pub fn all_pages(e: Engine, body: str, limit: u64) -> Vec<str> needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Fault } {
     let c = e.collection("c")?
     let out: Vec<str> = []
     let next: str = ""
@@ -176,7 +176,7 @@ pub fn all_pages(e: Engine, body: str, limit: u64) -> Vec<str> needs { std.sys.F
     fail bad_request("Paging does not end.")
 }
 
-priv fn paged(e: Engine, body: str, limit: u64) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+priv fn paged(e: Engine, body: str, limit: u64) -> Vec<str> needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Fault } {
     let out: Vec<str> = []
     for d in all_pages(e, body, limit)? {
         let v = parse_json(d)?
@@ -322,7 +322,7 @@ priv fn expected_groups(docs: Map<str, str>, c: Collection, body: str) -> Vec<st
 }
 
 /// The same groups, but every partition has to stop after `room` bytes.
-priv fn groups_in_pieces(e: Engine, c: Collection, body: str, room: u64) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+priv fn groups_in_pieces(e: Engine, c: Collection, body: str, room: u64) -> Vec<str> needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Fault } {
     let q = Query.parse(parse_json("{$body\"limit\":1}")?, c)?
     let .Some(g) = q.grouping else { fail bad_request("This is not a query for groups.") }
     let all = Groups.new(std.crypto.SipKey.from_bytes([7u8; 16]))
@@ -340,7 +340,7 @@ priv fn groups_in_pieces(e: Engine, c: Collection, body: str, room: u64) -> Vec<
 
 @timeout(ms: 300000)
 test "every query returns the same across all pages as a full scan" (seed: u64) {
-    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
+    provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
         let e = Engine.open("/db", EngineOptions { partitions: .Some(3), durability: .Async })?
         defer Engine.close(move e)
         e.create_collection(CollectionInfo { name: "c", partition_key: "pk", exclude: if seed % 2 == 0 { [] } else { ["o"] } })?
@@ -409,14 +409,14 @@ test "many threads write at once and every change counts exactly once" {
     }
 }
 
-priv fn race_create(e: Engine, n: u64, worker: u64) needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+priv fn race_create(e: Engine, n: u64, worker: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Fault } {
     let c = e.collection("c")?
     let doc = prepare(parse_json("{\"id\":\"$n\",\"pk\":\"p${n % 5}\",\"worker\":$worker}")?, c, .None)?
     let _ = e.write(Write { pk: doc.pk.clone(), changes: [Change { action: .Create, id: doc.id.clone(), doc: .Some(doc) }], collection: c, now: 0 })?
 }
 
 test "texts at the cut-off length of the index are not lost" {
-    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
+    provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
         let e = Engine.open("/db", EngineOptions { partitions: .Some(1), durability: .Async })?
         defer Engine.close(move e)
         e.create_collection(CollectionInfo { name: "c", partition_key: "pk" })?
@@ -437,7 +437,7 @@ test "texts at the cut-off length of the index are not lost" {
 }
 
 test "a range within a partition key does not read documents of other partition keys" {
-    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
+    provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
         let e = Engine.open("/db", EngineOptions { partitions: .Some(1), durability: .Async })?
         defer Engine.close(move e)
         e.create_collection(CollectionInfo { name: "c", partition_key: "pk" })?

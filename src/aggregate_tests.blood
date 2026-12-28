@@ -87,14 +87,14 @@ test "a continuation only fits the same groups" {
     }
 }
 
-priv fn put_one(e: Engine, id: str, fields: str) needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+priv fn put_one(e: Engine, id: str, fields: str) needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Fault } {
     let c = e.collection("c")?
     let doc = prepare(parse_json("{\"id\":\"$id\",\"pk\":\"p$id\",$fields}")?, c, .None)?
     let _ = e.write(Write { pk: doc.pk.clone(), changes: [Change { action: .Create, id: id.clone(), doc: .Some(doc) }], collection: c, now: 0 })?
 }
 
 test "missing fields, null, arrays, other types and nothing at all" {
-    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
+    provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
         let e = Engine.open("/db", EngineOptions { partitions: .Some(3), durability: .Async })?
         defer Engine.close(move e)
         e.create_collection(CollectionInfo { name: "c", partition_key: "pk" })?
@@ -120,7 +120,7 @@ test "missing fields, null, arrays, other types and nothing at all" {
 }
 
 test "long texts are separate groups on every page, even if they only differ at the end" {
-    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
+    provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
         let e = Engine.open("/db", EngineOptions { partitions: .Some(2), durability: .Async })?
         defer Engine.close(move e)
         e.create_collection(CollectionInfo { name: "c", partition_key: "pk" })?
@@ -138,16 +138,22 @@ test "long texts are separate groups on every page, even if they only differ at 
 }
 
 test "an empty copy is not mistaken for the end of the data" {
-    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
+    provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
         let cluster = Cluster { servers: [PeerAddress { host: "a", port: 1 }], me: 0 }
         let e = Engine.open("/db", EngineOptions { partitions: .Some(2), durability: .Async, cluster })?
         defer Engine.close(move e)
         let c = Collection.new(1, CollectionInfo { name: "c", partition_key: "pk" })?
         // Partition 5 does not exist yet, so this server only has an empty folder for it.
-        for one in [(1u64, true), (5, false)] {
-            e.lanes[one.0].set_active(true)
-            let ask = Ask.Page { collection: c.clone(), source: r#"{"group_by":["g"]}"#, from: [], room: 1000, range: e.lanes[one.0].part.with { mut p => p.range() } }
-            assert (try e.read(one.0, ask, .AtLeast(0))) is .Ok(_) == one.1
+        e.lanes[1].set_active(true)
+        e.lanes[5].set_active(true)
+        for source in [r#"{"group_by":["g"]}"#, "{}"] {
+            let q = Query.parse(parse_json(source)?, c)?
+            let parts = [(id, e.lanes[id].part.with { mut p => p.range() }, 0u64) for id in [1u64, 5]]
+            let pages = e.read_parts(c, q, q.plan(c), 1000, parts, [true, true])
+            assert pages[0] is .Some(_) && pages[1] is .None
         }
+        // Whatever level the client asks for, somebody else has to answer.
+        let ask = Ask.Page { collection: c.clone(), source: "{}", from: [], room: 1000, range: Range {} }
+        assert (try e.read(5, ask, .AtLeast(0))) is .Err(_)
     }
 }

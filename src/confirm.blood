@@ -1,0 +1,70 @@
+/// Strong reads with a single round trip. A leader may answer once a majority has said, after the read
+/// began, that it still accepts the term of this leader. No clock is involved.
+///
+/// Why that is enough: a server publishes its term before it sends a vote (see [[Engine.store_and_send]]). If a newer
+/// leader had confirmed something before the read began, a majority would have moved to a newer term by
+/// then, and one of them would be missing here. Whatever this leader or an earlier one has confirmed is
+/// already part of its data, because [[raft.Lead]] is only published after that.
+///
+/// Whenever this does not work out, the read goes through Raft instead, see [[raft.Raft.read]].
+namespace bloodbank
+
+/// How long to wait before a read goes through Raft. Only a matter of speed.
+priv const CONFIRM_MS: u64 = 100
+
+/// The term this server is in, which says that it has not voted in a later one so far. 0 says nothing.
+pub fn Engine.vouch(e: Engine, partition: u64) -> u64 { if e.clustered() && e.hosts(partition) { e.lanes[partition].term_now() } else { 0 } }
+
+/// Set if this server leads the partition as far as it knows.
+pub fn Engine.lead(e: Engine, partition: u64) -> Option<raft.Lead> {
+    let lead = e.lanes[partition].lead.with { mut l => l }
+    if lead is .Some(l) { if l.term == e.vouch(partition) { return lead } }
+    .None
+}
+
+/// Whether the leader may answer because `from` has sent its term along with the question.
+pub fn Engine.is_vouched(e: Engine, partition: u64, from: u64, term: u64) -> bool {
+    match e.lead(partition) { .Some(l) => l.term == term && l.is_backed(1 << e.cluster.me | 1 << from), .None => false }
+}
+
+/// Asks the other servers whether this one still leads, with one message for all partitions that have the
+/// same members. `false` means unclear.
+pub fn Engine.confirm(e: Engine, partitions: [u64]) -> Vec<bool> needs { std.sys.Net, std.sys.Clock } {
+    let sure = Vec.filled(partitions.len(), false)
+    let groups: Vec<(u64, Vec<(u64, u64)>, Option<Ticket>)> = []
+    let group_of: Vec<Option<u64>> = []
+    for i in 0..partitions.len() {
+        let mine: Option<u64> = .None
+        if e.lead(partitions[i]) is .Some(l) {
+            if l.is_backed(1 << e.cluster.me) { sure[i] = true } else if needs_one(l, e.cluster.me) {
+                for g in 0..groups.len() { if groups[g].0 == l.voters { mine = .Some(g) } }
+                if mine is .None {
+                    mine = .Some(groups.len())
+                    groups.push((l.voters, [], .None))
+                }
+                if mine is .Some(g) { groups[g].1.push((partitions[i], l.term)) }
+            }
+        }
+        group_of.push(mine)
+    }
+    for g in 0..groups.len() {
+        let .Some(ticket) = e.waiters.open() else { continue }
+        groups[g].2 = .Some(ticket)
+        for to in 0..MAX_SERVERS {
+            if groups[g].0 >> to & 1 == 1 && to != e.cluster.me { e.peers.send(to, .Confirm { ticket, leads: groups[g].1.clone() }) }
+        }
+    }
+    // The first answer decides. If it is no, Raft finds out why.
+    let agreed = [match g.2 { .Some(t) => e.waiters.wait(t, CONFIRM_MS, { => false }) is .Some(.Ready), .None => false } for g in groups]
+    for i in 0..partitions.len() { if group_of[i] is .Some(g) { sure[i] = agreed[g] } }
+    sure
+}
+
+/// Whether the agreement of any single other voter is enough.
+priv fn needs_one(l: raft.Lead, me: u64) -> bool { l.voters >> me & 1 == 1 && raft.count_bits(l.voters) <= 3 }
+
+/// Answers another server's question whether it still leads. Never waits.
+pub fn Engine.agree(e: Engine, leads: [(u64, u64)]) -> Reply {
+    for l in leads { if l.0 >= e.lanes.len_linear() || l.1 == 0 || e.vouch(l.0) != l.1 { return .NotLeader(.None) } }
+    .Ready
+}

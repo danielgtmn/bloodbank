@@ -413,6 +413,14 @@ pub struct Step.Page {
     pub docs_read: u64 = 0
 }
 
+/// About how much space the page takes in a message.
+pub fn Step.Page.size(page: Step.Page) -> u64 {
+    let n: u64 = 0
+    for h in page.hits { n += h.text.len() + h.sort_key.len() }
+    for g in page.groups { n += g.size() }
+    n
+}
+
 /// After a split, documents of the new partition stay here until they are cleaned up. Nobody may see them.
 priv fn is_own(own: Range, doc_tail: [u8]) -> bool {
     if own == (Range {}) { return true }
@@ -427,9 +435,10 @@ priv fn examine(own: Range, q: Query, c: Collection, plan: Plan, key: [u8], doc_
     let sort_key: Vec<u8> = []
     let v: std.json.Value = .Null
     let grouped = match q.grouping { .Some(g) => g.reads_fields(), .None => false }
-    if q.filters.len() > 0 || q.order is .Some(_) || grouped {
+    let unsure = q.filters.len() > 0 && !plan.is_exact
+    if unsure || q.order is .Some(_) || grouped {
         v = std.json.Value.parse(doc.text) catch { _ => fail storage_fault(.Corrupt) }
-        if !q.matches(v) || !plan.is_first_entry(c, v, key) { return .None }
+        if unsure && (!q.matches(v) || !plan.is_first_entry(c, v, key)) { return .None }
         if q.order is .Some(o) { sort_key = o.key(v, doc_tail) }
     }
     if q.grouping is .Some(g) {
@@ -495,9 +504,9 @@ pub fn Part.read(mut p: Part, q: Query, c: Collection, plan: Plan, from: [u8], r
         let found = p.db.get_into(doc_at, mut raw) catch { e => fail storage_fault(e) }
         if !found { fail storage_fault(.Corrupt) }
         page.docs_read += 1
-        if examine(own, q, c, plan, key, doc_at.view_of()[5..], raw.view_of(), now, mut groups)? is .Some(hit) {
+        if move examine(own, q, c, plan, key, doc_at.view_of()[5..], raw.view_of(), now, mut groups)? is .Some(hit) {
             bytes += hit.text.len()
-            page.hits.push(hit.clone())
+            page.hits.push(move hit)
         }
         if std.num.max(page.hits.len(), groups.bytes()) >= room || bytes >= PAGE_BYTES {
             page.next = .Some(after_key(key))
