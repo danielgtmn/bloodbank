@@ -12,6 +12,8 @@ A document database in Blood, modelled after Cosmos DB. An experiment, not for p
   have a gap.
 - After changes to the `Dockerfile`: `docker build -t bbank-test .`, then `tests/image.sh bbank-test`.
 - To compare the speed with an earlier version and MongoDB on quiet machines, push to a branch named `bench/…`.
+- After changes to storage, memory or the log, push to a branch named `harden/…`: full disks, little memory, a soak test and
+  the planted bugs, about an hour on GitHub. Locally: `python3 tests/hardening.py` with the name of a job.
 - The Blood version for the image and the GitHub workflows is set in `tools/install-blood.sh`, with its checksums.
 - To release, set the version in `package.blood` and push the tag `v<version>`.
 - Commands must be deterministic: every server applies them on its own. No clock, no randomness, no iteration over

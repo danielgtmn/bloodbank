@@ -25,6 +25,7 @@ blood check && blood lint && blood build -o ./bbank
 python3 tests/e2e.py ./bbank
 python3 tests/chaos.py ./bbank   # add a duration and the name of a job to run only that one
 python3 tests/mutants.py         # after changes to Raft, queries, splits or backups
+python3 tests/hardening.py       # after changes to storage, memory or the log; needs Docker
 ```
 
 The order comes from `AGENTS.md`.[^agents]
@@ -37,6 +38,7 @@ The order comes from `AGENTS.md`.[^agents]
 | `tests/e2e.py` | HTTP interface, backup files, `kill -9` while writing |
 | `tests/chaos.py` | Real clusters with killed, frozen and cut off servers |
 | `tests/mutants.py` | Whether the tests notice planted bugs |
+| `tests/hardening.py` | Full disks, little memory, few open files, damaged tables, long runs |
 
 The section on tests in the architecture document lists what is not covered.[^architecture]
 
