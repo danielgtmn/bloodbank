@@ -484,7 +484,7 @@ priv fn fill_text(i: u64, round: u64) -> str {
 }
 
 test "documents stay readable and changeable while kv moves them into tables" {
-    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
+    provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
         // Three times what `kv` keeps in memory, small documents next to ones with a file of their own.
         {
             let e = Engine.open("/db", EngineOptions { partitions: .Some(1) })?
@@ -508,7 +508,7 @@ test "documents stay readable and changeable while kv moves them into tables" {
 }
 
 test "moving data into tables in time lets go of the log without a sync" {
-    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
+    provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
         let e = Engine.open("/db", EngineOptions { partitions: .Some(1), segment_bytes: 20_000_000 })?
         defer Engine.close(move e)
         // The log has room, so nothing but the table makes it shorter.
@@ -563,7 +563,7 @@ test "a restart in the middle of a batch applies nothing twice" {
 }
 
 test "a partition that no longer changes does not keep the log from being used again" {
-    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
+    provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
         let e = Engine.open("/db", EngineOptions { partitions: .Some(2), segment_bytes: 20_000 })?
         defer Engine.close(move e)
         // This is the last thing that the partition with the collections has to do.

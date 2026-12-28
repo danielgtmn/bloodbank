@@ -85,7 +85,7 @@ priv struct Desk {
     stored: u64 = 0
 }
 
-priv fn Engine.tell(e: Engine, who: Caller, move reply: Reply) {
+priv fn Engine.tell(e: Engine, who: Caller, move reply: Reply) needs { std.sys.Net } {
     match who.server { .None => e.waiters.answer(who.ticket, reply), .Some(to) => e.peers.send(to, .Reply { ticket: who.ticket, reply }) }
 }
 
@@ -182,7 +182,7 @@ pub fn Engine.send_raft(e: Engine, partition: u64, move m: raft.Message) needs {
 }
 
 priv fn Engine.take_events(e: Engine, mut d: Desk, mut r: raft.Raft, mut journal: Journal, mut events: Vec<Event>)
-    needs { std.sys.Fs } fails { kv.Error }
+    needs { std.sys.Fs, std.sys.Net } fails { kv.Error }
 {
     let commands: Vec<Vec<u8>> = []
     let callers: Vec<Caller> = []
@@ -222,7 +222,7 @@ priv fn Engine.take_events(e: Engine, mut d: Desk, mut r: raft.Raft, mut journal
 }
 
 /// Applies what is committed and passes on the results.
-priv fn Engine.apply(e: Engine, mut d: Desk, r: raft.Raft) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { kv.Error } {
+priv fn Engine.apply(e: Engine, mut d: Desk, r: raft.Raft) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } fails { kv.Error } {
     let lane = d.partition
     let (applied, stored) = e.lanes[lane].part.with { mut p => (p.applied().index, p.stored()) }
     d.stored = stored
@@ -313,7 +313,7 @@ priv fn Engine.ship_and_compact(e: Engine, mut d: Desk, mut r: raft.Raft, mut jo
 
 /// Swaps the own data for transferred data.
 priv fn Engine.install(e: Engine, mut d: Desk, mut r: raft.Raft, mut journal: Journal, state: u64, mark: Mark, config: raft.Config)
-    needs { std.sys.Fs } fails { kv.Error }
+    needs { std.sys.Fs, std.sys.Net } fails { kv.Error }
 {
     let path = state_dir(e.dir, d.partition, state)
     if !r.install(mark.index, mark.term, config) {
