@@ -1,0 +1,286 @@
+/// `bbank backup` and `bbank restore`: save a running database to a file and load it into an empty one.
+///
+/// The file has one JSON object per line: first the collections, then the documents, last a line with their
+/// number and a checksum. It says nothing about partitions, servers or the format of the data folder, so
+/// it also fits a cluster of a different size or a later version.
+namespace bloodbank
+
+pub const BACKUP_TYPE: str = "application/x-ndjson"
+priv const BACKUP_VERSION: u64 = 1
+priv const BLOCK_BYTES: u64 = 2_097_152
+priv const BLOCK_LINES: u64 = 5000
+/// Restoring sends this many blocks at the same time.
+priv const BLOCKS_AT_ONCE: u64 = 4
+/// How often a request is repeated, for example while a cluster elects a new leader.
+priv const TRIES: u64 = 40
+priv const TRY_EVERY_MS: i64 = 500
+priv const MAX_REPLY_BYTES: u64 = 33_554_432
+
+/// Response to the start of a backup.
+@derive(std.Json)
+pub struct BackupStart { pub collections: Vec<CollectionInfo>, pub position: str }
+
+@derive(std.Json)
+priv struct BackupHead { bloodbank_backup: u64, created: u64, collections: Vec<CollectionInfo> }
+
+@derive(std.Json)
+priv struct BackupTail { complete: bool, documents: u64, checksum: str }
+
+@derive(Copy, std.Json)
+priv struct RestoreReply { written: u64, expired: u64 }
+
+@derive(std.Json)
+priv struct ErrorReply { error: ErrorDetail }
+@derive(std.Json)
+priv struct ErrorDetail { code: str, message: str }
+
+pub struct BackupFailed { pub message: str }
+
+/// Why the server did not do what was asked. Status 0 means it could not be reached.
+priv struct Refused { status: u64, code: str, message: str }
+
+/// The database to talk to.
+pub struct Remote { pub url: str, pub key: str }
+
+pub fn Remote.new(server: str, key: str) -> Remote {
+    let url = if server.contains("://") { server.clone() } else { "http://$server" }
+    while url.ends_with("/") { url = url[0..url.len() - 1].clone() }
+    Remote { url, key: key.clone() }
+}
+
+priv fn Remote.request(r: Remote, path: str, kind: str, body: [u8]) -> http.ClientRequest fails { Refused } {
+    try {
+        let q = http.ClientRequest.post("${r.url}$path").with_header("Content-Type", kind)?.with_bytes_body(body.to_vec()).with_max_response_bytes(MAX_REPLY_BYTES)
+        if r.key.is_empty() { q } else { q.with_bearer(r.key)? }
+    } catch { _ => fail Refused { status: 400, code: "bad_key", message: "The key in BLOODBANK_KEY contains characters that cannot be sent." } }
+}
+
+priv fn accept(r: Result<http.ClientResponse, http.ClientError>) -> http.ClientResponse fails { Refused } {
+    match r {
+        .Ok(got) => {
+            if got.status >= 200 && got.status < 300 { return got.clone() }
+            let text = got.text() ?? ""
+            let known: Option<ErrorReply> = try { std.json.decode<ErrorReply>(text)? }
+            match move known {
+                .Some(reply) => fail Refused { status: got.status.to_u64(), code: reply.error.code, message: reply.error.message }
+                .None => fail Refused { status: got.status.to_u64(), code: "", message: "The server answered with status ${got.status}." }
+            }
+        }
+        .Err(http.ClientError.Request { kind, .. }) => fail Refused { status: 0, code: "", message: "Cannot reach the server ($kind)." }
+        .Err(_) => fail Refused { status: 0, code: "", message: "The response of the server is damaged." }
+    }
+}
+
+priv fn Refused.is_temporary(r: Refused) -> bool { r.status == 0 || r.status == 503 || r.status == 504 }
+
+/// Sends a request that may safely arrive more than once. The second value says how many attempts it took.
+priv fn Remote.post(r: Remote, path: str, kind: str, body: [u8]) -> (http.ClientResponse, u64) needs { http.Client, std.sys.Clock } fails { Refused } {
+    let q = r.request(path, kind, body)?
+    let tried: u64 = 1
+    loop {
+        match (try accept(try http.Client.execute(q))) {
+            .Ok(got) => return (got.clone(), tried)
+            .Err(why) => if !why.is_temporary() || tried == TRIES { fail Refused { status: why.status, code: why.code.clone(), message: why.message.clone() } }
+        }
+        tried += 1
+        std.sys.Clock.sleep(std.time.millis(TRY_EVERY_MS))
+    }
+}
+
+priv fn give_up(why: Refused) -> BackupFailed { BackupFailed { message: why.message.clone() } }
+priv fn file_fault(what: str, path: str, e: std.sys.IoError) -> BackupFailed { BackupFailed { message: "Cannot $what \"$path\" (${e.kind})." } }
+
+// Saving
+
+/// Writes at a position of its own, so that it can go back.
+priv struct Output { path: str, at: u64 = 0, crc: u32 = 0, documents: u64 = 0 }
+
+priv fn Output.add(mut o: Output, fd: std.os.Fd, bytes: [u8]) needs { std.sys.Fs } fails { BackupFailed } {
+    let done: u64 = 0
+    while done < bytes.len() {
+        let n = std.sys.Fs.write_at(fd, o.at + done, bytes[done..]) catch { e => fail file_fault("write", o.path, e) }
+        done += n
+    }
+    o.at += done
+    o.crc = std.hash.crc32c_from(o.crc, bytes)
+}
+
+/// Saves the whole database to `path`. Returns the number of documents. The file only gets its name once
+/// it is complete and durable.
+pub fn save_backup(r: Remote, path: str) -> u64 needs { http.Client, std.sys.Fs, std.sys.Clock } fails { BackupFailed } {
+    if std.sys.Fs.exists(path) catch { e => fail file_fault("look at", path, e) } { fail BackupFailed { message: "\"$path\" already exists." } }
+    let partial = "$path.partial"
+    std.sys.Fs.remove(partial) ?? ()
+    // The file contains everything in the database, so it is nobody else's business.
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(partial), .ReadWriteCreateNew, 0o600) catch { e => fail file_fault("create", partial, e) }
+    let saved = try write_backup(r, partial, fd)
+    std.sys.Fs.close_quiet(move fd)
+    match move saved {
+        .Ok(n) => {
+            std.sys.Fs.rename(partial, path) catch { e => fail file_fault("create", path, e) }
+            let folder = std.path.parent(path) ?? ""
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(if folder.is_empty() { "." } else { folder })) catch { e => fail file_fault("write", path, e) }
+            n
+        }
+        .Err(why) => {
+            std.sys.Fs.remove(partial) ?? ()
+            fail why
+        }
+    }
+}
+
+priv fn write_backup(r: Remote, path: str, fd: std.os.Fd) -> u64 needs { http.Client, std.sys.Fs, std.sys.Clock } fails { BackupFailed } {
+    let (first, _) = r.post("/backup/start", "application/json", b"{}") catch { why => fail give_up(why) }
+    let start = first.json<BackupStart>() catch { _ => fail BackupFailed { message: "This server does not understand backups." } }
+    let o = Output { path: path.clone() }
+    let head = BackupHead { bloodbank_backup: BACKUP_VERSION, created: wall_ms(), collections: start.collections }
+    o.add(fd, std.bytes.of_str("${std.json.encode(head)}\n"))?
+
+    let position = start.position
+    // Where the current partition began, in the database and in the file.
+    let safe = (position.clone(), o.at, o.crc, o.documents)
+    let lost: u64 = 0
+    loop {
+        match move (try r.post("/backup/read", "application/json", std.bytes.of_str("{\"position\":\"$position\"}"))) {
+            .Ok(reply) => {
+                let got = reply.0
+                o.add(fd, got.bytes())?
+                o.documents += std.num.parse_u64(got.header("Backup-Documents") ?? "") catch { _ => fail BackupFailed { message: "The response of the server is damaged." } }
+                let .Some(next) = got.header("Backup-Position") else { break }
+                position = next
+                if got.header("Backup-Partition-Done") == .Some("true") {
+                    safe = (position.clone(), o.at, o.crc, o.documents)
+                    lost = 0
+                }
+            }
+            .Err(why) => {
+                lost += 1
+                // A server went away in the middle of a partition. Read that one again.
+                if why.code != "backup_state_lost" || lost > TRIES { fail give_up(why) }
+                position = safe.0.clone()
+                o.at = safe.1
+                o.crc = safe.2
+                o.documents = safe.3
+                std.sys.Fs.truncate(fd, o.at) catch { e => fail file_fault("write", path, e) }
+                std.sys.Clock.sleep(std.time.millis(TRY_EVERY_MS))
+            }
+        }
+    }
+    let tail = BackupTail { complete: true, documents: o.documents, checksum: std.text.fmt_hex_u64(o.crc.to_u64(), 8) }
+    o.add(fd, std.bytes.of_str("${std.json.encode(tail)}\n"))?
+    std.sys.Fs.sync(fd, .Stable) catch { e => fail file_fault("write", path, e) }
+    o.documents
+}
+
+// Loading
+
+/// Reads a file line by line.
+priv struct Lines { path: str, at: u64 = 0, buffer: std.bytes.Bytes, from: u64 = 0 }
+
+/// The next line including its end, or `.None` after the last one. An unfinished last line does not count.
+priv fn Lines.next(mut l: Lines, fd: std.os.Fd) -> Option<Vec<u8>> needs { std.sys.Fs } fails { BackupFailed } {
+    let searched = l.from
+    loop {
+        let all = l.buffer.view_of()
+        let end = std.bytes.find_byte(all, searched, all.len(), '\n')
+        if end < all.len() {
+            let line = all[l.from..end + 1].to_vec()
+            l.from = end + 1
+            return .Some(line)
+        }
+        let rest = std.bytes.Bytes.with_capacity(BLOCK_BYTES * 2)
+        rest.push_bytes(all[l.from..])
+        searched = rest.len()
+        let n = std.sys.Fs.read_at(fd, l.at, BLOCK_BYTES, mut rest) catch { e => fail file_fault("read", l.path, e) }
+        l.at += n
+        l.buffer = rest
+        l.from = 0
+        if n == 0 { return .None }
+    }
+}
+
+priv fn damaged(path: str) -> BackupFailed { BackupFailed { message: "\"$path\" is not a complete backup: it is damaged or was cut off." } }
+
+/// Reads the whole file once before anything is written, so that a damaged one changes nothing.
+priv fn check_backup(path: str, fd: std.os.Fd) -> (BackupHead, u64) needs { std.sys.Fs } fails { BackupFailed } {
+    let l = Lines { path: path.clone(), buffer: std.bytes.Bytes.new() }
+    let first = l.next(fd)? ?? fail damaged(path)
+    let head = try { std.json.decode<BackupHead>(std.bytes.to_str(first)?)? } catch { _ => fail BackupFailed { message: "\"$path\" is not a backup of Bloodbank." } }
+    if head.bloodbank_backup != BACKUP_VERSION { fail BackupFailed { message: "\"$path\" was written by a newer version of Bloodbank." } }
+    let crc = std.hash.crc32c_from(0, first)
+    let documents: u64 = 0
+    loop {
+        let line = l.next(fd)? ?? fail damaged(path)
+        if std.bytes.starts_with(line, std.bytes.of_str("{\"complete\":")) {
+            let tail = try { std.json.decode<BackupTail>(std.bytes.to_str(line)?)? } catch { _ => fail damaged(path) }
+            let matches = tail.complete && tail.documents == documents && tail.checksum == std.text.fmt_hex_u64(crc.to_u64(), 8)
+            if !matches || l.next(fd)? is .Some(_) { fail damaged(path) }
+            return (head, documents)
+        }
+        crc = std.hash.crc32c_from(crc, line)
+        documents += 1
+    }
+}
+
+/// Loads a backup into a database that has none of its collections yet.
+pub fn load_backup(r: Remote, path: str) -> Restored needs { http.Client, std.sys.Fs, std.sys.Clock } fails { BackupFailed } {
+    let fd = std.sys.Fs.open(path, .Read) catch { e => fail file_fault("open", path, e) }
+    let done = try read_backup_file(r, path, fd)
+    std.sys.Fs.close_quiet(move fd)
+    done?
+}
+
+priv fn read_backup_file(r: Remote, path: str, fd: std.os.Fd) -> Restored needs { http.Client, std.sys.Fs, std.sys.Clock } fails { BackupFailed } {
+    let (head, documents) = check_backup(path, fd)?
+    let (reply, _) = r.post("/backup/start", "application/json", b"{}") catch { why => fail give_up(why) }
+    let there = reply.json<BackupStart>() catch { _ => fail BackupFailed { message: "This server does not understand backups." } }
+    for c in head.collections {
+        for old in there.collections { if old.name == c.name { fail BackupFailed { message: "The database already has a collection \"${c.name}\". Restore into an empty one, or drop it first." } } }
+    }
+    for c in head.collections {
+        match (try r.post("/collections", "application/json", std.bytes.of_str(std.json.encode(c)))) {
+            .Ok(_) => {}
+            // An earlier attempt got through after all, only its response did not. It was not there before.
+            .Err(why) => if why.code != "collection_exists" { fail give_up(why) }
+        }
+    }
+
+    let out = Restored {}
+    let l = Lines { path: path.clone(), buffer: std.bytes.Bytes.new() }
+    let _ = l.next(fd)?
+    let left = documents
+    while left > 0 {
+        let blocks: Vec<std.bytes.Bytes> = []
+        while left > 0 && blocks.len() < BLOCKS_AT_ONCE {
+            let block = std.bytes.Bytes.new()
+            let n: u64 = 0
+            while left > 0 && n < BLOCK_LINES && block.len() < BLOCK_BYTES {
+                block.push_bytes(l.next(fd)? ?? fail damaged(path))
+                n += 1
+                left -= 1
+            }
+            blocks.push(block)
+        }
+        send_blocks(r, blocks, mut out) catch { why => fail BackupFailed {
+            message: "${why.message} The database is incomplete now: ${out.written} of $documents documents have arrived. Drop the collections and start over."
+        } }
+    }
+    if out.written + out.expired != documents { fail BackupFailed { message: "Only ${out.written} of $documents documents have arrived." } }
+    out
+}
+
+/// Sends several blocks at once. Repeating one does no harm, because its documents replace themselves.
+priv fn send_blocks(r: Remote, blocks: Vec<std.bytes.Bytes>, mut out: Restored) needs { http.Client, std.sys.Clock } fails { Refused } {
+    let requests: Vec<http.ClientRequest> = []
+    for b in blocks { requests.push(r.request("/backup/write", BACKUP_TYPE, b.view_of())?) }
+    let replies = http.Client.execute_all(requests, BLOCKS_AT_ONCE)
+    for i in 0..blocks.len() {
+        let got = match move (try accept(replies[i])) {
+            .Ok(done) => done
+            .Err(why) => if why.is_temporary() { r.post("/backup/write", BACKUP_TYPE, blocks[i].view_of())?.0 } else { fail why }
+        }
+        let n = got.json<RestoreReply>() catch { _ => fail Refused { status: 500, code: "", message: "The response of the server is damaged." } }
+        out.written += n.written
+        out.expired += n.expired
+    }
+}

@@ -25,7 +25,7 @@ priv fn samples() -> Vec<Frame> fails { Fault } {
     out.push(raft_frame(.AppendReply { ok: false, index: 1, prev: 2, read: 3, stay: 4 }))
     out.push(.Request { ticket: t, request: .Run { partition: 4, command: write.encode() } })
     out.push(.Request { ticket: t, request: .Read { partition: 4, ask: .Doc { collection: 1, pk: "p", id: "i" } } })
-    out.push(.Request { ticket: t, request: .Read { partition: 4, ask: .Page { collection: c, source: "{}", from: [1, 2], room: 9, range: Range { first: 1, last: 2 } } } })
+    out.push(.Request { ticket: t, request: .Read { partition: 4, ask: .Page { collection: c.clone(), source: "{}", from: [1, 2], room: 9, range: Range { first: 1, last: 2 } } } })
     out.push(.Request { ticket: t, request: .Read { partition: 4, ask: .Changes { collection: 1, after: 2, room: 3, range: Range {} } } })
     out.push(.Request { ticket: t, request: .Read { partition: 4, ask: .Catalog } })
     out.push(.Request { ticket: t, request: .Read { partition: 4, ask: .Map } })
@@ -39,6 +39,11 @@ priv fn samples() -> Vec<Frame> fails { Fault } {
     out.push(.Reply { ticket: t, reply: .Doc { doc: .Some(Stored { etag: 1, expires: 2, text: "{}" }), counter: 3 } })
     out.push(.Reply { ticket: t, reply: .Page { page: Step.Page { hits: [Hit { text: "{}", sort_key: [0, 255] }], next: .Some([9]), keys_read: 1, docs_read: 2 }, counter: 3 } })
     out.push(.Reply { ticket: t, reply: .Catalog(["x", "y"]) })
+    out.push(.Request { ticket: t, request: .Read { partition: 4, ask: .Pin { first: 5, known: 6 } } })
+    out.push(.Request { ticket: t, request: .Export { export: 5, from: [1, 2] } })
+    out.push(.Request { ticket: t, request: .Run { partition: 4, command: Command.Restore([Write { collection: c.clone(), pk: "p", now: 1, changes: [Change { action: .Upsert, id: "ä", doc: .Some(prepare(parse_json(r#"{"id":"ä","pk":"p"}"#)?, c, .None)?) }] }]).encode() } })
+    out.push(.Reply { ticket: t, reply: .Pinned { server: 1, export: 2, range: Range { first: 3, last: 4 } } })
+    out.push(.Reply { ticket: t, reply: .Entries { entries: [([1], [2, 3])], next: .Some([4]) } })
     out
 }
 

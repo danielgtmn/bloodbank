@@ -1,0 +1,293 @@
+/// The server side of backups. See `backup.blood` for the program that uses it.
+///
+/// Partition after partition, the leader pins its current state and hands it out in pieces, while clients
+/// keep reading and writing. So a backup has every partition as of one moment, but not all of them as of
+/// the same one. Batches never span partitions, so none of them is torn apart.
+namespace bloodbank
+
+/// A pinned state nobody asks for is released after this long, because it keeps deleted data on disk.
+pub const EXPORT_IDLE_MS: u64 = 120_000
+priv const MAX_EXPORTS: u64 = 64
+/// More documents in one request would make the command for a partition too large.
+pub const MAX_RESTORE_DOCS: u64 = 10_000
+
+/// The state of a partition, pinned for a backup.
+pub linear struct Export {
+    priv id: u64
+    priv partition: u64
+    priv range: Range
+    priv known: u32
+    priv snap: kv.Snapshot
+    /// When it was last used. `.None` once it has been read to the end.
+    priv used: Option<u64>
+}
+
+pub fn Export.into_snapshot(move x: Export) -> kv.Snapshot {
+    let Export { snap, .. } = move x
+    move snap
+}
+
+/// How far a backup has come. The client sends it along, so the server only has to remember pins.
+pub struct BackupPosition {
+    /// Later collections are not part of the backup.
+    pub known: u32
+    /// The first hash of the current partition.
+    pub at: u64
+    pub pin: Option<BackupPin> = .None
+}
+
+pub struct BackupPin { pub server: u64, pub export: u64, pub last: u64, pub from: Vec<u8> }
+
+pub struct BackupPiece {
+    /// One document per line.
+    pub lines: std.bytes.Bytes
+    pub documents: u64 = 0
+    /// Whether this was the last piece of a partition. If a later piece is lost, the backup continues from here.
+    pub partition_done: bool = false
+    /// `.None` means the backup is complete.
+    pub next: Option<BackupPosition> = .None
+}
+
+pub fn BackupPosition.encode(p: BackupPosition) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(p.known)
+    b.push_u64_be(p.at)
+    match p.pin {
+        .Some(pin) => {
+            b.push_byte(1)
+            for n in [pin.server, pin.export, pin.last] { b.push_u64_be(n) }
+            put_bytes(mut b, pin.from)
+        }
+        .None => b.push_byte(0)
+    }
+    std.enc.base64_str(b.view_of(), .UrlNoPad)
+}
+
+pub fn BackupPosition.decode(token: str) -> BackupPosition fails { Fault } {
+    let raw: Vec<u8> = []
+    try {
+        let _ = std.enc.base64_decode_with(std.bytes.of_str(token), .UrlNoPad, .Strict, mut raw.items)?
+        let r = Reader.new(raw)
+        let p = BackupPosition { known: r.u32()?, at: r.u64()? }
+        if r.bool()? { p.pin = .Some(BackupPin { server: r.u64()?, export: r.u64()?, last: r.u64()?, from: r.bytes()? }) }
+        r.end()?
+        if p.pin is .Some(pin) { if pin.from.len() < 5 || pin.server >= MAX_SERVERS || pin.last < p.at { fail std.Malformed { at: 0 } } }
+        p
+    } catch { std.Malformed { .. } => fail bad_request("\"position\" is invalid.") }
+}
+
+priv fn pin_lost() -> Fault {
+    Fault { status: 410, code: "backup_state_lost", message: "The server has let go of the state this backup was reading. Continue from the last complete partition." }
+}
+
+/// Pins the state of a partition. Only [[Engine.serve]] and local reads get here, so it is up to date.
+pub fn Engine.pin_export(e: Engine, partition: u64, first: u64, known: u32) -> Reply needs { std.sys.Clock } fails { Fault } {
+    if e.exports.with({ mut all => all.len_linear() }) >= MAX_EXPORTS { fail busy() }
+    let range = Range { first, last: e.lanes[partition].part.with { mut p => p.range().last } }
+    let (snap, _, _) = e.lanes[partition].part.with { mut p => p.pin() }
+    let used = now_ms()
+    // Unique even across restarts, so an old position never finds somebody else's pin.
+    let start = wall_ms() * 1024
+    let export = e.exports.with { mut all =>
+        let id = start
+        for one in all.view_linear() { id = std.num.max(id, one.id + 1) }
+        all.push_linear(Export { id, partition, range, known, snap: move snap, used: .Some(used) })
+        id
+    }
+    .Pinned { server: e.cluster.me, export, range }
+}
+
+pub fn Engine.read_export(e: Engine, export: u64, from: [u8]) -> Reply needs { std.sys.Fs, std.sys.Clock } {
+    let now = wall_ms()
+    let used = now_ms()
+    let got: Option<Reply> = e.exports.with { mut all =>
+        let found: Option<Reply> = .None
+        for i in 0..all.len_linear() {
+            if all[i].id != export { continue }
+            let read = try e.read_pin(all[i], from, now)
+            all[i].used = .Some(used)
+            // Nobody needs a state any more that has been read to the end.
+            if read is .Ok(piece) { if piece.1 is .None { all[i].used = .None } }
+            found = .Some(match move read {
+                .Ok(piece) => .Entries { entries: piece.0, next: piece.1 }
+                // The data has been swapped, and the pinned state went with it.
+                .Err(err) => .Failed(if err == .Usage { pin_lost() } else { storage_fault(err) })
+            })
+        }
+        found
+    }
+    e.release_exports { _ => false }
+    got ?? .Failed(pin_lost())
+}
+
+priv fn Engine.read_pin(e: Engine, x: Export, from: [u8], now: u64) -> (Vec<(Vec<u8>, Vec<u8>)>, Option<Vec<u8>>) needs { std.sys.Fs } fails { kv.Error } {
+    e.lanes[x.partition].part.with { mut p => p.read_export(x.snap, x.range, x.known, from, now)? }
+}
+
+/// Releases what has been read to the end, and whatever `is_old` says about the time of the last use.
+pub fn Engine.release_exports(e: Engine, is_old: u64 -> bool) {
+    e.exports.with { mut all =>
+        let before = std.mem.replace<Vec<Export>>(mut all, Vec.new_linear<Export>())
+        Vec.drain_with<Export>(move before) { move one =>
+            let keep = match one.used { .Some(last) => !is_old(last), .None => false }
+            if keep { all.push_linear(move one) } else {
+                let partition = one.partition
+                e.unpin(partition, Export.into_snapshot(move one))
+            }
+        }
+    }
+}
+
+/// The collections of a new backup and where it begins.
+pub fn Engine.start_backup(e: Engine) -> (Vec<CollectionInfo>, BackupPosition) needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+    if e.clustered() { e.refresh_catalog()? }
+    let all = e.catalog.with { mut m => [c.clone() for c in m.values_view()] }
+    let known: u32 = 0
+    for c in all { known = std.num.max(known, c.id) }
+    all.sort_by { a, b => a.name.cmp(b.name) }
+    ([c.info() for c in all], BackupPosition { known, at: 0 })
+}
+
+pub fn Engine.read_backup(e: Engine, p: BackupPosition) -> BackupPiece needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let pin = if p.pin is .Some(open) { open.clone() } else { e.open_pin(p)? }
+    let reply: Reply = if !e.clustered() || pin.server == e.cluster.me { e.read_export(pin.export, pin.from) } else if !e.peers.is_reachable(pin.server) { fail pin_lost() } else {
+        e.call(pin.server, .Export { export: pin.export, from: pin.from.clone() }, { => false })? ?? fail pin_lost()
+    }
+    if reply is .Failed(fault) { fail fault.clone() }
+    let .Entries { entries, next } = reply else { fail pin_lost() }
+    let out = BackupPiece { lines: std.bytes.Bytes.new() }
+    // The name of the collection last seen. Entries are ordered by collection.
+    let id: u32 = 0
+    let name: Option<str> = .None
+    for one in entries {
+        let owner = u32_of(one.0.view_of()[1..])
+        if owner != id {
+            id = owner
+            name = e.name_of(id)?
+        }
+        // Without a name, the collection has been dropped since the backup began.
+        let .Some(known) = name else { continue }
+        let doc = decode_stored(one.1)?
+        out.lines.push_str("{\"collection\":\"$known\",")
+        if doc.expires != 0 { out.lines.push_str("\"expires\":${doc.expires},") }
+        out.lines.push_str("\"document\":")
+        out.lines.push_str(doc.text)
+        out.lines.push_str("}\n")
+        out.documents += 1
+    }
+    if next is .Some(from) {
+        out.next = .Some(BackupPosition { known: p.known, at: p.at, pin: .Some(BackupPin { from: from.clone(), ..pin }) })
+    } else {
+        out.partition_done = true
+        if pin.last != std.u64.MAX { out.next = .Some(BackupPosition { known: p.known, at: pin.last + 1 }) }
+    }
+    out
+}
+
+/// Asks the leader of the partition at `p.at` to pin its state.
+priv fn Engine.open_pin(e: Engine, p: BackupPosition) -> BackupPin needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let end = now_ms() + ROUTE_MS
+    loop {
+        let (id, _) = e.find(p.at)
+        match (try e.read(id, .Pin { first: p.at, known: p.known }, .Strong)) {
+            .Ok(.Pinned { server, export, range }) => return BackupPin { server, export, last: range.last, from: collection_prefix(TAG_DOC, 0).into_vec() }
+            .Ok(_) => fail pin_lost()
+            .Err(fault) => e.after_move(fault, end)?
+        }
+    }
+}
+
+/// The name of a collection, or `.None` once it has been dropped.
+priv fn Engine.name_of(e: Engine, id: u32) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let found = e.known_name(id)
+    // The own list may be behind.
+    if found is .None && e.clustered() {
+        e.refresh_catalog()?
+        found = e.known_name(id)
+    }
+    found
+}
+
+priv fn Engine.known_name(e: Engine, id: u32) -> Option<str> {
+    let names = e.catalog.with { mut m => [c.name.clone() for c in m.values_view() if c.id == id] }
+    names.get_cloned(0)
+}
+
+@derive(Copy)
+pub struct Restored { pub written: u64 = 0, pub expired: u64 = 0 }
+
+/// Writes documents from a backup, one per line. Existing ones are replaced, so repeating this is harmless.
+/// They get new ETags and count as new in the change feed.
+pub fn Engine.restore(e: Engine, lines: [u8]) -> Restored needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let now = wall_ms()
+    let out = Restored {}
+    let writes: Vec<Write> = []
+    let at: u64 = 0
+    let n: u64 = 0
+    while at < lines.len() {
+        let end = std.bytes.find_byte(lines, at, lines.len(), '\n')
+        let read = try e.read_line(lines[at..end], now)
+        at = end + 1
+        match move read {
+            .Ok(.Some(w)) => {
+                out.written += 1
+                push_write(mut writes, move w)
+            }
+            .Ok(.None) => out.expired += 1
+            .Err(fault) => fail Fault { operation: .Some(n), ..fault }
+        }
+        n += 1
+        if n > MAX_RESTORE_DOCS { fail bad_request("At most $MAX_RESTORE_DOCS documents can be restored at once.") }
+    }
+    e.write_restored(move writes)?
+    out
+}
+
+/// Documents with the same partition key follow each other in a backup and share one entry.
+priv fn push_write(mut all: Vec<Write>, move w: Write) {
+    if all.len() > 0 {
+        let i = all.len() - 1
+        if all[i].collection.id == w.collection.id && all[i].pk == w.pk && all[i].changes.len() < 1000 {
+            all[i].changes.append_move(w.changes)
+            return
+        }
+    }
+    all.push(w)
+}
+
+priv fn Engine.read_line(e: Engine, line: [u8], now: u64) -> Option<Write> needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let v = parse_json(line)?
+    check_fields(v, "A line of a backup", ["collection", "expires", "document"])?
+    let .Some(name) = text_field(v, "collection")? else { fail bad_request("A line of a backup has no \"collection\".") }
+    let .Some(raw) = v.get_view("document") else { fail bad_request("A line of a backup has no \"document\".") }
+    let c = e.collection(name)?
+    let doc = prepare(raw, c, .None)?
+    // The time already spent before the backup counts.
+    doc.ttl = 0
+    if v.get_view("expires") is .Some(when) {
+        let .Some(expires) = when.as_u64() else { fail bad_request("\"expires\" must be a time in milliseconds.") }
+        if expires <= now { return .None }
+        doc.ttl = std.num.min((expires - now - 1) / 1000 + 1, MAX_TTL_SECONDS.to_u64())
+    }
+    .Some(Write { collection: c, pk: doc.pk.clone(), changes: [Change { action: .Upsert, id: doc.id.clone(), doc: .Some(doc) }], now })
+}
+
+priv fn Engine.write_restored(e: Engine, move writes: Vec<Write>) needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let end = now_ms() + ROUTE_MS
+    let left = writes
+    while left.len() > 0 {
+        let parts: Vec<(u64, Vec<Write>)> = []
+        for w in move std.mem.take(mut left) {
+            let (id, _) = e.find(pk_hash(w.pk))
+            let place = [i for i in 0..parts.len() if parts[i].0 == id]
+            if place.is_empty() { parts.push((id, [w])) } else { parts[place[0]].1.push(w) }
+        }
+        for part in move parts {
+            let (id, group) = part
+            if (try e.run(id, .Restore(group.clone()))) is .Err(fault) {
+                e.after_move(fault, end)?
+                left.append_move(group)
+            }
+        }
+    }
+}

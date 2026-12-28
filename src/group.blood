@@ -472,7 +472,7 @@ priv fn Engine.read_chunk(e: Engine, partition: u64, snap: kv.Snapshot, from: [u
     e.lanes[partition].part.with { mut p => p.read_pinned(snap, from, CHUNK_ENTRIES, CHUNK_BYTES)? }
 }
 
-priv fn Engine.unpin(e: Engine, partition: u64, move snap: kv.Snapshot) { e.lanes[partition].part.with { mut p => p.unpin(move snap) } }
+pub fn Engine.unpin(e: Engine, partition: u64, move snap: kv.Snapshot) { e.lanes[partition].part.with { mut p => p.unpin(move snap) } }
 
 priv fn Engine.expect_ready(e: Engine, to: u64, q: Request) needs { std.sys.Clock } fails { Fault } {
     if !(e.call(to, q, { => false })? is .Some(.Ready)) { fail unknown_outcome() }

@@ -2,8 +2,10 @@
 
     python3 tests/e2e.py ./bbank
 """
+import atexit
 import http.client
 import json
+import os
 import signal
 import socket
 import subprocess
@@ -26,6 +28,8 @@ class Server:
     def __init__(self, data, *args):
         self.port = free_port()
         self.process = subprocess.Popen([BINARY, "--data", data, "--port", str(self.port), *args], stderr=subprocess.PIPE, text=True)
+        # A failed test must not leave its servers behind.
+        atexit.register(self.process.kill)
         for _ in range(200):
             try:
                 if call(self.port, "GET", "/health")[0] == 200:
@@ -219,6 +223,89 @@ def check_state(port, known, unsure):
     want("index matches", sorted((d["pk"], d["id"], d["stamp"]) for d in indexed), sorted((k[0], k[1], v) for k, v in found.items()))
 
 
+def tool(port, *args, key=None):
+    """Runs `bbank backup` or `bbank restore`. Returns exit code and message."""
+    env = {**os.environ, "BLOODBANK_KEY": key} if key else None
+    r = subprocess.run([BINARY, *args, "--server", f"127.0.0.1:{port}"], capture_output=True, text=True, timeout=120, env=env)
+    return r.returncode, r.stderr.strip()
+
+
+def backup():
+    """Saves a database while clients write to it and loads the file into another one."""
+    folder = tempfile.mkdtemp(prefix="bbank-backup-")
+    file = f"{folder}/db.backup"
+    s = Server(f"{folder}/a", "--partitions", "8", "--durability", "async")
+    p = s.port
+    want("empty backup", tool(p, "backup", f"{folder}/empty")[0], 0)
+    call(p, "POST", "/collections", {"name": "c", "partition_key": "pk", "exclude": ["fill"]})
+    call(p, "POST", "/collections", {"name": "t", "partition_key": "pk", "ttl": 3600})
+    odd = ' {"id": "ü 😀", "pk": "\\u0000/", "big": 12345678901234567890, "n": 1.0, "e": 1e999, "l": [], "o": {}}'
+    want("odd document", call(p, "POST", "/collections/c/docs", odd.encode())[0], 201)
+    for k in range(40):
+        ops = [{"op": "create", "document": {"id": f"{i}", "pk": f"k{k}", "n": i, "fill": "f" * (i * 37 % 3000)}} for i in range(500)]
+        want("fill", call(p, "POST", "/collections/c/batch", {"partition_key": f"k{k}", "operations": ops})[0], 200)
+    want("fill t", call(p, "POST", "/collections/t/docs", {"id": "1", "pk": "x"})[0], 201)
+
+    # Every batch sets both documents to the same number. They must not differ in the backup.
+    stop, rounds = threading.Event(), []
+
+    def writer(w):
+        conn, n = http.client.HTTPConnection("127.0.0.1", p, timeout=10), 0
+        while not stop.is_set():
+            n += 1
+            ops = [{"op": "upsert", "document": {"id": i, "pk": f"w{w}", "n": n}} for i in ("0", "zz")]
+            want("write", request(conn, "POST", "/collections/c/batch", {"partition_key": f"w{w}", "operations": ops})[0], 200)
+        rounds.append(n)
+
+    threads = [threading.Thread(target=writer, args=(w,), daemon=True) for w in range(8)]
+    for t in threads:
+        t.start()
+    time.sleep(0.3)
+    result = tool(p, "backup", file)
+    stop.set()
+    for t in threads:
+        t.join()
+    want("backup", result[0], 0)
+    want("rights", os.stat(file).st_mode & 0o777, 0o600)
+    want("nothing left over", sorted(os.listdir(folder)), ["a", "db.backup", "empty"])
+    want("existing file", (tool(p, "backup", file)[0], "already exists" in tool(p, "backup", file)[1]), (2, True))
+    want("into the same database", "already has" in tool(p, "restore", file)[1], True)
+
+    b = Server(f"{folder}/b", "--partitions", "3", "--durability", "async")
+    raw = open(file, "rb").read()
+    middle = len(raw) // 2
+    for name, bad in [("cut", raw[:middle]), ("cut line", raw[:raw.rindex(b"{")]), ("flipped", raw[:middle] + bytes([raw[middle] ^ 1]) + raw[middle + 1:]), ("other", b"{}\n"), ("none", b"")]:
+        with open(f"{folder}/bad", "wb") as f:
+            f.write(bad)
+        want(f"damaged ({name})", tool(b.port, "restore", f"{folder}/bad")[0], 2)
+    want("nothing happened", call(b.port, "GET", "/collections")[1], {"collections": []})
+    code, message = tool(b.port, "restore", file)
+    want("restore", (code, message), (0, f"bloodbank: Restored {result[1].split()[2]} documents."))
+    want("collections", call(b.port, "GET", "/collections")[1], call(p, "GET", "/collections")[1])
+
+    def documents(port, coll):
+        return {(d["pk"], d["id"]): {k: v for k, v in d.items() if k != "_etag"} for d in query_all(port, coll, limit=1000)}
+
+    old, new = documents(p, "c"), documents(b.port, "c")
+    for w in range(8):
+        pair = [new.pop((f"w{w}", i), {"n": 0})["n"] for i in ("0", "zz")]
+        want("batches are whole", pair[0], pair[1])
+        old.pop((f"w{w}", "0")), old.pop((f"w{w}", "zz"))
+    want("same documents", new == old and len(new), 20001)
+    for port in (p, b.port):
+        conn = http.client.HTTPConnection("127.0.0.1", port)
+        conn.request("GET", f"/collections/c/docs/{quote(json.loads(odd)['id'])}?pk=%00/")
+        body = conn.getresponse().read()
+        want("numbers stay as they are", b"12345678901234567890" in body and b"1e999" in body, True)
+        conn.close()
+    want("index", len(query_all(b.port, "c", filter=[{"path": "n", "op": "=", "value": 7}])), 40)
+    want("expiry", len(query_all(b.port, "t")), 1)
+    want("wrong task", tool(p, "backup")[0], 2)
+    s.stop()
+    b.stop()
+    return f"({len(raw) // 1_000_000} MB, {sum(rounds)} batches written meanwhile)"
+
+
 if __name__ == "__main__":
     # Independent of each other, hence at the same time.
     failed = []
@@ -230,7 +317,7 @@ if __name__ == "__main__":
             failed.append(name)
             print(name, "FAILED:", repr(e), flush=True)
 
-    jobs = [("features", functions), ("crash stable", lambda: crash("stable")), ("crash ordered", lambda: crash("ordered"))]
+    jobs = [("features", functions), ("backup", backup), ("crash stable", lambda: crash("stable")), ("crash ordered", lambda: crash("ordered"))]
     threads = [threading.Thread(target=guarded, args=j) for j in jobs]
     for t in threads:
         t.start()

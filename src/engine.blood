@@ -5,7 +5,7 @@
 /// group of up to three servers; see `group.blood`. Every server accepts every request and forwards it
 /// to the leader of the partition if necessary.
 ///
-/// Lock order: `part` before `queue` and `catalog`. Never two partitions at once.
+/// Lock order: `exports` before `part` before `queue` and `catalog`. Never two partitions at once.
 namespace bloodbank
 
 pub const DEFAULT_PARTITIONS: u64 = 16
@@ -70,6 +70,8 @@ pub struct Engine {
     priv shipments: std.sync.Channel<Shipment>
     /// Changes to the map that partition leaders ask for.
     priv chores: std.sync.Channel<MapChange>
+    /// States pinned for backups.
+    priv exports: std.sync.Mutex<Vec<Export>>
     priv ledger: Ledger
     priv hash_key: std.crypto.SipKey
     /// Why this server must not continue.
@@ -198,7 +200,7 @@ pub fn Engine.open(dir: str, options: EngineOptions = EngineOptions {}) -> Engin
         catalog: std.sync.Mutex.new<std.SecureMap<str, Collection>>(std.SecureMap.with_key(hash_key))
         cluster: options.cluster.clone(), peers: Peers.new(options.cluster), waiters: Waiters.new()
         inbound: std.sync.Channel.new<Inbound>(4096), shipments: std.sync.Channel.new<Shipment>(256), chores: std.sync.Channel.new<MapChange>(256)
-        ledger: move ledger, hash_key, broken: std.sync.Mutex.new<Option<str>>(.None)
+        exports: std.sync.Mutex.new<Vec<Export>>(Vec.new_linear<Export>()), ledger: move ledger, hash_key, broken: std.sync.Mutex.new<Option<str>>(.None)
     }
     e.reload_catalog()
     // A crash may have interrupted the cleanup after a split.
@@ -253,9 +255,12 @@ priv fn prepare_part(mut part: Part, ledger: Ledger, map: Topology, id: u64, clu
 }
 
 pub fn Engine.close(move e: Engine) needs { std.sys.Fs } {
-    let Engine { lanes, catalog, peers, waiters, inbound, shipments, chores, broken, ledger, map, .. } = move e
+    e.release_exports { _ => true }
+    let Engine { exports, lanes, catalog, peers, waiters, inbound, shipments, chores, broken, ledger, map, .. } = move e
     let _ = std.sync.Mutex.into_inner<Topology>(move map)
     std.sync.Channel.release<MapChange>(move chores)
+    // Empty by now.
+    Vec.drain_with<Export>(std.sync.Mutex.into_inner<Vec<Export>>(move exports)) { move one => wait_for_close(Export.into_snapshot(move one)) }
     let _ = std.sync.Mutex.into_inner<std.SecureMap<str, Collection>>(move catalog)
     let _ = std.sync.Mutex.into_inner<Option<str>>(move broken)
     std.sync.Channel.release<Inbound>(move inbound)
@@ -431,6 +436,7 @@ pub fn Engine.serve(e: Engine, q: Request) -> Reply needs { std.sys.Fs, std.sys.
                 .None => .NotLeader(.None)
             }
         }
+        .Export { export, from } => e.read_export(export, from)
         .Chunk { partition, transfer, seq, entries } => e.receive_chunk(partition, transfer, seq, entries)
         .Finish { partition, transfer, chunks, mark, config } => e.receive_finish(partition, transfer, chunks, mark, config)
     }
@@ -456,6 +462,7 @@ priv fn Engine.answer(e: Engine, partition: u64, ask: Ask) -> Reply needs { std.
                 e.lanes[partition].part.with { mut p => .Page { page: p.read(q, collection, plan, at, room, now, range)?, counter: p.counter() } }
             }
             .Changes { collection, after, room, range } => e.lanes[partition].part.with { mut p => .Page { page: p.changes(collection, after, room, now, range)?, counter: p.counter() } }
+            .Pin { first, known } => e.pin_export(partition, first, known)?
             .Catalog => .Catalog([c.encode() for c in e.lanes[partition].part.with { mut p => p.collections()? }])
             .Map => .Catalog([std.json.encode(t) for t in [e.lanes[partition].part.with { mut p => p.map()? }] if t is .Some(_)])
         }
@@ -463,7 +470,7 @@ priv fn Engine.answer(e: Engine, partition: u64, ask: Ask) -> Reply needs { std.
 }
 
 /// Reads from a partition, as up to date as requested.
-priv fn Engine.read(e: Engine, partition: u64, ask: Ask, level: Level) -> Reply needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+pub fn Engine.read(e: Engine, partition: u64, ask: Ask, level: Level) -> Reply needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
     let reply = if !e.clustered() { e.answer(partition, ask) } else if e.is_fresh(partition, level) { e.answer(partition, ask) } else {
         e.route(partition, .Read { partition, ask: ask.clone() })?
     }
@@ -618,7 +625,7 @@ pub fn Engine.get(e: Engine, collection: str, pk: str, id: str, f: Freshness = .
 
 /// Waits a moment and fetches the new map if data has moved to another partition. Everything else, or
 /// waiting for too long, is an error.
-priv fn Engine.after_move(e: Engine, fault: Fault, end: u64) needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+pub fn Engine.after_move(e: Engine, fault: Fault, end: u64) needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
     if fault.code != "partition_moved" || now_ms() > end { fail fault.clone() }
     std.sys.Clock.sleep(std.time.millis(20))
     e.refresh_map() ?? ()
@@ -964,6 +971,8 @@ priv fn Engine.push_placement(e: Engine, mut w: std.json.Writer, p: Placement) {
 pub fn Engine.maintain(e: Engine, stop: std.sync.WaitFlag, reclaim_bytes: u64 = RECLAIM_BYTES)
     needs { std.sys.Fs, std.sys.Clock } fails { Fault, kv.Error }
 {
+    let start = now_ms()
+    e.release_exports { last => last + EXPORT_IDLE_MS < start }
     let expiring = e.catalog.with { mut m => [c.clone() for c in m.values_view() if c.ttl != 0] }
     let now = wall_ms()
     let all = [p.id for p in e.placements()]

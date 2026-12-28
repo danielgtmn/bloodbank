@@ -16,6 +16,8 @@ pub enum Ask {
     Catalog
     /// The cluster map, from the same partition.
     Map
+    /// Pins the documents with hashes from `first` on for a backup, in collections up to number `known`.
+    Pin { first: u64, known: u32 }
 }
 
 /// A request to another server. It handles it itself or refuses, but never forwards it.
@@ -25,6 +27,8 @@ pub enum Request {
     /// A piece of data for a server that has fallen too far behind.
     Chunk { partition: u64, transfer: u64, seq: u64, entries: Vec<(Vec<u8>, Vec<u8>)> }
     Finish { partition: u64, transfer: u64, chunks: u64, mark: Mark, config: raft.Config }
+    /// The next piece of what [[Ask.Pin]] has pinned on this server.
+    Export { export: u64, from: Vec<u8> }
 }
 
 pub enum Frame {
@@ -132,6 +136,7 @@ priv fn put_ask(mut b: std.bytes.Bytes, a: Ask) {
         }
         .Catalog => b.push_byte(3)
         .Map => b.push_byte(4)
+        .Pin { first, known } => { b.push_byte(5); b.push_u64_be(first); b.push_u32_be(known) }
     }
 }
 
@@ -142,8 +147,24 @@ priv fn read_ask(mut r: Reader) -> Ask fails { std.Malformed } {
         2 => .Changes { collection: r.u32()?, after: r.u64()?, room: r.u64()?, range: Range { first: r.u64()?, last: r.u64()? } }
         3 => .Catalog
         4 => .Map
+        5 => .Pin { first: r.u64()?, known: r.u32()? }
         _ => fail malformed()
     }
+}
+
+priv fn put_pairs(mut b: std.bytes.Bytes, entries: Vec<(Vec<u8>, Vec<u8>)>) {
+    b.push_u32_be(entries.len().to_u32())
+    for e in entries { put_bytes(mut b, e.0); put_bytes(mut b, e.1) }
+}
+
+priv fn read_pairs(mut r: Reader) -> Vec<(Vec<u8>, Vec<u8>)> fails { std.Malformed } {
+    let n = r.count(1_000_000)?
+    let entries: Vec<(Vec<u8>, Vec<u8>)> = []
+    for _ in 0..n {
+        let key = r.bytes()?
+        entries.push((key, r.bytes()?))
+    }
+    entries
 }
 
 priv fn put_request(mut b: std.bytes.Bytes, q: Request) {
@@ -153,9 +174,9 @@ priv fn put_request(mut b: std.bytes.Bytes, q: Request) {
         .Chunk { partition, transfer, seq, entries } => {
             b.push_byte(2)
             for n in [partition, transfer, seq] { b.push_u64_be(n) }
-            b.push_u32_be(entries.len().to_u32())
-            for e in entries { put_bytes(mut b, e.0); put_bytes(mut b, e.1) }
+            put_pairs(mut b, entries)
         }
+        .Export { export, from } => { b.push_byte(4); b.push_u64_be(export); put_bytes(mut b, from) }
         .Finish { partition, transfer, chunks, mark, config } => {
             b.push_byte(3)
             for n in [partition, transfer, chunks, mark.index, mark.term, config.voters, config.learners] { b.push_u64_be(n) }
@@ -165,6 +186,7 @@ priv fn put_request(mut b: std.bytes.Bytes, q: Request) {
 
 priv fn read_request(mut r: Reader) -> Request fails { std.Malformed } {
     let kind = r.u8()?
+    if kind == 4 { return .Export { export: r.u64()?, from: r.bytes()? } }
     let partition = r.u64()?
     match kind {
         0 => .Run { partition, command: r.bytes()? }
@@ -172,13 +194,7 @@ priv fn read_request(mut r: Reader) -> Request fails { std.Malformed } {
         2 => {
             let transfer = r.u64()?
             let seq = r.u64()?
-            let n = r.count(1_000_000)?
-            let entries: Vec<(Vec<u8>, Vec<u8>)> = []
-            for _ in 0..n {
-                let key = r.bytes()?
-                entries.push((key, r.bytes()?))
-            }
-            .Chunk { partition, transfer, seq, entries }
+            .Chunk { partition, transfer, seq, entries: read_pairs(mut r)? }
         }
         3 => .Finish { partition, transfer: r.u64()?, chunks: r.u64()?, mark: Mark { index: number(mut r)?, term: number(mut r)? }, config: raft.Config { voters: r.u64()?, learners: r.u64()? } }
         _ => fail malformed()
@@ -235,6 +251,15 @@ priv fn put_reply(mut b: std.bytes.Bytes, a: Reply) {
             b.push_u32_be(all.len().to_u32())
             for c in all { put_bytes(mut b, c) }
         }
+        .Pinned { server, export, range } => {
+            b.push_byte(7)
+            for n in [server, export, range.first, range.last] { b.push_u64_be(n) }
+        }
+        .Entries { entries, next } => {
+            b.push_byte(8)
+            put_pairs(mut b, entries)
+            match next { .Some(k) => { b.push_byte(1); put_bytes(mut b, k) }, .None => b.push_byte(0) }
+        }
     }
 }
 
@@ -278,6 +303,11 @@ priv fn read_reply(mut r: Reader) -> Reply fails { std.Malformed } {
         6 => {
             let n = r.count(1_000_000)?
             .Catalog([r.text()? for _ in 0..n])
+        }
+        7 => .Pinned { server: r.u64()?, export: r.u64()?, range: Range { first: r.u64()?, last: r.u64()? } }
+        8 => {
+            let entries = read_pairs(mut r)?
+            .Entries { entries, next: if r.bool()? { .Some(r.bytes()?) } else { .None } }
         }
         _ => fail malformed()
     }
