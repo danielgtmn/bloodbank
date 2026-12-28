@@ -38,9 +38,10 @@ def free_port():
 
 
 class Server:
-    def __init__(self, data, *args):
+    def __init__(self, data, *args, key=None):
         self.port = free_port()
-        self.process = subprocess.Popen([BINARY, "--data", data, "--port", str(self.port), *args], stderr=subprocess.PIPE, text=True)
+        env = {**os.environ, "BLOODBANK_KEY": key} if key else None
+        self.process = subprocess.Popen([BINARY, "--data", data, "--port", str(self.port), *args], stderr=subprocess.PIPE, text=True, env=env)
         # A failed test must not leave its servers behind.
         atexit.register(self.process.kill)
         # The first start creates every partition with several syncs, which takes a while on a busy disk.
@@ -180,6 +181,11 @@ def functions():
     want("read", doc, {"_etag": one["_etag"], "id": odd, "city": "Bad Zürich+1", "age": 30, "tags": ["x", "y"], "note": "n"})
     want("304", c("GET", at, headers={"If-None-Match": headers["ETag"]})[0], 304)
     want("wrong partition key", c("GET", f"{docs}/{quote(odd, safe='')}?pk=x")[0], 404)
+    want("read, foreign host", c("GET", at, headers={"Host": "evil.example:80"})[0], 403)
+    want("read, wrong consistency", c("GET", at, headers={"Consistency": "maybe"})[0], 400)
+    want("read, session", c("GET", at, headers={"Consistency": "session", "Session-Token": headers["Session-Token"]})[0], 200)
+    want("read, broken token", c("GET", at, headers={"Consistency": "session", "Session-Token": "x"})[0], 400)
+    want("read, unknown collection", c("GET", "/collections/nothing/docs/x?pk=x")[0], 404)
     want("no pk", c("GET", f"{docs}/x")[0], 400)
     want("409", c("POST", docs, {"id": odd, "city": "Bad Zürich+1"})[0], 409)
     want("Absent", c("PUT", at, doc, headers={"If-None-Match": "*"})[0], 412)
@@ -230,6 +236,58 @@ def functions():
     s = Server(folder)
     want("gone after restart", call(s.port, "GET", "/collections")[1], {"collections": []})
     s.stop()
+
+
+def many_readers():
+    """Reads while others write. Nobody may see an older version than one that was confirmed before."""
+    folder, auth = tempfile.mkdtemp(prefix="bbank-readers-"), {"Authorization": "Bearer secret"}
+    s = Server(folder, "--durability", "async", key="secret")
+    want("collection", call(s.port, "POST", "/collections", {"name": "c", "partition_key": "pk"}, auth)[0], 201)
+    path = "/collections/c/docs/{0}?pk=p{0}"
+    for key in (None, "", "Bearer ", "Bearer secre", "Bearer secret2", "secret"):
+        want(f"key {key!r}", call(s.port, "GET", path.format(0), headers={"Authorization": key} if key is not None else {})[0], 401)
+    # A second server must not end up on the same port.
+    other = subprocess.run([BINARY, "--data", folder + "/other", "--port", str(s.port)], capture_output=True, text=True, timeout=60)
+    want("port in use", (other.returncode, "Cannot open port" in other.stderr), (2, True))
+
+    confirmed, stop, errors, reads = [0] * 8, threading.Event(), [], []
+
+    def guarded(job, *args):
+        try:
+            job(http.client.HTTPConnection("127.0.0.1", s.port, timeout=20), *args)
+        except BaseException as e:
+            errors.append(repr(e))
+
+    def write(conn, k):
+        n = 0
+        while not stop.is_set():
+            n += 1
+            # Sometimes large, so that some documents have to be read from disk.
+            want("write", request(conn, "PUT", path.format(k), {"id": str(k), "pk": f"p{k}", "n": n, "fill": "f" * (n % 7 * 9000)}, auth)[0] in (200, 201), True)
+            confirmed[k] = n
+
+    def read(conn, r):
+        count = 0
+        while not stop.is_set():
+            k = (r + count) % len(confirmed)
+            least = confirmed[k]
+            status, doc, _ = request(conn, "GET", path.format(k), headers=auth)
+            if least:
+                want("read", (status, status == 200 and doc["n"] >= least and len(doc["fill"]) == doc["n"] % 7 * 9000), (200, True))
+            count += 1
+        reads.append(count)
+
+    threads = [threading.Thread(target=guarded, args=(write, k), daemon=True) for k in range(len(confirmed))]
+    threads += [threading.Thread(target=guarded, args=(read, r), daemon=True) for r in range(24)]
+    for t in threads:
+        t.start()
+    time.sleep(4)
+    stop.set()
+    for t in threads:
+        t.join()
+    want("errors", errors, [])
+    want("clean exit", s.stop(), 0)
+    return f"({sum(reads)} reads, {sum(confirmed)} writes)"
 
 
 def crash(durability):
@@ -387,7 +445,7 @@ if __name__ == "__main__":
             failed.append(name)
             print(name, "FAILED:", repr(e), flush=True)
 
-    jobs = [("features", functions), ("aggregates", aggregates), ("backup", backup), ("crash stable", lambda: crash("stable")), ("crash ordered", lambda: crash("ordered"))]
+    jobs = [("features", functions), ("readers", many_readers), ("aggregates", aggregates), ("backup", backup), ("crash stable", lambda: crash("stable")), ("crash ordered", lambda: crash("ordered"))]
     threads = [threading.Thread(target=guarded, args=j) for j in jobs]
     for t in threads:
         t.start()

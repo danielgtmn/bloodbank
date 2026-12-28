@@ -1,5 +1,5 @@
-/// The HTTP interface. The reactor accepts requests, worker threads answer them, because each one may
-/// have to wait for the disk.
+/// The HTTP interface. Reactors accept requests, worker threads answer them, because each one may
+/// have to wait for the disk. Only reads that need nothing but memory are answered right away.
 namespace bloodbank
 
 /// Large enough for a batch; a single document has a tighter limit.
@@ -77,11 +77,67 @@ pub struct Access {
 pub layer WorkerHandler.Api(engine: Engine, access: Access): http.WorkerHandler needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         .Reply(try {
-            if access.local_only { check_host(req.header("Host") ?? "")? }
-            if !access.key.is_empty() { check_key(access.key, req.bearer() ?? "")? }
+            check_access(access, req)?
             answer(engine, req)?
         } catch { fault => fault_response(fault) })
     }
+}
+
+/// Answers that are ready before a worker was ever involved. The reactor picks them up in the same turn.
+pub struct Prompt { priv done: std.sync.Mutex<Vec<http.OffloadResult<http.Outcome>>> }
+
+pub fn Prompt.new() -> Prompt { Prompt { done: std.sync.Mutex.new<Vec<http.OffloadResult<http.Outcome>>>([]) } }
+pub fn Prompt.close(move prompt: Prompt) {
+    let Prompt { done } = move prompt
+    let _ = std.sync.Mutex.into_inner<Vec<http.OffloadResult<http.Outcome>>>(move done)
+}
+
+/// Hands requests to the workers, except for reads that the reactor can answer from memory at once.
+/// Handing over and back costs far more than such a read. The reactor serves every connection, so it
+/// must never wait: neither for the disk nor for a partition that somebody else is using.
+pub layer WorkerLane.MemoryFirst(engine: Engine, access: Access, prompt: Prompt): http.WorkerLane needs { http.WorkerLane, std.sys.Clock } {
+    fn is_active() -> bool { http.WorkerLane.is_active() }
+    fn is_closed() -> bool { http.WorkerLane.is_closed() }
+    fn max_response_bytes() -> u64 { http.WorkerLane.max_response_bytes() }
+    fn claim_reactor(reactor_id: u64, move wake: http.OffloadWake) -> bool { http.WorkerLane.claim_reactor(reactor_id, move wake) }
+    fn release_reactor(reactor_id: u64) {
+        prompt.done.with { mut d => d.clear() }
+        http.WorkerLane.release_reactor(reactor_id)
+    }
+    fn try_submit(reactor_id: u64, conn: http.ConnId, meta: http.RequestMeta, move req: http.Request, move body: http.CompletedBody) -> Result<(), (http.Overloaded, http.Request)> {
+        if answer_at_once(engine, access, req) is .Some(r) {
+            // It may contain the key.
+            req.rx.zeroize()
+            prompt.done.with { mut d => d.push(http.OffloadResult { conn, value: http.Outcome.Reply(r) }) }
+            return .Ok(())
+        }
+        http.WorkerLane.try_submit(reactor_id, conn, meta, move req, move body)
+    }
+    fn drain_into(reactor_id: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 {
+        let ready = prompt.done.with { mut d => std.mem.take(mut d) }
+        let n = ready.len()
+        for one in move ready { out.push(one) }
+        n + http.WorkerLane.drain_into(reactor_id, mut out)
+    }
+    fn in_flight() -> u64 { http.WorkerLane.in_flight() + prompt.done.with { mut d => d.len() } }
+}
+
+/// `.None` if a worker has to do it.
+priv fn answer_at_once(e: Engine, access: Access, req: http.Request) -> Option<http.Response> needs { std.sys.Clock } {
+    if req.route_id() != ROUTE_GET || e.clustered() { return .None }
+    try {
+        check_access(access, req)?
+        let pk = required_pk(req)?
+        // Without a cluster every level reads the same data, but a wrong header is still an error.
+        let _ = freshness(req, e)?
+        let .Some((doc, at, counter)) = e.get_at_once(segment(req, 0), pk, segment(req, 1))? else { return .None }
+        .Some(document_response(e, req, doc, at, counter))
+    } catch { fault => .Some(fault_response(fault)) }
+}
+
+priv fn check_access(access: Access, req: http.Request) fails { Fault } {
+    if access.local_only { check_host(req.header("Host") ?? "")? }
+    if !access.key.is_empty() { check_key(access.key, req.bearer() ?? "")? }
 }
 
 priv fn check_key(want: str, got: str) fails { Fault } {
@@ -306,6 +362,10 @@ priv fn write_one(e: Engine, c: Collection, action: Action, move doc: Document, 
 priv fn get_document(e: Engine, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
     let pk = required_pk(req)?
     let (doc, at, counter) = e.get(segment(req, 0), pk, segment(req, 1), freshness(req, e)?)?
+    document_response(e, req, doc, at, counter)
+}
+
+priv fn document_response(e: Engine, req: http.Request, doc: Stored, at: u64, counter: u64) -> http.Response {
     let etag = "\"${doc.etag}\""
     if req.header("If-None-Match") is .Some(tags) {
         if tags.trim() == "*" || etag_list(tags).contains(doc.etag) { return with_session(http.Response.empty(304).with_header("ETag", etag), req, e, [(at, counter)]) }
