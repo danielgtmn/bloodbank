@@ -169,9 +169,9 @@ starts without transferring anything. It takes over the change counter, and sess
 before the split also count for the new partition. Leftovers in the old partition are invisible at once and are removed
 in the background.
 
-**The partition stops while the copy is being made.** With 150,000 documents of about 350 bytes, three servers on one busy
-laptop needed 10 to 15 seconds, and requests to that partition got a 503 or 504 meanwhile. Other partitions are not
-affected. So split early, while partitions are small. Preparing the copy in advance would shorten this, but is not built.
+**The partition stops while the copy is being made.** With 150,000 documents of about 350 bytes and three servers on one
+laptop, writers waited for up to 2.4 seconds; with little data it takes about half a second. Requests that arrive meanwhile
+wait, and get a 503 or 504 if it takes too long. Other partitions are not affected. So split early, while partitions are small. Preparing the copy in advance would shorten this, but is not built.
 
 A server that still uses an old map is told so, fetches the new one and repeats the request; nothing has happened until
 then.

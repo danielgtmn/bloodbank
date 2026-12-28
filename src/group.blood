@@ -80,6 +80,8 @@ priv struct Desk {
     unwanted: u64 = 0
     /// No further request to change the map before this check.
     quiet_until: u64 = 0
+    /// No second attempt to split before this check.
+    split_again: u64 = 0
     applied_bytes: u64 = 0
     /// See [[Part.stored]].
     stored: u64 = 0
@@ -384,9 +386,11 @@ priv fn Engine.steer(e: Engine, mut d: Desk, mut r: raft.Raft) {
     if p.split is .Some(s) {
         let range = e.lanes[p.id].part.with { mut part => part.range() }
         if range.contains(s.at) {
+            if d.ticks < d.split_again { return }
             let _ = r.propose([Command.Split { child: s.child, at: s.at }.encode()])
-            // Copying takes a while. A second one would do no harm, but no good either.
-            d.quiet_until = d.ticks + 200
+            // Copying takes a while. A second one would do no harm, but no good either. As soon as it is done, the map has
+            // to say so: until then, nobody finds the other half.
+            d.split_again = d.ticks + 200
         } else {
             e.ask_for(mut d, MapChange { kind: "finish_split", partition: p.id, child: s.child, at: s.at, voters: now.voters, learners: now.learners })
         }

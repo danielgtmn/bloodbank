@@ -1,0 +1,27 @@
+# Runs the planted bugs on branches named mutants/… They take long and need a lot of disk space.
+name: Planted bugs
+on:
+  push:
+    branches: ["mutants/**"]
+permissions:
+  contents: read
+jobs:
+  mutants:
+    name: ${{ matrix.part }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ["backup:","groups:","log:","partition:","query:","raft:","reads:","split:"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang lld
+      - run: |
+          tools/install-blood.sh "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+      - run: python3 tests/mutants.py "$PART"
+        env:
+          PART: ${{ matrix.part }}
