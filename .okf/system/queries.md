@@ -1,7 +1,7 @@
 ---
 type: Component
 title: Queries
-description: Filters, sorting and paging over one or all partitions.
+description: Filters, sorting, aggregates and paging over one or all partitions.
 resource: https://github.com/danielgtmn/bloodbank/blob/main/src/query.blood
 tags: [query, index]
 status: stable
@@ -29,6 +29,8 @@ scans the documents.[^architecture]
 - `index_entries` and `resolve` must see the same values. Otherwise the index finds something else than a scan.
 - A continuation refers to hashes, not to partitions, so it survives a split between two pages.
 - Pages are not a snapshot.
+- Aggregates are computed on the partitions and merged by the server that was asked. Sums are kept exactly, because where the
+  work is cut depends on timing, and rounding would otherwise change the order of groups between two pages.
 
 # Related
 

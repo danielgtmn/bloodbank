@@ -1,0 +1,153 @@
+namespace bloodbank
+
+priv fn grouping(body: str) -> Grouping fails { Fault } {
+    Grouping.parse(parse_json("{$body}")?)? ?? fail bad_request("This is not a query for groups.")
+}
+
+/// Puts the numbers into random piles, adds them up and merges the piles in random order.
+priv fn sum_in_piles(values: Vec<str>, mut r: Rng) -> str fails { Fault } {
+    let g = grouping(r#""aggregate":[{"name":"s","op":"sum","path":"n"},{"name":"a","op":"avg","path":"n"}]"#)?
+    let left = values.clone()
+    let piles = [Groups.new(std.crypto.SipKey.from_bytes([1u8; 16])) for _ in 0..1 + r.pick(4)]
+    while left.len() > 0 {
+        let at = r.pick(left.len())
+        let last = left.len() - 1
+        let text = left[at].clone()
+        left[at] = left[last].clone()
+        left.truncate(last)
+        piles[r.pick(piles.len())].add(g, parse_json("{\"n\":$text}")?)
+    }
+    let all = Groups.new(std.crypto.SipKey.from_bytes([2u8; 16]))
+    all.ensure_total(g)
+    for pile in move piles { all.merge(g, Groups.into_list(move pile))? }
+    all.text(g, 0)
+}
+
+test "sums do not depend on the order and are rounded only once" (seed: u64) {
+    let r = Rng { x: seed * 77 + 5 }
+    let tenth: Vec<str> = ["0.1" for _ in 0..10]
+    let many: Vec<str> = []
+    for i in 0..60 { many.push("${(i * 7919 % 1000).to_f64() / 7.0}"); many.push("-${(i * 7919 % 1000).to_f64() / 7.0}") }
+    many.push("0.3")
+    // What Python's `math.fsum` returns.
+    let cases: Vec<(Vec<str>, str, str)> = [
+        (tenth, "1", "0.1")
+        (["1e16", "1", "1e-16"], "10000000000000002.0", "3333333333333334.0")
+        (["1e100", "1", "-1e100"], "1", "0.3333333333333333")
+        (["1e16", "1"], "10000000000000000.0", "5000000000000000")
+        (["-0.0", "0"], "0", "0")
+        (["5e-324", "1e200", "-1e200"], "5e-324", "0")
+        (["9007199254740992", "1", "-1"], "9007199254740992", "3002399751580330.5")
+        (["1e270", "1e270", "-1e270"], "1e+270", "3.3333333333333337e+269")
+        (["1e300", "-1e300", "1"], "null", "null")
+        (many, "0.3", "0.0024793388429752063")
+    ]
+    for one in cases {
+        for _ in 0..20 {
+            let got = parse_json(sum_in_piles(one.0, mut r)?)?
+            let .Some(values) = got.get_view("values") else { assert false; return }
+            let .Some(s) = values.get_view("s") else { assert false; return }
+            let .Some(a) = values.get_view("a") else { assert false; return }
+            assert s.as_f64() == parse_json(one.1)?.as_f64() && a.as_f64() == parse_json(one.2)?.as_f64()
+            if !one.1.contains(".") && !one.1.contains("e") { std.test.assert_eq("whole", s.encode(), one.1) }
+        }
+    }
+}
+
+test "invalid groups and aggregates are rejected" {
+    let c = Collection.new(1, CollectionInfo { name: "c", partition_key: "pk" })?
+    let count = r#"{"name":"n","op":"count"}"#
+    let bad: Vec<str> = [
+        r#""group_by":"x""#, r#""group_by":[]"#, r#""group_by":[1]"#, r#""group_by":["t[]"]"#, r#""group_by":["a..b"]"#,
+        r#""group_by":["x","x"]"#, r#""group_by":["a","b","c","d","e","f","g","h","i"]"#,
+        r#""aggregate":{}"#, r#""aggregate":[]"#, r#""aggregate":[1]"#, r#""aggregate":[{"op":"count"}]"#,
+        r#""aggregate":[{"name":"n"}]"#, r#""aggregate":[{"name":"","op":"count"}]"#, r#""aggregate":[{"name":"n","op":"median","path":"x"}]"#,
+        r#""aggregate":[{"name":"n","op":"sum"}]"#, r#""aggregate":[{"name":"n","op":"sum","path":""}]"#,
+        r#""aggregate":[{"name":"n","op":"count","distinct":true}]"#, r#""aggregate":[{"name":7,"op":"count"}]"#,
+        "\"aggregate\":[$count,$count]", "\"aggregate\":[$count],\"group_by\":[\"n\"]",
+        "\"aggregate\":[{\"name\":\"${std.text.repeat("x", 129)}\",\"op\":\"count\"}]",
+        "\"aggregate\":[${std.text.join(["{\"name\":\"n$i\",\"op\":\"count\"}" for i in 0..17], ",")}]",
+        "\"aggregate\":[$count],\"order_by\":{\"path\":\"x\"}", "\"aggregate\":[$count],\"order_by\":{\"path\":\"n\",\"direction\":\"up\"}",
+        "\"aggregate\":[$count],\"order_by\":{}", "\"aggregate\":[$count],\"order_by\":7",
+    ]
+    for text in bad { if (try Query.parse(parse_json("{$text}")?, c)) is .Ok(_) { std.test.assert_eq("accepted", text, "") } }
+    let plain = Query.parse(parse_json(r#"{"group_by":null,"aggregate":null,"order_by":{"path":"x"}}"#)?, c)?
+    assert plain.grouping is .None && plain.order is .Some(_)
+}
+
+test "a continuation only fits the same groups" {
+    let c = Collection.new(1, CollectionInfo { name: "c", partition_key: "pk" })?
+    let bodies: Vec<str> = [
+        r#""group_by":["x"]"#, r#""group_by":["y"]"#, r#""group_by":["x"],"aggregate":[{"name":"n","op":"count"}]"#,
+        r#""group_by":["x"],"aggregate":[{"name":"n","op":"count","path":"y"}]"#, r#""order_by":{"path":"x"}"#,
+    ]
+    for a in bodies {
+        let token = Position { at: 0, marks: [] }.encode(Query.parse(parse_json("{$a}")?, c)?.fingerprint)
+        for b in bodies { assert (try Query.parse(parse_json("{$b,\"continuation\":\"$token\"}")?, c)) is .Ok(_) == (a == b) }
+    }
+}
+
+priv fn put_one(e: Engine, id: str, fields: str) needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let c = e.collection("c")?
+    let doc = prepare(parse_json("{\"id\":\"$id\",\"pk\":\"p$id\",$fields}")?, c, .None)?
+    let _ = e.write(Write { pk: doc.pk.clone(), changes: [Change { action: .Create, id: id.clone(), doc: .Some(doc) }], collection: c, now: 0 })?
+}
+
+test "missing fields, null, arrays, other types and nothing at all" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
+        let e = Engine.open("/db", EngineOptions { partitions: .Some(3), durability: .Async })?
+        defer Engine.close(move e)
+        e.create_collection(CollectionInfo { name: "c", partition_key: "pk" })?
+        let all = r#""aggregate":[{"name":"docs","op":"count"},{"name":"n","op":"count","path":"v"},{"name":"sum","op":"sum","path":"v"},{"name":"avg","op":"avg","path":"v"},{"name":"min","op":"min","path":"v"},{"name":"max","op":"max","path":"v"}],"#
+        assert all_pages(e, all, 5)? == [r#"{"group":{},"values":{"docs":0,"n":0,"sum":0,"avg":null,"min":null,"max":null}}"#]
+        assert all_pages(e, r#""group_by":["g"],"#, 5)?.is_empty()
+        put_one(e, "1", r#""g":"a","v":2"#)?
+        put_one(e, "2", r#""g":"a","v":2.5"#)?
+        put_one(e, "3", r#""g":"a","v":"text""#)?
+        put_one(e, "4", r#""g":null,"v":null"#)?
+        put_one(e, "5", r#""v":[1,2],"t":[1,1,"x",null]"#)?
+        put_one(e, "6", r#""g":{"deep":1},"v":true"#)?
+        put_one(e, "7", r#""g":7.0,"v":1e999"#)?
+        assert all_pages(e, "\"group_by\":[\"g\"],$all", 1)? == [
+            r#"{"group":{},"values":{"docs":2,"n":1,"sum":0,"avg":null,"min":true,"max":true}}"#
+            r#"{"group":{"g":null},"values":{"docs":1,"n":1,"sum":0,"avg":null,"min":null,"max":null}}"#
+            r#"{"group":{"g":7},"values":{"docs":1,"n":0,"sum":0,"avg":null,"min":null,"max":null}}"#
+            r#"{"group":{"g":"a"},"values":{"docs":3,"n":3,"sum":4.5,"avg":2.25,"min":2,"max":"text"}}"#
+        ]
+        assert all_pages(e, r#""aggregate":[{"name":"n","op":"count","path":"t[]"},{"name":"s","op":"sum","path":"t[]"}],"#, 1)? == [r#"{"group":{},"values":{"n":4,"s":2}}"#]
+        assert all_pages(e, r#""group_by":["g.deep"],"filter":[{"path":"g.deep","op":"=","value":1}],"#, 1)? == [r#"{"group":{"g.deep":1},"values":{}}"#]
+    }
+}
+
+test "long texts are separate groups on every page, even if they only differ at the end" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
+        let e = Engine.open("/db", EngineOptions { partitions: .Some(2), durability: .Async })?
+        defer Engine.close(move e)
+        e.create_collection(CollectionInfo { name: "c", partition_key: "pk" })?
+        let long = std.text.repeat("x", 100_000)
+        for i in 0..12 { put_one(e, "$i", "\"g\":\"$long${i % 6}\"")? }
+        for order in ["", r#""order_by":{"path":"n"},"#, r#""order_by":{"path":"m","direction":"desc"},"#] {
+            let got = all_pages(e, "\"group_by\":[\"g\"],\"aggregate\":[{\"name\":\"n\",\"op\":\"count\"},{\"name\":\"m\",\"op\":\"max\",\"path\":\"g\"}],$order", 1)?
+            got.sort()
+            assert got == ["{\"group\":{\"g\":\"$long$i\"},\"values\":{\"n\":2,\"m\":\"$long$i\"}}" for i in 0..6]
+        }
+        let c = e.collection("c")?
+        let page = e.query(c, Query.parse(parse_json(r#"{"group_by":["g"],"limit":1}"#)?, c)?)?
+        assert (page.continuation ?? "").len() < 10_000
+    }
+}
+
+test "an empty copy is not mistaken for the end of the data" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
+        let cluster = Cluster { servers: [PeerAddress { host: "a", port: 1 }], me: 0 }
+        let e = Engine.open("/db", EngineOptions { partitions: .Some(2), durability: .Async, cluster })?
+        defer Engine.close(move e)
+        let c = Collection.new(1, CollectionInfo { name: "c", partition_key: "pk" })?
+        // Partition 5 does not exist yet, so this server only has an empty folder for it.
+        for one in [(1u64, true), (5, false)] {
+            e.lanes[one.0].set_active(true)
+            let ask = Ask.Page { collection: c.clone(), source: r#"{"group_by":["g"]}"#, from: [], room: 1000, range: e.lanes[one.0].part.with { mut p => p.range() } }
+            assert (try e.read(one.0, ask, .AtLeast(0))) is .Ok(_) == one.1
+        }
+    }
+}

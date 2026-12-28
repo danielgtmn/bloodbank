@@ -15,6 +15,7 @@ SIM = ["src/raft", "-k", "simulation"]
 SPLIT = ["src/split_tests.blood"]
 BACKUP = ["src/export_tests.blood"]
 RULES = ["src/raft/raft_tests.blood"]
+GROUPS = ["src/aggregate_tests.blood", "src/query_tests.blood"]
 # name, file, old, new, tests
 MUTANTS = [
     ("raft: majority too small", RAFT, "count_bits(c.voters) / 2 + 1", "count_bits(c.voters) / 2", SIM),
@@ -48,6 +49,17 @@ MUTANTS = [
     ("query: duplicate matches from arrays", "query.blood", "if in_range && std.bytes.cmp(other, key) is .Less { return false }", "", []),
     ("query: cut-off length of texts", "query.blood", "t.len() < INDEX_TEXT_BYTES", "t.len() <= INDEX_TEXT_BYTES", []),
     ("query: bounds in arrays combined", "query.blood", "if !f.path.has_items() {", "if true {", []),
+    ("groups: sums lose what does not fit", "aggregate.blood", "            parts[kept] = rest\n            kept += 1\n", "", GROUPS),
+    ("groups: exact halves rounded wrongly", "aggregate.blood", "if twice == next - sum { sum = next }", "", GROUPS),
+    ("groups: merging forgets the other sum", "aggregate.blood", "    for part in other.parts { add_exactly(mut t.parts, part) }\n", "", GROUPS),
+    ("groups: null counts as the smallest value", "aggregate.blood", ".Min | .Max => if value != .Null {", ".Min | .Max => if true {", GROUPS),
+    ("groups: average over everything", "aggregate.blood", ".Sum | .Avg => if value is .Num(x) {\n            t.count", ".Sum | .Avg => if value is .Num(x) {\n            t.count = t.count.wrapping_add(1)\n            t.count", GROUPS),
+    ("groups: no group over nothing", "aggregate.blood", "if q.by.is_empty() { let _ = g.place(b\"\", q.aggregates.len()) }", "", GROUPS),
+    ("groups: long texts are lumped together", "aggregate.blood", "        k.push_bytes(std.crypto.sha256(g.key))\n", "", GROUPS),
+    ("groups: last group of a page repeated", "aggregate.blood", "if !(q.cmp(last, rank) is .Less) { continue }", "if q.cmp(last, rank) is .Greater { continue }", GROUPS),
+    ("groups: continuation fits other groups", "query.blood", "\"filter\", \"group_by\", \"aggregate\", \"order_by\"] {", "\"filter\", \"order_by\"] {", GROUPS),
+    ("groups: partition stops after the first piece", "engine.blood", "if !done { all.next = .Some(at) }", "", GROUPS),
+    ("groups: empty copy passes for no data", "engine.blood", "            if p.applied().index < applied { fail moved() }\n", "", GROUPS),
     ("split: leftovers stay visible", "partition.blood", "match read_text_key(doc_tail, 0) { .Some(pk) => own.contains(pk_hash(pk)), .None => false }", "true", SPLIT),
     ("split: outdated map goes unnoticed", "partition.blood", "    if !p.range.covers(expected) { fail moved() }\n    let own", "    let own", SPLIT),
     ("split: leftovers count while expiring", "partition.blood", "if is_own(own, key[13..]) { keys.push(key.to_vec()) }", "keys.push(key.to_vec())", SPLIT),

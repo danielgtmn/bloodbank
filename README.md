@@ -8,7 +8,7 @@ A distributed document database written in [Blood](https://github.com/anomalyco/
 
 - **JSON documents** with a mandatory partition key and atomic batches within one key
 - **Automatic index** on every field, including nested ones and array elements
-- **Queries** with filters, sorting and paging
+- **Queries** with filters, sorting, paging and aggregates
 - **Three replicas per partition** with Raft: automatic failover, and no confirmed write is lost when a server fails
 - **Consistency per request**: strong, session or eventual
 - **Clusters that grow and shrink while running**: add and remove servers, split and move partitions
@@ -177,7 +177,7 @@ docker run --rm --network container:bloodbank --user "$(id -u)" -v "$PWD:/backup
 | `PUT /collections/{c}/docs/{id}` | Create or replace |
 | `DELETE /collections/{c}/docs/{id}?pk=…` | Delete |
 | `POST /collections/{c}/batch` | Several changes within one partition key, all or nothing |
-| `POST /collections/{c}/query` | Filter, sort, page |
+| `POST /collections/{c}/query` | Filter, sort, page, group |
 | `POST /collections/{c}/changes` | Documents changed since a position |
 | `GET /health`, `GET /status` | Health check, cluster state |
 | `POST /cluster/servers`, `DELETE /cluster/servers/{id}` | Add a server (`{host, port, read_only?}`), remove one |
@@ -207,6 +207,42 @@ Errors look like `{"error":{"code":"document_exists","message":"…"}}`. The cod
 - Send `continuation` from the response along to get the next page, until it is `null`.
 - `stats` in the response shows which index was used and how many documents were read.
 - Queries with a partition key ask one partition, the others ask all of them.
+
+### Aggregates
+
+The best customers by revenue:
+
+```json
+{
+  "filter": [{"path": "total", "op": ">", "value": 0}],
+  "group_by": ["customer", "address.city"],
+  "aggregate": [
+    {"name": "orders", "op": "count"},
+    {"name": "revenue", "op": "sum", "path": "total"}
+  ],
+  "order_by": {"path": "revenue", "direction": "desc"},
+  "limit": 10
+}
+```
+
+The response has `groups` instead of `documents`:
+
+```json
+{
+  "groups": [{"group": {"customer": "ada", "address.city": "London"}, "values": {"orders": 3, "revenue": 42}}],
+  "continuation": null,
+  "stats": {"index": "total", "keys_read": 3, "documents_read": 3}
+}
+```
+
+- `op` is `count`, `sum`, `avg`, `min` or `max`. `count` without a `path` counts documents, with one it counts values,
+  including `null`. `items[].price` covers all elements of an array.
+- `sum` and `avg` only use numbers. `min` and `max` ignore `null` and compare like `order_by` does. If there is nothing to
+  compute, `count` and `sum` are 0, the others `null`.
+- `aggregate` without `group_by` returns exactly one group, `group_by` without `aggregate` the different values.
+- A field that is missing in a document, or is an object or an array, is left out of `group`; `null` stays `null`.
+- Groups are sorted by their fields unless `order_by` names an aggregate or a path from `group_by`.
+- Up to 8 paths and 16 aggregates. All groups together must fit into 64 MiB, otherwise the query fails with a 400.
 
 ### Batches
 
@@ -293,6 +329,7 @@ this one is an experiment. If you need a database for real data, take one of the
 | Interface | HTTP and JSON, no client libraries | SDKs, HTTP, SQL-like queries | Drivers for many languages, own query language |
 | Partition key | Required | [Required](https://learn.microsoft.com/en-us/azure/cosmos-db/partitioning-overview) | Only for sharded collections |
 | Index on all fields | Automatic | [Automatic](https://learn.microsoft.com/en-us/azure/cosmos-db/index-policy) | On request, as a [wildcard index](https://www.mongodb.com/docs/manual/core/indexes/index-types/index-wildcard/) |
+| Sums and groups | count, sum, avg, min, max with `group_by` | [Aggregates and `GROUP BY`](https://learn.microsoft.com/en-us/cosmos-db/query/group-by) | Aggregation pipeline, far more capable |
 | Joins across documents | No | No, only within a document | Yes (`$lookup`) |
 | Transactions | Within a partition key, up to 1,000 changes | [Within a partition key](https://learn.microsoft.com/en-us/azure/cosmos-db/transactional-batch), up to [100 operations](https://learn.microsoft.com/en-us/azure/cosmos-db/concepts-limits) per batch | [Across documents and shards](https://www.mongodb.com/docs/manual/core/transactions/) |
 | Largest document | 1 MiB | [2 MB](https://learn.microsoft.com/en-us/azure/cosmos-db/concepts-limits) | [16 MiB](https://www.mongodb.com/docs/manual/reference/limits/) |
@@ -318,7 +355,7 @@ That is what most of the work went into:
   It also grows a cluster from one server to five, splits and moves partitions and removes the first server, all under
   load.
 - Random queries are compared with a full scan.
-- **48 bugs are planted on purpose** to prove that the tests notice them.
+- **59 bugs are planted on purpose** to prove that the tests notice them.
 
 None of this covers power loss, failing disks or months of operation. [Details](docs/architecture.md#tests).
 

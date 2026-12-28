@@ -378,7 +378,7 @@ def growing_and_shrinking():
             raise SystemExit("ERROR: filling")
     done, lock, problems = threading.Event(), threading.Lock(), []
     alive, acked, tried = [0], {}, {}
-    counts = {"written": 0, "read": 0, "scans": 0, "feeds": 0, "unknown": 0, "refused": 0, "unclear splits": 0}
+    counts = {"written": 0, "read": 0, "scans": 0, "aggregates": 0, "feeds": 0, "unknown": 0, "refused": 0, "unclear splits": 0}
     feed = {}
 
     def attempt(*args, **kw):
@@ -445,6 +445,36 @@ def growing_and_shrinking():
                 problems.append(f"scan with order {order} returns {len(found)} documents, {len(set(found))} different ones")
             counts["scans"] += 1
 
+    def counter():
+        """Groups over the same documents. No partition may be missing or count twice, whatever happens to it."""
+        members = {}
+        for n in range(total):
+            members.setdefault(f"k{n % 97}", []).append(n)
+        groups = [{"group": {"pk": pk}, "values": {"docs": len(ns), "sum": sum(ns), "min": min(ns), "max": max(ns)}} for pk, ns in members.items()]
+        groups.sort(key=lambda g: (g["values"]["sum"], g["group"]["pk"]), reverse=True)
+        everyone = [{"group": {}, "values": {"docs": total, "sum": sum(range(total)), "min": 0, "max": total - 1}}]
+        ask = {"aggregate": [{"name": "docs", "op": "count"}] + [{"name": op, "op": op, "path": "n"} for op in ("sum", "min", "max")]}
+        by_pk = {**ask, "group_by": ["pk"], "order_by": {"path": "sum", "direction": "desc"}, "limit": 40}
+        while not done.is_set() and not problems:
+            for query, expected in ((ask, everyone), (by_pk, groups)):
+                found, token = [], None
+                while True:
+                    status, data, _ = attempt("POST", "/collections/fixed/query", {**query, "continuation": token})
+                    if status in (503, 504):
+                        if done.is_set():
+                            return
+                        continue
+                    if status != 200:
+                        problems.append(f"aggregate returns {status} {data}")
+                        return
+                    found += data["groups"]
+                    token = data["continuation"]
+                    if token is None:
+                        break
+                if found != expected:
+                    problems.append(f"wrong aggregates: {[g for g in found if g not in expected][:3]}, {len(found)} instead of {len(expected)} groups")
+                counts["aggregates"] += 1
+
     def follower():
         token = None
         while not problems:
@@ -463,7 +493,7 @@ def growing_and_shrinking():
                 problems.append(f"changes return {status} {data}")
 
     threads = [threading.Thread(target=writer, args=(w,)) for w in range(8)] + [threading.Thread(target=reader) for _ in range(5)]
-    threads += [threading.Thread(target=scanner, args=(o,)) for o in (False, True)] + [threading.Thread(target=follower)]
+    threads += [threading.Thread(target=scanner, args=(o,)) for o in (False, True)] + [threading.Thread(target=follower), threading.Thread(target=counter)]
     for t in threads:
         t.start()
 
@@ -543,6 +573,8 @@ def growing_and_shrinking():
             t.join()
     if problems:
         raise SystemExit(f"ERROR: {problems[:3]}")
+    if counts["aggregates"] < 20:
+        raise SystemExit(f"ERROR: too few aggregates: {counts}")
     final = everything(c, 1, "strong")
     for key, n in acked.items():
         if not n <= final[key]["n"] <= tried[key]:

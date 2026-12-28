@@ -9,7 +9,7 @@ pub const FRAME_HEAD_BYTES: u64 = 8
 pub enum Ask {
     Doc { collection: u32, pk: str, id: str }
     /// `source` is the query as JSON, `from` the key to read from. `range` are the hashes the asking
-    /// server expects here; after a split it may be behind.
+    /// server expects here; after a split it may be behind. `room` counts hits, or bytes for groups.
     Page { collection: Collection, source: str, from: Vec<u8>, room: u64, range: Range }
     Changes { collection: u32, after: u64, room: u64, range: Range }
     /// All collections, only in the partition that manages them.
@@ -245,6 +245,8 @@ priv fn put_reply(mut b: std.bytes.Bytes, a: Reply) {
             match page.next { .Some(k) => { b.push_byte(1); put_bytes(mut b, k) }, .None => b.push_byte(0) }
             b.push_u32_be(page.hits.len().to_u32())
             for h in page.hits { put_bytes(mut b, h.text); put_bytes(mut b, h.sort_key) }
+            b.push_u32_be(page.groups.len().to_u32())
+            for g in page.groups { put_group(mut b, g) }
         }
         .Catalog(all) => {
             b.push_byte(6)
@@ -298,6 +300,7 @@ priv fn read_reply(mut r: Reader) -> Reply fails { std.Malformed } {
                 let text = r.text()?
                 page.hits.push(Hit { text, sort_key: r.bytes()? })
             }
+            for _ in 0..r.count(1_000_000)? { page.groups.push(read_group(mut r)?) }
             .Page { page, counter }
         }
         6 => {

@@ -94,6 +94,23 @@ pub fn push_scalar_key(mut k: std.bytes.Bytes, s: Scalar, max_text: u64) {
     }
 }
 
+/// The value that [[push_scalar_key]] has written at `at`, and the position after it.
+pub fn read_scalar_key(k: [u8], at: u64) -> Option<(Scalar, u64)> {
+    let .Some(end) = skip_scalar_key(k, at) else { return .None }
+    match k[at] {
+        KIND_NULL => .Some((.Null, end))
+        KIND_FALSE => .Some((.Bool(false), end))
+        KIND_TRUE => .Some((.Bool(true), end))
+        KIND_NUMBER => {
+            let bits = u64_of(k[at + 1..])
+            let sign: u64 = 0x8000_0000_0000_0000
+            .Some((.Num(std.f64.from_bits(if bits & sign != 0 { bits ^ sign } else { ~bits })), end))
+        }
+        KIND_TEXT => if read_text_key(k, at + 1) is .Some(t) { .Some((.Text(t.clone()), end)) } else { .None }
+        _ => .None
+    }
+}
+
 priv fn skip_scalar_key(k: [u8], at: u64) -> Option<u64> {
     if at >= k.len() { return .None }
     match k[at] {
