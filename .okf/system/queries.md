@@ -24,7 +24,9 @@ scans the documents.[^architecture]
 
 # Rules
 
-- The index only yields candidates. Every filter is checked again on the document.
+- The index only yields candidates. Filters are checked again on the document, unless the range expresses all of them
+  exactly. `Query.is_exact_on` decides that.[^query]
+- In a cluster, a server gets one message for all partitions it leads.
 - The key range of a plan may contain too much, but never too little.[^query]
 - `index_entries` and `resolve` must see the same values. Otherwise the index finds something else than a scan.
 - A continuation refers to hashes, not to partitions, so it survives a split between two pages.

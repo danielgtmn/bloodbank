@@ -26,6 +26,7 @@ How Bloodbank works, why it is built this way, and what it does not do. For usag
 | `src/topology.blood` | The cluster map: servers, ranges, where partitions should live |
 | `src/ledger.blood`, `src/journal.blood` | The log file of a server, and the log of one partition in it |
 | `src/group.blood` | Drives a Raft group, splits, moves and transfers data |
+| `src/confirm.blood`, `src/raft/lead.blood` | Strong reads in a single round trip |
 | `src/peers.blood`, `src/messages.blood`, `src/wire.blood` | Connections and messages between servers |
 | `src/export.blood`, `src/backup.blood` | Backups: the server side, and the program that writes and reads the file |
 | `src/api.blood`, `src/main.blood` | HTTP and program start |
@@ -74,8 +75,10 @@ collections and, in a cluster, the cluster map.
 
 - All scalar fields are indexed: nested ones as `a.b`, array elements as `tags[]`. Paths can be excluded per
   collection, including whole subtrees.
-- The index only yields candidates; every filter is checked again on the document. Texts are cut to 256 bytes in the
-  index.
+- The index only yields candidates; the filters are checked again on the document. This is skipped only if the range in
+  the index expresses all filters exactly (`Query.is_exact_on`): all of them on the same field, not inside an array, and no
+  text as long as the 256 bytes the index keeps. Expiry and leftovers of a split are always checked.
+- In a cluster, a query that uses an index or sorts asks each server once for all partitions it leads.
 - `=` with a partition key reads an exact range. Ranges such as `<` with a partition key also read index keys of other
   partition keys, but not their documents. `!=` and `contains` use no index.
 - If a range matches several elements of an array, only the smallest matching index key counts. A document therefore
@@ -158,11 +161,23 @@ then.
 | `session` | this server, once it has reached the `Session-Token` | your own writes, never backwards |
 | `eventual` | this server at once | some earlier state |
 
-Strong reads do not rely on clocks. Many reads share one round of confirmation.
+Strong reads do not rely on clocks, and usually take a single round trip (`src/confirm.blood`):
+
+- The server that forwards a read sends along which term of the partition it is in. If it has a vote, that and the leader
+  are a majority of three, so the leader answers at once.
+- A leader that is asked directly gets the same statement from the others, with one message for all partitions a query
+  needs.
+
+This is enough because of an order: **a server shows a new term before it sends a vote in it.** So whoever is still in the
+old term after the read began has not helped to elect a newer leader before that, and such a leader cannot have confirmed
+anything the read would miss. The leader itself only answers this way once it has applied an entry from its own term. In
+all other cases, such as a change of leader or four voters during a move, the read goes through the
+thread of the Raft group, which asks a majority itself. The rule is in `src/raft/lead.blood`, and the model checker tests it together with Raft.
 
 ## Connections between servers
 
-Every server dials every other one and only sends on its own connections. Each message has a length and a checksum. The
+Every server dials every other one and only sends on its own connections. Whoever has a message sends it right away; a thread per connection only steps in when the network takes no
+more. Each message has a length and a checksum. The
 first one carries the shared key and the list the cluster was started with; it identifies the cluster, and a server with a
 different list is refused. Whatever cannot be delivered is dropped, Raft and the timeouts deal with it. Traffic is **not
 encrypted**, so the servers belong in a trusted network.
