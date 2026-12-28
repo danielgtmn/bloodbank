@@ -24,11 +24,11 @@ priv fn samples() -> Vec<Frame> fails { Fault } {
     out.push(raft_frame(.Append { prev_index: 1, prev_term: 2, entries: [raft.Entry { term: 4, data: write.encode() }, raft.Entry { term: 5, data: [], config: .Some(raft.Config { voters: 7, learners: 8 }) }], commit: 3, read: 4, stay: 5 }))
     out.push(raft_frame(.AppendReply { ok: false, index: 1, prev: 2, read: 3, stay: 4 }))
     out.push(.Request { ticket: t, request: .Run { partition: 4, command: write.encode() } })
-    out.push(.Request { ticket: t, request: .Read { partition: 4, ask: .Doc { collection: 1, pk: "p", id: "i" } } })
-    out.push(.Request { ticket: t, request: .Read { partition: 4, ask: .Page { collection: c.clone(), source: "{}", from: [1, 2], room: 9, range: Range { first: 1, last: 2 } } } })
-    out.push(.Request { ticket: t, request: .Read { partition: 4, ask: .Changes { collection: 1, after: 2, room: 3, range: Range {} } } })
-    out.push(.Request { ticket: t, request: .Read { partition: 4, ask: .Catalog } })
-    out.push(.Request { ticket: t, request: .Read { partition: 4, ask: .Map } })
+    out.push(.Request { ticket: t, request: .Read { partition: 4, ask: .Doc { collection: 1, pk: "p", id: "i" }, vouch: 3 } })
+    out.push(.Request { ticket: t, request: .Read { partition: 4, ask: .Page { collection: c.clone(), source: "{}", from: [1, 2], room: 9, range: Range { first: 1, last: 2 } }, vouch: 3 } })
+    out.push(.Request { ticket: t, request: .Read { partition: 4, ask: .Changes { collection: 1, after: 2, room: 3, range: Range {} }, vouch: 3 } })
+    out.push(.Request { ticket: t, request: .Read { partition: 4, ask: .Catalog, vouch: 3 } })
+    out.push(.Request { ticket: t, request: .Read { partition: 4, ask: .Map, vouch: 3 } })
     out.push(.Request { ticket: t, request: .Chunk { partition: 4, transfer: 5, seq: 6, entries: [([1], [2, 3])] } })
     out.push(.Request { ticket: t, request: .Finish { partition: 4, transfer: 5, chunks: 6, mark: Mark { index: 7, term: 8 }, config: raft.Config { voters: 3, learners: 4 } } })
     out.push(.Reply { ticket: t, reply: .Outcome(.Written([Written { id: "a", etag: 1, created: true }])) })
@@ -41,11 +41,12 @@ priv fn samples() -> Vec<Frame> fails { Fault } {
     let tallies: Vec<Tally> = [Tally { count: 3, parts: [0.5, -7.0], huge: true }, Tally { best: [80, 0, 1] }]
     out.push(.Reply { ticket: t, reply: .Page { page: Step.Page { groups: [Group { key: [0, 16], tallies }, Group { key: [], tallies: [] }], next: .Some([9]) }, counter: 3 } })
     out.push(.Reply { ticket: t, reply: .Catalog(["x", "y"]) })
-    out.push(.Request { ticket: t, request: .Read { partition: 4, ask: .Pin { first: 5, known: 6 } } })
+    out.push(.Request { ticket: t, request: .Read { partition: 4, ask: .Pin { first: 5, known: 6 }, vouch: 3 } })
     out.push(.Request { ticket: t, request: .Export { export: 5, from: [1, 2] } })
     out.push(.Request { ticket: t, request: .Run { partition: 4, command: Command.Restore([Write { collection: c.clone(), pk: "p", now: 1, changes: [Change { action: .Upsert, id: "ä", doc: .Some(prepare(parse_json(r#"{"id":"ä","pk":"p"}"#)?, c, .None)?) }] }]).encode() } })
     out.push(.Reply { ticket: t, reply: .Pinned { server: 1, export: 2, range: Range { first: 3, last: 4 } } })
     out.push(.Reply { ticket: t, reply: .Entries { entries: [([1], [2, 3])], next: .Some([4]) } })
+    out.push(.Confirm { ticket: t, leads: [(4, 9), (5, 2)] })
     out
 }
 

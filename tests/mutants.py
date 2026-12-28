@@ -42,6 +42,8 @@ MUTANTS = [
     ("raft: more committed than checked", RAFT, "std.num.min(commit, end)", "std.num.min(commit, r.last_index())", RULES),
     ("raft: read without a majority", RAFT, "for read in r.reads { if read.id <= seen {", "for read in r.reads { if true {", SIM),
     ("raft: read before the first own entry", RAFT, "    if r.role != .Leader || r.term_at(r.commit) != r.term { return .None }", "    if r.role != .Leader { return .None }", SIM),
+    ("raft: agreement of a minority is enough", "raft/lead.blood", "Config { voters: l.voters }.quorum()", "Config { voters: l.voters }.quorum() - 1", SIM),
+    ("raft: answers before the first own entry", "raft/lead.blood", " && r.term_at(r.commit) == r.term", "", SIM),
     ("raft: transfer replaces newer data", RAFT, "if index <= r.commit { return false }", "", RULES),
     ("raft: transfer keeps a contradicting log", RAFT, "if index <= r.last_index() && r.term_at(index) == term {", "if index <= r.last_index() {", RULES),
     ("raft: wrong position after compaction", RAFT, "if i >= drop { kept.push(e) }", "if i > drop { kept.push(e) }", SIM),

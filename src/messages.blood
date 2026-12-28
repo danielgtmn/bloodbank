@@ -23,7 +23,8 @@ pub enum Ask {
 /// A request to another server. It handles it itself or refuses, but never forwards it.
 pub enum Request {
     Run { partition: u64, command: Vec<u8> }
-    Read { partition: u64, ask: Ask }
+    /// `vouch` is the term the asking server is in, see [[Engine.vouch]].
+    Read { partition: u64, ask: Ask, vouch: u64 }
     /// A piece of data for a server that has fallen too far behind.
     Chunk { partition: u64, transfer: u64, seq: u64, entries: Vec<(Vec<u8>, Vec<u8>)> }
     Finish { partition: u64, transfer: u64, chunks: u64, mark: Mark, config: raft.Config }
@@ -39,6 +40,8 @@ pub enum Frame {
     Raft { partition: u64, message: raft.Message }
     Request { ticket: Ticket, request: Request }
     Reply { ticket: Ticket, reply: Reply }
+    /// Asks whether the sender still leads these partitions in these terms, see [[Engine.confirm]].
+    Confirm { ticket: Ticket, leads: Vec<(u64, u64)> }
 }
 
 priv fn malformed() -> std.Malformed { std.Malformed { at: 0 } }
@@ -170,7 +173,7 @@ priv fn read_pairs(mut r: Reader) -> Vec<(Vec<u8>, Vec<u8>)> fails { std.Malform
 priv fn put_request(mut b: std.bytes.Bytes, q: Request) {
     match q {
         .Run { partition, command } => { b.push_byte(0); b.push_u64_be(partition); put_bytes(mut b, command) }
-        .Read { partition, ask } => { b.push_byte(1); b.push_u64_be(partition); put_ask(mut b, ask) }
+        .Read { partition, ask, vouch } => { b.push_byte(1); b.push_u64_be(partition); put_ask(mut b, ask); b.push_u64_be(vouch) }
         .Chunk { partition, transfer, seq, entries } => {
             b.push_byte(2)
             for n in [partition, transfer, seq] { b.push_u64_be(n) }
@@ -190,7 +193,7 @@ priv fn read_request(mut r: Reader) -> Request fails { std.Malformed } {
     let partition = r.u64()?
     match kind {
         0 => .Run { partition, command: r.bytes()? }
-        1 => .Read { partition, ask: read_ask(mut r)? }
+        1 => .Read { partition, ask: read_ask(mut r)?, vouch: r.u64()? }
         2 => {
             let transfer = r.u64()?
             let seq = r.u64()?
@@ -332,6 +335,12 @@ pub fn Frame.encode(f: Frame) -> Vec<u8> {
         .Raft { partition, message } => { b.push_byte(2); b.push_u64_be(partition); put_raft(mut b, message) }
         .Request { ticket, request } => { b.push_byte(3); b.push_u64_be(ticket.slot); b.push_u64_be(ticket.stamp); put_request(mut b, request) }
         .Reply { ticket, reply } => { b.push_byte(4); b.push_u64_be(ticket.slot); b.push_u64_be(ticket.stamp); put_reply(mut b, reply) }
+        .Confirm { ticket, leads } => {
+            b.push_byte(5)
+            for n in [ticket.slot, ticket.stamp] { b.push_u64_be(n) }
+            b.push_u32_be(leads.len().to_u32())
+            for l in leads { b.push_u64_be(l.0); b.push_u64_be(l.1) }
+        }
     }
     let out = std.bytes.Bytes.with_capacity(FRAME_HEAD_BYTES + b.len())
     out.push_u32_be(b.len().to_u32())
@@ -350,6 +359,11 @@ pub fn Frame.decode(raw: [u8]) -> Frame fails { std.Malformed } {
         2 => .Raft { partition: r.u64()?, message: read_raft(mut r)? }
         3 => .Request { ticket: Ticket { slot: r.u64()?, stamp: r.u64()? }, request: read_request(mut r)? }
         4 => .Reply { ticket: Ticket { slot: r.u64()?, stamp: r.u64()? }, reply: read_reply(mut r)? }
+        5 => {
+            let ticket = Ticket { slot: r.u64()?, stamp: r.u64()? }
+            let n = r.count(MAX_CLUSTER_PARTITIONS + 1)?
+            .Confirm { ticket, leads: [(r.u64()?, r.u64()?) for _ in 0..n] }
+        }
         _ => fail malformed()
     }
     r.end()?

@@ -92,6 +92,7 @@ pub fn Engine.run_group(e: Engine, partition: u64) needs { std.sys.Fs, std.sys.N
     let _ = e.lanes[partition].events.drain(mut left)
     for ev in left { if ev is .Propose { ticket, .. } | .Barrier { ticket } { e.waiters.answer(ticket, .NotLeader(.None)) } }
     e.lanes[partition].set_leader(.None)
+    e.lanes[partition].set_lead(.None)
     e.lanes[partition].set_active(false)
 }
 
@@ -128,6 +129,9 @@ priv fn Engine.drive(e: Engine, partition: u64) needs { std.sys.Fs, std.sys.Net,
                 }
             }
         }
+        // Before anything is sent, above all a vote: others rely on this server not having voted in a later
+        // term than the one it shows, see confirm.blood.
+        e.lanes[partition].set_term(r.term)
         // The order matters: store first, then send. The only exception are new entries of a leader. The
         // followers may store them while this server does; a reply is not looked at before the next
         // turn, so the own copy never counts before it is durable.
@@ -138,7 +142,6 @@ priv fn Engine.drive(e: Engine, partition: u64) needs { std.sys.Fs, std.sys.Net,
         journal.save(e.ledger, mut r, journal.state())?
         for m in later { e.peers.send(m.to, .Raft { partition, message: m.clone() }) }
         e.lanes[partition].set_leader(r.leader)
-        e.lanes[partition].set_term(r.term)
         e.apply(mut d, r)?
         e.release_readers(mut d, mut r)
         e.ship_and_compact(mut d, mut r, mut journal)?
@@ -236,6 +239,7 @@ priv fn Engine.apply(e: Engine, mut d: Desk, r: raft.Raft) needs { std.sys.Fs, s
 /// Lets reads proceed whose state is confirmed and applied.
 priv fn Engine.release_readers(e: Engine, mut d: Desk, mut r: raft.Raft) {
     let applied = e.lanes[d.partition].part.with { mut p => p.applied().index }
+    e.lanes[d.partition].set_lead(if applied >= r.commit { r.lead() } else { .None })
     for ready in std.mem.take(mut r.ready_reads) {
         for a in mut d.asked { if a.at == ready.id { d.confirmed.push(Readers { at: ready.index, tickets: std.mem.take(mut a.tickets) }) } }
     }
@@ -554,6 +558,7 @@ pub fn Engine.on_frame(e: Engine, from: u64, f: Frame) needs { std.sys.Net } {
             e.peers.send(from, .Reply { ticket, reply: .Failed(busy()) })
         }
         .Reply { ticket, reply } => e.waiters.answer(ticket, reply.clone())
+        .Confirm { ticket, leads } => e.peers.send(from, .Reply { ticket, reply: e.agree(leads) })
         .Hello { .. } | .Ping => {}
     }
 }
@@ -562,7 +567,7 @@ pub fn Engine.on_frame(e: Engine, from: u64, f: Frame) needs { std.sys.Net } {
 pub fn Engine.run_inbound(e: Engine) needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
     while !std.tasks.scope_cancelled() {
         if e.inbound.recv_timeout(200_000_000) is .Ok(job) {
-            let reply = e.serve(job.request)
+            let reply = e.serve(job.request, job.from)
             e.peers.send(job.from, .Reply { ticket: job.ticket, reply })
         }
     }

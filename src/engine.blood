@@ -67,6 +67,8 @@ pub struct Lane {
     leader: std.sync.Atomic<u64>
     /// Counts elections. A number that keeps growing points to an overloaded server or network.
     term: std.sync.Atomic<u64>
+    /// Set while this server may answer strong reads, see confirm.blood.
+    lead: std.sync.Mutex<Option<raft.Lead>>
     /// Whether a thread is driving the group, and whether one should.
     active: std.sync.Atomic<bool>
     wanted: std.sync.Atomic<bool>
@@ -174,10 +176,11 @@ priv fn current_state(dir: str, partition: u64, ledger: Ledger) -> u64 needs { s
 
 priv fn close_lanes(move lanes: Vec<Lane>) needs { std.sys.Fs } {
     Vec.drain_with<Lane>(move lanes) { move lane =>
-        let Lane { part, queue, solo, events, leader: _, term: _, active: _, wanted: _, trim, incoming, misses: _ } = move lane
+        let Lane { part, queue, solo, events, leader: _, term: _, lead, active: _, wanted: _, trim, incoming, misses: _ } = move lane
         let _ = std.sync.Mutex.into_inner<Option<Vec<u8>>>(move trim)
         let _ = std.sync.Mutex.into_inner<Queue>(move queue)
         let _ = std.sync.Mutex.into_inner<Solo>(move solo)
+        let _ = std.sync.Mutex.into_inner<Option<raft.Lead>>(move lead)
         std.sync.Channel.release<Event>(move events)
         Incoming.close(std.sync.Mutex.into_inner<Incoming>(move incoming))
         Part.close(std.sync.Mutex.into_inner<Part>(move part))
@@ -228,6 +231,7 @@ pub fn Engine.open(dir: str, options: EngineOptions = EngineOptions {}) -> Engin
             events: std.sync.Channel.new<Event>(8192)
             leader: std.sync.Atomic.new<u64>(NO_LEADER)
             term: std.sync.Atomic.new<u64>(0)
+            lead: std.sync.Mutex.new<Option<raft.Lead>>(.None)
             active: std.sync.Atomic.new<bool>(false)
             wanted: std.sync.Atomic.new<bool>(has_log)
             trim: std.sync.Mutex.new<Option<Vec<u8>>>(.None)
@@ -492,8 +496,9 @@ pub fn Lane.set_active(lane: Lane, on: bool) { lane.active.store(on, .Release) }
 /// Asks for a thread to drive the group.
 pub fn Lane.want(lane: Lane) { lane.wanted.store(true, .Release) }
 pub fn Lane.take_wanted(lane: Lane) -> bool { lane.wanted.swap(false, .AcqRel) }
-priv fn Lane.term_now(lane: Lane) -> u64 { lane.term.load(.Relaxed) }
-pub fn Lane.set_term(lane: Lane, term: u64) { lane.term.store(term, .Relaxed) }
+pub fn Lane.term_now(lane: Lane) -> u64 { lane.term.load(.SeqCst) }
+pub fn Lane.set_term(lane: Lane, term: u64) { lane.term.store(term, .SeqCst) }
+pub fn Lane.set_lead(lane: Lane, lead: Option<raft.Lead>) { lane.lead.with { mut l => l = lead } }
 
 /// Trying to read from memory in vain is not free. Where most data is on disk, only try now and then.
 priv fn Lane.worth_trying(lane: Lane) -> bool {
@@ -524,7 +529,7 @@ priv fn Engine.route(e: Engine, partition: u64, q: Request) -> Reply needs { std
             turn += 1
             others[turn % others.len()]
         }
-        let reply: Option<Reply> = if to == e.cluster.me { .Some(e.serve(q)) } else if !e.peers.is_reachable(to) { .Some(.NotLeader(.None)) } else {
+        let reply: Option<Reply> = if to == e.cluster.me { .Some(e.serve(q, to)) } else if !e.peers.is_reachable(to) { .Some(.NotLeader(.None)) } else {
             // Once a new leader appears, the old one will not answer any more. What counts is a change
             // since the start: `to` may come from a server that knows more than this one.
             e.call(to, q, { => { let now = e.lanes[partition].leader_now(); now != known && now != NO_LEADER && now != to } })?
@@ -553,15 +558,16 @@ pub fn Engine.call(e: Engine, to: u64, q: Request, give_up: () -> bool) -> Optio
     e.waiters.wait(ticket, REPLY_MS, give_up)
 }
 
-/// Handles a request here without forwarding it.
-pub fn Engine.serve(e: Engine, q: Request) -> Reply needs { std.sys.Fs, std.sys.Clock } {
+/// Handles a request from server `sender` here without forwarding it.
+pub fn Engine.serve(e: Engine, q: Request, sender: u64) -> Reply needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
     match q {
         .Run { partition, command } => {
             if partition >= e.lanes.len_linear() || !e.hosts(partition) { return .NotLeader(.None) }
             e.submit(partition, { ticket => .Propose { command: command.clone(), ticket } }) ?? .Failed(unknown_outcome())
         }
-        .Read { partition, ask } => {
+        .Read { partition, ask, vouch } => {
             if partition >= e.lanes.len_linear() || !e.hosts(partition) { return .NotLeader(.None) }
+            if e.is_vouched(partition, sender, vouch) || e.confirm([partition])[0] { return e.answer(partition, ask) }
             match e.submit(partition, { ticket => .Barrier { ticket } }) {
                 .Some(.Ready) => e.answer(partition, ask)
                 .Some(other) => other.clone()
@@ -638,7 +644,7 @@ priv fn Engine.answer_groups(e: Engine, partition: u64, q: Query, g: Grouping, c
 /// Reads from a partition, as up to date as requested.
 pub fn Engine.read(e: Engine, partition: u64, ask: Ask, level: Level) -> Reply needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Fault } {
     let reply = if !e.clustered() { e.answer(partition, ask) } else if e.is_fresh(partition, level) { e.answer(partition, ask) } else {
-        e.route(partition, .Read { partition, ask: ask.clone() })?
+        e.route(partition, .Read { partition, ask: ask.clone(), vouch: e.vouch(partition) })?
     }
     if reply is .Failed(f) { fail f.clone() }
     reply
@@ -653,7 +659,7 @@ priv fn Engine.read_together(e: Engine, asks: Vec<(u64, Ask)>) -> Vec<Option<Rep
         let to = e.lanes[p].leader_now()
         let ticket: Option<Ticket> = if to == NO_LEADER { .None } else { e.waiters.open() }
         if ticket is .Some(t) {
-            if to != e.cluster.me { e.peers.send(to, .Request { ticket: t, request: .Read { partition: p, ask: a.1.clone() } }) } else {
+            if to != e.cluster.me { e.peers.send(to, .Request { ticket: t, request: .Read { partition: p, ask: a.1.clone(), vouch: e.vouch(p) } }) } else {
                 if e.lanes[p].events.try_send(.Barrier { ticket: t }) is .Err(_) { e.waiters.answer(t, .NotLeader(.None)) }
             }
         }
