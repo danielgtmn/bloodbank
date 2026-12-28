@@ -272,6 +272,9 @@ with an index on all fields:
 
 - **MongoDB is faster in most cases**, most clearly for durable writes under load and for queries across all partitions
   in a cluster. Bloodbank is ahead when loading batches with all fields indexed, and roughly level with one writer.
+- **Reads of one document on one server have become faster since**, see [Threads](#threads). The table has not been measured
+  again. Six alternating rounds on a very busy machine gave medians of 26,299 reads per second with one client (4,756
+  before, MongoDB 15,748) and 73,231 with 64 (65,214 before, MongoDB 62,850); the latter varied too much to rank them.
 - **Reads in the cluster are not equivalent.** Bloodbank confirms with a majority that the leader still leads. MongoDB
   reads from its primary with the default read concern, which does not.
 - **Durable writes under load are limited by syncs.** Measured in a cluster with 64 clients, a group thread spent 88 % of
