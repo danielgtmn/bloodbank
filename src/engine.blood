@@ -15,7 +15,9 @@ pub const MAX_CLUSTER_PARTITIONS: u64 = 64
 pub const REPLICAS: u64 = 3
 /// Servers are bits in a u64.
 pub const MAX_SERVERS: u64 = 64
-priv const FORMAT: u64 = 3
+priv const FORMAT: u64 = 4
+/// A single server can still open this one. Its log was empty, and everything else has stayed the same.
+priv const FORMAT_BEFORE: u64 = 3
 /// A sorted query may keep at most this much in memory.
 priv const SORT_BYTES: u64 = 67_108_864
 /// Maintenance cleans up a partition once this many bytes have been overwritten.
@@ -36,14 +38,28 @@ priv const CATCH_UP_MS: u64 = 500
 @derive(Copy, std.Json)
 priv struct Layout { format: u64, partitions: u64, servers: u64, server: u64 }
 
-priv struct Job { ticket: u64, command: Option<Command> }
-priv struct Queue { next: u64 = 0, jobs: Vec<Job> = [], done: Map<u64, Result<Outcome, Fault>> = Map.new() }
+priv struct Job { ticket: Ticket, command: Option<Command> }
+/// `busy` while somebody writes. Whoever that is, appoints a successor.
+priv struct Queue { jobs: Vec<Job> = [], busy: bool = false }
+
+/// Where a partition of a single server is in the log. There, too, a change is first logged and then applied.
+@derive(Copy)
+priv struct Solo {
+    /// The last entry, logged and applied.
+    last: u64 = 0
+    base: u64 = 0
+    /// How much has been logged since `base`.
+    bytes: u64 = 0
+    /// An entry was logged but could not be applied. A restart catches up on it.
+    stuck: bool = false
+}
 
 /// A partition and everything that waits for it.
 pub struct Lane {
     part: std.sync.Mutex<Part>
-    /// Only without a cluster.
+    // Only without a cluster.
     queue: std.sync.Mutex<Queue>
+    solo: std.sync.Mutex<Solo>
     // Only in a cluster, see group.blood.
     events: std.sync.Channel<Event>
     leader: std.sync.Atomic<u64>
@@ -81,12 +97,15 @@ pub struct Engine {
     priv hash_key: std.crypto.SipKey
     /// Why this server must not continue.
     priv broken: std.sync.Mutex<Option<str>>
+    priv durability: kv.Durability
 }
 
 pub struct EngineOptions {
     /// `.None` takes the number from the data folder, or [[DEFAULT_PARTITIONS]] for a new folder.
     pub partitions: Option<u64> = .None
     pub durability: kv.Durability = .Stable
+    /// Size of the files of the log. They are created at their full size.
+    pub segment_bytes: u64 = 1_048_576
     pub cluster: Cluster = Cluster {}
 }
 
@@ -114,12 +133,17 @@ priv fn read_layout(dir: str, options: EngineOptions) -> Layout needs { std.sys.
         let layout = try { std.json.decode<Layout>(std.sys.Fs.read_text(path)?)? } catch {
             _ => fail OpenFault { message: "The layout of the data folder is damaged." }
         }
-        if layout.format != FORMAT { fail OpenFault { message: "The data folder has format ${layout.format}, this version only knows $FORMAT." } }
+        let old = layout.format == FORMAT_BEFORE && layout.servers == 0
+        if layout.format != FORMAT && !old { fail OpenFault { message: "The data folder has format ${layout.format}, this version only knows $FORMAT. Save it with the old version and restore it with this one, see \"Backup and restore\" in the README." } }
         if options.partitions is .Some(n) {
             if n != layout.partitions { fail OpenFault { message: "The data folder has ${layout.partitions} partitions. That number is fixed when the folder is created." } }
         }
         if layout.servers != servers || (servers > 0 && layout.server != options.cluster.me) {
             fail OpenFault { message: "The data folder belongs to server ${layout.server} in a cluster that started with ${layout.servers} servers (0 means no cluster)." }
+        }
+        if old {
+            layout.format = FORMAT
+            std.sys.Fs.write_durable(path, std.bytes.of_str(std.json.encode(layout)), .Stable)?
         }
         return layout
     }
@@ -127,17 +151,16 @@ priv fn read_layout(dir: str, options: EngineOptions) -> Layout needs { std.sys.
     let n = options.partitions ?? DEFAULT_PARTITIONS
     if n == 0 || n > limit { fail OpenFault { message: "The number of partitions must be 1 to $limit." } }
     let layout = Layout { format: FORMAT, partitions: n, servers, server: options.cluster.me }
-    std.sys.Fs.write_atomic(path, std.bytes.of_str(std.json.encode(layout)))?
+    std.sys.Fs.write_durable(path, std.bytes.of_str(std.json.encode(layout)), .Stable)?
     layout
 }
 
 priv fn state_dir(dir: str, partition: u64, state: u64) -> str { "$dir/p$partition/state-$state" }
 
 /// Which data counts. Also removes half-transferred data.
-priv fn current_state(dir: str, partition: u64, ledger: Option<view Ledger>) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, kv.Error } {
+priv fn current_state(dir: str, partition: u64, ledger: Ledger) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all("$dir/p$partition")?
-    let state: u64 = 0
-    if ledger is .Some(l) { state = Journal.open(l, partition)?.0.state() }
+    let state = ledger.head(partition).state
     for f in std.sys.Fs.list("$dir/p$partition")? {
         if f.name.starts_with("state-") && f.name != "state-$state" { std.sys.Fs.remove_tree("$dir/p$partition/${f.name}")? }
     }
@@ -147,9 +170,10 @@ priv fn current_state(dir: str, partition: u64, ledger: Option<view Ledger>) -> 
 
 priv fn close_lanes(move lanes: Vec<Lane>) needs { std.sys.Fs } {
     Vec.drain_with<Lane>(move lanes) { move lane =>
-        let Lane { part, queue, events, leader: _, term: _, active: _, wanted: _, trim, incoming } = move lane
+        let Lane { part, queue, solo, events, leader: _, term: _, active: _, wanted: _, trim, incoming } = move lane
         let _ = std.sync.Mutex.into_inner<Option<Vec<u8>>>(move trim)
         let _ = std.sync.Mutex.into_inner<Queue>(move queue)
+        let _ = std.sync.Mutex.into_inner<Solo>(move solo)
         std.sync.Channel.release<Event>(move events)
         Incoming.close(std.sync.Mutex.into_inner<Incoming>(move incoming))
         Part.close(std.sync.Mutex.into_inner<Part>(move part))
@@ -164,25 +188,30 @@ pub fn Engine.open(dir: str, options: EngineOptions = EngineOptions {}) -> Engin
     let layout = read_layout(dir, options)?
     let clustered = options.cluster.servers.len() > 0
     let log_dir = std.path.join(dir, "log")
-    if clustered { std.sys.Fs.make_dir_all(log_dir)? }
-    let ledger = Ledger.open(if clustered { .Some(log_dir) } else { .None }) catch { e => fail open_fault("the log", e) }
-    errdefer Ledger.close(move ledger)
+    std.sys.Fs.make_dir_all(log_dir)?
     let meta = if clustered { MAX_CLUSTER_PARTITIONS } else { layout.partitions }
+    let ledger = Ledger.open(log_dir, meta + 1, options.segment_bytes) catch { e => fail open_fault("the log", e) }
+    errdefer Ledger.close(move ledger)
     let map = Topology.initial(options.cluster.servers, layout.partitions, meta)
     let lanes = Vec.new_linear<Lane>()
     errdefer close_lanes(move lanes)
     for i in 0..=meta {
         let what = if i == meta { "the list of collections" } else { "partition $i" }
         let has_log = false
+        let solo = Solo {}
         let part = try {
-            let state = current_state(dir, i, if clustered { .Some(ledger) } else { .None })?
-            if clustered && !ledger.has_log(i)? && !starts_with(map, i, options.cluster.me) { make_blank(dir, state_dir(dir, i, state))? }
-            // In a cluster the log is durable, and the data can be rebuilt from it.
-            let part = Part.open(state_dir(dir, i, state), if clustered { .Async } else { options.durability }, hash_key)?
-            has_log = prepare_part(mut part, ledger, map, i, options.cluster) catch { e => {
-                Part.close(move part)
-                fail e
-            } }
+            let state = current_state(dir, i, ledger)?
+            if clustered && !ledger.has_log(i) && !starts_with(map, i, options.cluster.me) { make_blank(dir, state_dir(dir, i, state))? }
+            // The log is durable, and the data can be rebuilt from it.
+            let part = Part.open(state_dir(dir, i, state), .Async, hash_key)?
+            let ready = try prepare_part(mut part, ledger, map, i, options.cluster, mut solo)
+            match move ready {
+                .Ok(found) => has_log = found
+                .Err(e) => {
+                    Part.close(move part)
+                    fail e
+                }
+            }
             part
         } catch {
             std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
@@ -191,6 +220,7 @@ pub fn Engine.open(dir: str, options: EngineOptions = EngineOptions {}) -> Engin
         lanes.push_linear(Lane {
             part: std.sync.Mutex.new<Part>(move part)
             queue: std.sync.Mutex.new<Queue>(Queue {})
+            solo: std.sync.Mutex.new<Solo>(solo)
             events: std.sync.Channel.new<Event>(8192)
             leader: std.sync.Atomic.new<u64>(NO_LEADER)
             term: std.sync.Atomic.new<u64>(0)
@@ -205,7 +235,7 @@ pub fn Engine.open(dir: str, options: EngineOptions = EngineOptions {}) -> Engin
         catalog: std.sync.Mutex.new<std.SecureMap<str, Collection>>(std.SecureMap.with_key(hash_key))
         cluster: options.cluster.clone(), peers: Peers.new(options.cluster), waiters: Waiters.new()
         inbound: std.sync.Channel.new<Inbound>(4096), shipments: std.sync.Channel.new<Shipment>(256), chores: std.sync.Channel.new<MapChange>(256)
-        exports: std.sync.Mutex.new<Vec<Export>>(Vec.new_linear<Export>()), ledger: move ledger, hash_key, broken: std.sync.Mutex.new<Option<str>>(.None)
+        exports: std.sync.Mutex.new<Vec<Export>>(Vec.new_linear<Export>()), ledger: move ledger, hash_key, broken: std.sync.Mutex.new<Option<str>>(.None), durability: options.durability
     }
     e.reload_catalog()
     // A crash may have interrupted the cleanup after a split.
@@ -244,13 +274,18 @@ priv fn make_blank(dir: str, path: str) needs { std.sys.Fs } fails { std.sys.IoE
 ///
 /// The initial servers all compute the same first state, so that they can start without talking to each
 /// other. Whoever joins later gets everything from them.
-priv fn prepare_part(mut part: Part, ledger: Ledger, map: Topology, id: u64, cluster: Cluster) -> bool needs { std.sys.Fs } fails { kv.Error } {
-    let .Some(p) = map.placement_or_local(id) else { return ledger.has_log(id)? }
+priv fn prepare_part(mut part: Part, ledger: Ledger, map: Topology, id: u64, cluster: Cluster, mut solo: Solo) -> bool needs { std.sys.Fs } fails { kv.Error } {
+    let .Some(p) = map.placement_or_local(id) else { return ledger.has_log(id) }
     if cluster.servers.is_empty() {
-        if !part.is_initialized()? { part.initialize(p.range, Mark {}, .None)? }
+        if !part.is_initialized()? {
+            part.initialize(p.range, Mark {}, .None)?
+            // The log only makes up for changes, not for the partition itself.
+            part.sync()?
+        }
+        solo = part.catch_up(ledger.head(id), ledger.take_entries(id))?
         return false
     }
-    if ledger.has_log(id)? { return true }
+    if ledger.has_log(id) { return true }
     let config = raft.Config { voters: p.voters, learners: p.learners }
     if !config.has(cluster.me) { return false }
     part.initialize(p.range, Mark { index: 1, term: 1 }, if id == map.meta.id { .Some(map.clone()) } else { .None })?
@@ -261,6 +296,7 @@ priv fn prepare_part(mut part: Part, ledger: Ledger, map: Topology, id: u64, clu
 
 pub fn Engine.close(move e: Engine) needs { std.sys.Fs } {
     e.release_exports { _ => true }
+    if !e.clustered() { for i in 0..e.lanes.len_linear() { e.let_go(i) ?? () } }
     let Engine { exports, lanes, catalog, peers, waiters, inbound, shipments, chores, broken, ledger, map, .. } = move e
     let _ = std.sync.Mutex.into_inner<Topology>(move map)
     std.sync.Channel.release<MapChange>(move chores)
@@ -305,6 +341,12 @@ priv fn Engine.candidates(e: Engine, partition: u64) -> Vec<u64> {
 
 pub fn Engine.start_trim(e: Engine, partition: u64) { e.lanes[partition].trim.with { mut t => t = .Some([]) } }
 
+/// Keeps the log supplied with empty segments until `stop` is set.
+pub fn Engine.tend_log(e: Engine, stop: std.sync.WaitFlag) needs { std.sys.Fs } {
+    // If this fails, whoever needs the segment creates it and reports the error.
+    while !stop.wait_timeout(50_000_000) { e.ledger.prepare() ?? () }
+}
+
 /// Stops the server: continuing could corrupt data.
 pub fn Engine.fail_stop(e: Engine, why: str) { e.broken.with { mut b => if b is .None { b = .Some(why.clone()) } } }
 pub fn Engine.broken(e: Engine) -> Option<str> { e.broken.with { mut b => b.clone() } }
@@ -323,9 +365,7 @@ priv fn busy() -> Fault {
 
 /// Runs a command and only returns once it is as durable as configured.
 pub fn Engine.run(e: Engine, partition: u64, move c: Command) -> Outcome needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
-    let reply: Reply = if e.clustered() { e.route(partition, .Run { partition, command: c.encode() })? } else {
-        match e.lanes[partition].run_alone(move c) { .Ok(o) => .Outcome(o), .Err(f) => .Failed(f) }
-    }
+    let reply: Reply = if e.clustered() { e.route(partition, .Run { partition, command: c.encode() })? } else { e.run_alone(partition, move c) }
     match move reply {
         .Outcome(o) => {
             if partition == e.meta() { e.reload_catalog() }
@@ -336,28 +376,107 @@ pub fn Engine.run(e: Engine, partition: u64, move c: Command) -> Outcome needs {
     }
 }
 
-/// Whoever gets the partition also writes everything that has queued up in the meantime. Under load,
-/// many requests share one sync this way.
-priv fn Lane.run_alone(lane: Lane, move c: Command) -> Result<Outcome, Fault> needs { std.sys.Fs } {
-    let ticket = lane.enqueue(move c)
-    let result = lane.part.with { mut p =>
-        let ready = lane.queue.with { mut q => q.done.remove(ticket) }
-        if ready is .None {
-            let jobs = lane.queue.with { mut q => std.mem.take(mut q.jobs) }
-            let tickets = [j.ticket for j in jobs]
-            let commands: Vec<Option<Command>> = []
-            for j in move jobs { commands.push(j.command) }
-            let results = try p.execute(commands, .None)
-            lane.queue.with { mut q =>
-                for i in 0..tickets.len() {
-                    q.done.insert(tickets[i], match results { .Ok(all) => all[i].clone(), .Err(err) => .Err(storage_fault(err)) })
-                }
-                ready = q.done.remove(ticket)
-            }
-        }
-        ready
+/// Applies what has been logged but not yet applied, after a crash.
+priv fn Part.catch_up(mut p: Part, head: Head, move log: Vec<raft.Entry>) -> Solo needs { std.sys.Fs } fails { kv.Error } {
+    let applied = p.applied().index
+    if applied < head.base { fail kv.Error.Corrupt }
+    let last = head.base + log.len()
+    for i in applied + 1..=last {
+        let c = Command.decode(log[i - head.base - 1].data) catch { _ => fail kv.Error.Corrupt }
+        let _ = p.execute([.Some(c)], .Some(Mark { index: i, term: 1 }))?
     }
-    result ?? .Err(storage_fault(.Usage))
+    let bytes: u64 = 0
+    for e in log { bytes += e.data.len() }
+    Solo { last: std.num.max(applied, last), base: head.base, bytes }
+}
+
+/// Runs a command on a single server. Whoever finds the partition idle takes care of everything that is waiting,
+/// and those who arrive meanwhile wait for the next round, as in [[Ledger.write]]. The log combines the syncs of
+/// all partitions.
+priv fn Engine.run_alone(e: Engine, partition: u64, move c: Command) -> Reply needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(ticket) = e.waiters.open() else { return .Failed(busy()) }
+    let leads = e.lanes[partition].queue.with { mut q =>
+        q.jobs.push(Job { ticket, command: .Some(move c) })
+        let first = !q.busy
+        q.busy = true
+        first
+    }
+    if !leads {
+        // Never gives up: whoever writes is a thread of this server and answers in any case.
+        let reply = e.waiters.wait(ticket, std.u64.MAX / 2_000_000, { => false }) ?? .Failed(unknown_outcome())
+        if !(reply is .Ready) { return reply }
+    }
+    // From here on, it is this one's turn.
+    let jobs = e.lanes[partition].queue.with { mut q => std.mem.take(mut q.jobs) }
+    let tickets = [j.ticket for j in jobs]
+    let commands: Vec<Option<Command>> = []
+    for j in move jobs { commands.push(j.command) }
+    let results = e.lanes[partition].solo.with { mut s => try e.log_and_apply(partition, mut s, commands) }
+    let next: Option<Ticket> = e.lanes[partition].queue.with { mut q =>
+        q.busy = q.jobs.len() > 0
+        if q.busy { .Some(q.jobs[0].ticket) } else { .None }
+    }
+    if next is .Some(t) { e.waiters.answer(t, .Ready) }
+    let own: Reply = .Failed(unknown_outcome())
+    for i in 0..tickets.len() {
+        let reply: Reply = match results {
+            .Ok(all) => match all[i] { .Ok(o) => .Outcome(o.clone()), .Err(f) => .Failed(f.clone()) }
+            .Err(fault) => .Failed(fault.clone())
+        }
+        if tickets[i] == ticket { own = reply } else { e.waiters.answer(tickets[i], move reply) }
+    }
+    // Gives the slot back if it was not needed for waiting.
+    if leads { let _ = e.waiters.wait(ticket, 0, { => true }) }
+    own
+}
+
+/// Readers only see what is durable already, because the data changes after the log.
+priv fn Engine.log_and_apply(e: Engine, partition: u64, mut s: Solo, commands: Vec<Option<Command>>) -> Vec<Result<Outcome, Fault>>
+    needs { std.sys.Fs } fails { Fault }
+{
+    if s.stuck { fail storage_fault(.Poisoned) }
+    if e.durability == .Async { return e.lanes[partition].part.with { mut p => p.execute(commands, .None) catch { err => fail storage_fault(err) } } }
+    let first = s.last + 1
+    let last = s.last + commands.len()
+    let entries: Vec<Vec<u8>> = []
+    for c in commands { if c is .Some(known) { entries.push(encode_entry(raft.Entry { term: 1, data: known.encode() })) } }
+    let size: u64 = 0
+    for x in entries { size += x.len() }
+    let head = Head { term: 1, base: s.base, base_term: 1 }
+    e.ledger.write(Change.Log { partition, head, first, last, entries }) catch {
+        kv.Error.Poisoned => fail storage_fault(.Poisoned)
+        // Nothing has been written, and once there is room again, it goes on.
+        kv.Error.Exhausted => fail Fault { status: 507, code: "disk_full", message: "There is no room left on the disk. Nothing has happened." }
+        // It may have reached the disk, and then it counts after a restart.
+        _ => {
+            s.stuck = true
+            fail unknown_outcome()
+        }
+    }
+    let results = e.lanes[partition].part.with { mut p => p.execute(commands, .Some(Mark { index: last, term: 1 })) catch { _ => {
+        s.stuck = true
+        fail unknown_outcome()
+    } } }
+    s.last = last
+    s.bytes += size
+    if s.bytes >= LOG_BYTES || e.ledger.is_crowded_by(partition) {
+        if (try e.shorten_log(partition, mut s)) is .Err(_) { s.stuck = true }
+    }
+    results
+}
+
+/// Stores the data itself, so that its part of the log is no longer needed.
+priv fn Engine.shorten_log(e: Engine, partition: u64, mut s: Solo) needs { std.sys.Fs } fails { kv.Error } {
+    if s.base == s.last { return }
+    e.lanes[partition].part.with { mut p => p.sync()? }
+    e.ledger.write(Change.Log { partition, head: Head { term: 1, base: s.last, base_term: 1 }, first: 0, last: s.last, entries: [] })?
+    s.base = s.last
+    s.bytes = 0
+}
+
+/// Before a proper stop, so that the next start has nothing to catch up on.
+priv fn Engine.let_go(e: Engine, partition: u64) needs { std.sys.Fs } fails { kv.Error } {
+    e.lanes[partition].solo.with { mut s => if !s.stuck { e.shorten_log(partition, mut s)? } }
 }
 
 /// The server currently leading the group, as far as known here.
@@ -370,14 +489,6 @@ pub fn Lane.want(lane: Lane) { lane.wanted.store(true, .Release) }
 pub fn Lane.take_wanted(lane: Lane) -> bool { lane.wanted.swap(false, .AcqRel) }
 priv fn Lane.term_now(lane: Lane) -> u64 { lane.term.load(.Relaxed) }
 pub fn Lane.set_term(lane: Lane, term: u64) { lane.term.store(term, .Relaxed) }
-
-priv fn Lane.enqueue(lane: Lane, move c: Command) -> u64 {
-    lane.queue.with { mut q =>
-        q.next += 1
-        q.jobs.push(Job { ticket: q.next, command: .Some(move c) })
-        q.next
-    }
-}
 
 /// Takes a request to the leader of the partition and waits for the reply.
 priv fn Engine.route(e: Engine, partition: u64, q: Request) -> Reply needs { std.sys.Fs, std.sys.Clock } fails { Fault } {

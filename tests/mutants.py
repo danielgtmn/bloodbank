@@ -14,6 +14,7 @@ RAFT, HARNESS = "raft/raft.blood", "raft/cluster_tests.blood"
 SIM = ["src/raft", "-k", "simulation"]
 SPLIT = ["src/split_tests.blood"]
 BACKUP = ["src/export_tests.blood"]
+LOG = ["src/ledger_tests.blood", "src/journal_tests.blood", "src/engine_tests.blood"]
 RULES = ["src/raft/raft_tests.blood"]
 GROUPS = ["src/aggregate_tests.blood", "src/query_tests.blood"]
 # name, file, old, new, tests
@@ -66,6 +67,14 @@ MUTANTS = [
     ("split: new partition counts from zero", "partition.blood", "    p.counter = counter\n    let batch", "    let batch", SPLIT),
     ("split: position forgets the other half", "engine.blood", "        for m in c.marks { marks.push(m.clone()) }\n", "", SPLIT),
     ("split: old tokens skip the new partition", "session.blood", "if found { s.floor(from) } else { 0 }", "0", SPLIT),
+    ("log: damaged record goes unnoticed", "ledger.blood", "if !newest || record_end(data, next, number) is .Some(_) { fail kv.Error.Corrupt }", "", LOG),
+    ("log: checksum unchecked", "ledger.blood", "    if u32_of(data[at..]) != std.hash.crc32c(data[at + 4..end]) { return .None }\n", "", LOG),
+    ("log: old records of a reused segment count", "ledger.blood", " || u64_of(data[at + 8..]) != number { return .None }", " { return .None }", LOG),
+    ("log: needed segment is freed", "ledger.blood", "if number >= oldest { kept.push(number); continue }", "if number >= f.number { kept.push(number); continue }", LOG),
+    ("log: new segment without heads", "ledger.blood", "    for p in 0..f.tracks.len() {\n        heads.push_byte", "    for p in 0..1 {\n        heads.push_byte", LOG),
+    ("log: replaced entries come back", "ledger.blood", "if old >= first { shorten(mut logs[p], old - (first - 1)) } else if", "if", LOG),
+    ("log: nothing caught up after a crash", "engine.blood", "for i in applied + 1..=last {", "for i in last + 1..=last {", LOG),
+    ("log: let go before the data is stored", "engine.blood", "    e.lanes[partition].part.with { mut p => p.sync()? }\n    e.ledger", "    e.ledger", LOG),
     ("backup: split goes unnoticed", "partition.blood", "    if !p.range.contains(first) { fail moved() }\n", "", BACKUP),
     ("backup: leftovers of a split included", "partition.blood", "if doc.is_expired(now) || !is_own(range, e.key.view_of()[5..]) { continue }", "if doc.is_expired(now) { continue }", BACKUP),
     ("backup: reads the current state", "partition.blood", "for e in p.db.scan_at(.Some(at.view_of()), .Some(end.view_of()), snap)? {", "let _ = snap.seq()\n        for e in p.db.scan(.Some(at.view_of()), .Some(end.view_of()))? {", BACKUP),

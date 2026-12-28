@@ -316,3 +316,117 @@ test "the change feed returns every document with its last change" {
         assert fresh.len() == 1 && id_of(fresh[0]) == "9"
     }
 }
+
+test "a single server gets everything confirmed back from the log alone" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
+        let options = EngineOptions { partitions: .Some(3), segment_bytes: 20_000 }
+        {
+            let e = Engine.open("/db", options)?
+            defer Engine.close(move e)
+            e.create_collection(info("c", "pk"))?
+        }
+        // The state on disk if nothing written later without a sync survives.
+        for part in ["p0", "p1", "p2", "p3"] { for f in std.sys.Fs.list("/db/$part/state-0")? {
+            std.sys.Fs.make_dir_all("/old/$part/state-0")?
+            if f.name != "LOCK" { std.sys.Fs.write("/old/$part/state-0/${f.name}", std.sys.Fs.read("/db/$part/state-0/${f.name}")?)? }
+        } }
+        std.sys.Fs.write("/old/layout.json", std.sys.Fs.read("/db/layout.json")?)?
+        std.sys.Fs.make_dir_all("/old/log")?
+        let want: Vec<str> = []
+        {
+            let e = Engine.open("/db", options)?
+            defer Engine.close(move e)
+            for n in 0..40 {
+                let k = (n * 7 + seed) % 11
+                let _ = change(e, "c", .Upsert, "{\"id\":\"$k\",\"pk\":\"p$k\",\"n\":$n}")?
+                // A rejected change is in the log as well and must be rejected again.
+                assert (try change(e, "c", .Create, "{\"id\":\"$k\",\"pk\":\"p$k\",\"n\":-1}")) is .Err(_)
+                if n % 9 == 8 { delete(e, "c", "p$k", "$k")? }
+            }
+            want = run(e, "c", "{}")?.documents.clone()
+            for f in std.sys.Fs.list("/db/log")? { std.sys.Fs.write("/old/log/${f.name}", std.sys.Fs.read("/db/log/${f.name}")?)? }
+        }
+        for _ in 0..2 {
+            let e = Engine.open("/old", options)?
+            defer Engine.close(move e)
+            assert run(e, "c", "{}")?.documents == want && want.len() > 5
+        }
+    }
+}
+
+@derive(Copy)
+priv struct Dice { x: u64 }
+
+priv fn Dice.roll(mut d: Dice, n: u64) -> u64 {
+    d.x = d.x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    (d.x >> 33) % n
+}
+
+/// What the clients know: the last confirmed number of each document, and one change with an unclear result.
+priv struct Known { docs: Map<str, u64> = Map.new(), unsure: Option<(str, u64)> = .None }
+
+/// Compares the database with what is known and then writes until the power fails. With `fault`, the disk
+/// refuses to write at some point before that.
+priv fn until_power_loss(mut d: Dice, mut known: Known, fault: bool) needs { std.sim.Disk, std.sys.Random, std.sys.Clock, std.test.Asserts }
+    fails { Fault, OpenFault, std.sys.IoError }
+{
+    provide { std.sys.SimFs } {
+        let e = Engine.open("/db", EngineOptions { partitions: .Some(3), segment_bytes: 3000 }) catch {
+            OpenFault { message } => {
+                // The message names the part that is damaged.
+                std.test.assert_eq("opening: $message", message, "")
+                fail OpenFault { message }
+            }
+            std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
+        }
+        defer Engine.close(move e)
+        if e.collections()?.is_empty() {
+            assert known.docs.is_empty()
+            e.create_collection(info("c", "pk"))?
+        }
+        let found: Map<str, u64> = Map.new()
+        for text in run(e, "c", "{\"limit\":1000}")?.documents {
+            let v = parse_json(std.bytes.of_str(text))?
+            found.insert(text_field(v, "id")? ?? "", number_field(v, "n")?)
+        }
+        if known.unsure is .Some(change) { if found.get_cloned(change.0) == .Some(change.1) { known.docs.insert(change.0.clone(), change.1) } }
+        known.unsure = .None
+        assert found.len() == known.docs.len()
+        for id in known.docs.keys_view() { std.test.assert_eq(id, "${found.get_cloned(id) ?? 0}", "${known.docs.get_cloned(id) ?? 0}") }
+
+        if fault { std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 1 + d.roll(400), space: 0 }) }
+        for _ in 0..d.roll(40) {
+            let id = "${d.roll(9)}"
+            let n = (known.docs.get_cloned(id) ?? 0) + 1
+            match (try change(e, "c", .Upsert, "{\"id\":\"$id\",\"pk\":\"p$id\",\"n\":$n,\"fill\":\"${std.text.repeat("x", d.roll(300))}\"}")) {
+                .Ok(_) => known.docs.insert(id, n)
+                .Err(f) => {
+                    if f.status == 504 { known.unsure = .Some((id, n)) }
+                    break
+                }
+            }
+        }
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+        std.sim.Disk.crash(d.roll(1_000_000_007))
+    }
+}
+
+@timeout(ms: 300000)
+test "a power loss takes nothing that was confirmed" (seed: u64) {
+    provide { std.sim.SimDisk, std.sys.Random.Live, std.sys.Clock.Test } {
+        let d = Dice { x: seed * 7919 + 5 }
+        let known = Known {}
+        for _ in 0..12 { until_power_loss(mut d, mut known, false)? }
+        assert known.docs.len() == 9
+    }
+}
+
+@timeout(ms: 300000)
+test "a write error followed by a power loss takes nothing that was confirmed" (seed: u64) {
+    provide { std.sim.SimDisk, std.sys.Random.Live, std.sys.Clock.Test } {
+        let d = Dice { x: seed * 104729 + 11 }
+        let known = Known {}
+        for _ in 0..12 { until_power_loss(mut d, mut known, true)? }
+        assert known.docs.len() > 5
+    }
+}

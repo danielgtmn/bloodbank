@@ -8,7 +8,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 rounds=${1:-3}; shift || true
 targets=("$@"); [ ${#targets[@]} -gt 0 ] || targets=(blood mongo-wildcard mongo blood-cluster mongo-cluster)
-net=bbank-bench name=bbank-bench-db
+# Its own names, so that several runs do not get in the way of each other.
+net=bbank-bench-$$ name=bbank-bench-$$-
 
 (cd bench/load && CGO_ENABLED=0 GOOS=linux GOARCH="$(docker version -f '{{.Server.Arch}}')" go build -o ../../.bench/load .)
 [ -n "${IMAGE:-}" ] || docker build -q -t bloodbank . >&2
@@ -19,7 +20,7 @@ docker network create $net >/dev/null 2>&1 || true
 for _ in $(seq "$rounds"); do
   for target in "${targets[@]}"; do
     clean
-    case $target in *-cluster) servers="0 1 2" limits="--cpus 4 --memory 3g" ;; *) servers=0 limits="--cpus 8 --memory 4g" ;; esac
+    case $target in *-cluster) servers="0 1 2" limits="--cpus ${CPUS_CLUSTER:-4} --memory 3g" ;; *) servers=0 limits="--cpus ${CPUS:-8} --memory 4g" ;; esac
     addr=
     for i in $servers; do
       run="docker run -d --name $name$i --hostname $name$i --network $net $limits -v $name$i:"
@@ -42,7 +43,7 @@ for _ in $(seq "$rounds"); do
       until docker exec ${name}0 mongosh --quiet --eval 'quit(db.hello().primary ? 0 : 1)' >/dev/null 2>&1; do sleep 0.3; done
       addr="$addr/?replicaSet=rs"
     fi
-    docker run --rm --network $net --cpus 4 -v "$PWD/.bench/load:/load:ro" debian:trixie-slim \
+    docker run --rm --network $net --cpus ${CPUS_CLIENT:-4} -v "$PWD/.bench/load:/load:ro" debian:trixie-slim \
       /load -target "$target" -addr "$addr" -seconds "${SECONDS_EACH:-2}" -only "${ONLY:-}" || { docker logs --tail 20 ${name}0 >&2; exit 1; }
   done
 done

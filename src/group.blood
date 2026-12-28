@@ -8,7 +8,7 @@ priv const EVENTS_PER_TURN: u64 = 1024
 priv const APPLY_PER_TURN: u64 = 512
 /// The log is compacted from this many entries or bytes on.
 priv const LOG_ENTRIES: u64 = 8192
-priv const LOG_BYTES: u64 = 67_108_864
+pub const LOG_BYTES: u64 = 67_108_864
 /// This many entries are kept for servers that are slightly behind.
 priv const LOG_KEEP: u64 = 2048
 /// How often a leader compares its members with the cluster map.
@@ -98,7 +98,7 @@ pub fn Engine.run_group(e: Engine, partition: u64) needs { std.sys.Fs, std.sys.C
 priv fn roll() -> u64 needs { std.sys.Random } { u64_of(std.sys.Random.bytes(8) ?? []) }
 
 priv fn Engine.drive(e: Engine, partition: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { kv.Error } {
-    let (journal, saved) = Journal.open(e.ledger, partition)?
+    let (journal, saved) = Journal.open(e.ledger, partition)
     let r = raft.Raft.new(e.cluster.me, MAX_SERVERS, saved)
     let d = Desk { partition, shipping: Vec.filled(MAX_SERVERS, false) }
     let pace = raft.Pace.new(roll())
@@ -254,10 +254,13 @@ priv fn Engine.ship_and_compact(e: Engine, mut d: Desk, mut r: raft.Raft, mut jo
         if d.shipping[m] { busy = true }
     }
     // After the data, the receiver needs the entries that arrive in the meantime.
-    if busy || (r.log.len() < LOG_ENTRIES && d.applied_bytes < LOG_BYTES) { return }
+    let crowded = e.ledger.is_crowded_by(d.partition)
+    if busy || (!crowded && r.log.len() < LOG_ENTRIES && d.applied_bytes < LOG_BYTES) { return }
+    // Nothing to let go of. Whatever has not been applied yet has to stay.
+    if crowded && r.commit <= r.base { return }
     // Whatever disappears from the log must be durable in the data.
     let applied = e.lanes[d.partition].part.with { mut p => p.sync()?; p.applied().index }
-    let keep = if d.applied_bytes >= LOG_BYTES { 0 } else { LOG_KEEP }
+    let keep = if crowded || d.applied_bytes >= LOG_BYTES { 0 } else { LOG_KEEP }
     d.applied_bytes = 0
     if applied > keep { r.compact(applied - keep) }
     journal.save(e.ledger, mut r, journal.state())?

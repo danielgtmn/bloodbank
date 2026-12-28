@@ -26,6 +26,8 @@ drives it: collect events, decide, store, send, apply.
 # Rules
 
 - Store first, then send. The one exception is new entries of a leader, which followers may store at the same time.[^architecture]
+- All partitions of a server share one log file and its syncs (`src/ledger.blood`). Whoever waits for a sync is woken directly;
+  queueing for a lock to learn the result would mean sitting through the syncs of others.
 - A server that cannot store stops instead of confirming something it might forget.
 - Members change one voter at a time, and only after the previous change is committed.
 - A blank server does not vote, see [blank servers](/decisions/blank-servers-do-not-vote.md).
