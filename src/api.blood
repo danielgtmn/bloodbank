@@ -74,7 +74,7 @@ pub struct Access {
     pub key: str
 }
 
-pub layer WorkerHandler.Api(engine: Engine, access: Access): http.WorkerHandler needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+pub layer WorkerHandler.Api(engine: Engine, access: Access): http.WorkerHandler needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } {
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         .Reply(try {
             check_access(access, req)?
@@ -286,7 +286,7 @@ priv fn written_response(req: http.Request, e: Engine, status: u16, written: (u6
     with_session(json(status, w.finish()).with_header("ETag", "\"${one.etag}\""), req, e, [(at, one.etag)])
 }
 
-priv fn answer(e: Engine, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Fault } {
+priv fn answer(e: Engine, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } fails { Fault } {
     match req.route_id() {
         ROUTE_LIST => json(200, "{\"collections\":${std.json.encode(e.collections()?)}}")
         ROUTE_CREATE => {
@@ -347,7 +347,7 @@ priv fn answer(e: Engine, req: http.Request) -> http.Response needs { std.sys.Fs
 }
 
 priv fn write_one(e: Engine, c: Collection, action: Action, move doc: Document, move guard: Guard) -> (u64, Written)
-    needs { std.sys.Fs, std.sys.Clock } fails { Fault }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Fault }
 {
     let pk = doc.pk.clone()
     let id = doc.id.clone()
@@ -359,7 +359,7 @@ priv fn write_one(e: Engine, c: Collection, action: Action, move doc: Document, 
     }
 }
 
-priv fn get_document(e: Engine, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+priv fn get_document(e: Engine, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Fault } {
     let pk = required_pk(req)?
     let (doc, at, counter) = e.get(segment(req, 0), pk, segment(req, 1), freshness(req, e)?)?
     document_response(e, req, doc, at, counter)
@@ -373,7 +373,7 @@ priv fn document_response(e: Engine, req: http.Request, doc: Stored, at: u64, co
     with_session(json(200, with_etag(doc.text, doc.etag)).with_header("ETag", etag), req, e, [(at, counter)])
 }
 
-priv fn batch(e: Engine, req: http.Request, c: Collection, v: std.json.Value) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Fault } {
+priv fn batch(e: Engine, req: http.Request, c: Collection, v: std.json.Value) -> http.Response needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } fails { Fault } {
     check_fields(v, "A batch", ["partition_key", "operations"])?
     let .Some(pk) = text_field(v, "partition_key")? else { fail bad_request("A batch has no \"partition_key\".") }
     check_pk(pk)?
@@ -437,7 +437,7 @@ priv fn push_documents(mut out: std.bytes.Bytes, documents: Vec<str>, name: str 
     out.push_str("],\"continuation\":")
 }
 
-priv fn query(e: Engine, req: http.Request, c: Collection, v: std.json.Value) -> http.Response needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+priv fn query(e: Engine, req: http.Request, c: Collection, v: std.json.Value) -> http.Response needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Fault } {
     let q = Query.parse(v, c)?
     let r = e.query(c, q, freshness(req, e)?)?
     let out = std.bytes.Bytes.new()
@@ -450,7 +450,7 @@ priv fn query(e: Engine, req: http.Request, c: Collection, v: std.json.Value) ->
 }
 
 /// The continuation is always included, even if there is nothing new: it is used to ask again later.
-priv fn changes(e: Engine, c: Collection, v: std.json.Value) -> http.Response needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+priv fn changes(e: Engine, c: Collection, v: std.json.Value) -> http.Response needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Fault } {
     check_fields(v, "A request for changes", ["continuation", "limit"])?
     let at = e.session(text_field(v, "continuation")? ?? "")?
     let r = e.changes(c, mut at, limit_field(v)?)?
@@ -461,7 +461,7 @@ priv fn changes(e: Engine, c: Collection, v: std.json.Value) -> http.Response ne
     json(200, out.to_str() catch { _ => fail storage_fault(.Corrupt) })
 }
 
-priv fn read_backup(e: Engine, v: std.json.Value) -> http.Response needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+priv fn read_backup(e: Engine, v: std.json.Value) -> http.Response needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Fault } {
     check_fields(v, "A request for a backup", ["position"])?
     let piece = e.read_backup(BackupPosition.decode(text_field(v, "position")? ?? "")?)?
     let r = http.Response.text(200, piece.lines.to_str() catch { _ => fail storage_fault(.Corrupt) }).with_content_type(BACKUP_TYPE)
@@ -472,7 +472,7 @@ priv fn read_backup(e: Engine, v: std.json.Value) -> http.Response needs { std.s
 
 /// Changes to the cluster only state a goal. The servers then work towards it, and `/status` shows how far
 /// they are.
-priv fn change_cluster(e: Engine, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+priv fn change_cluster(e: Engine, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Fault } {
     match req.route_id() {
         ROUTE_ADD_SERVER => {
             let v = body(req)?

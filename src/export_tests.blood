@@ -1,7 +1,7 @@
 /// Backups at the level of the engine. `tests/e2e.py` covers the program and the file.
 namespace bloodbank
 
-priv fn put(e: Engine, coll: str, pk: str, texts: Vec<str>, now: u64 = 0) needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+priv fn put(e: Engine, coll: str, pk: str, texts: Vec<str>, now: u64 = 0) needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Fault } {
     let c = e.collection(coll)?
     let changes: Vec<Change> = []
     for text in texts {
@@ -12,7 +12,7 @@ priv fn put(e: Engine, coll: str, pk: str, texts: Vec<str>, now: u64 = 0) needs 
 }
 
 /// All documents of a collection without ETags, sorted.
-priv fn content(e: Engine, coll: str) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+priv fn content(e: Engine, coll: str) -> Vec<str> needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Fault } {
     let c = e.collection(coll)?
     let out: Vec<str> = []
     let next = ""
@@ -26,7 +26,7 @@ priv fn content(e: Engine, coll: str) -> Vec<str> needs { std.sys.Fs, std.sys.Cl
 }
 
 /// Carries out a whole backup and calls `between` after every piece.
-priv fn back_up(e: Engine, between: u64 -> bool) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+priv fn back_up(e: Engine, between: u64 -> bool) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Fault } {
     let (_, first) = e.start_backup()?
     let at: Option<BackupPosition> = .Some(first)
     let out = std.bytes.Bytes.new()
@@ -46,7 +46,7 @@ priv fn back_up(e: Engine, between: u64 -> bool) -> std.bytes.Bytes needs { std.
 }
 
 test "a backup holds everything and fits a database with other partitions" {
-    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
+    provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
         let a = Engine.open("/a", EngineOptions { partitions: .Some(5), durability: .Async })?
         defer Engine.close(move a)
         a.create_collection(CollectionInfo { name: "gone", partition_key: "pk" })?
@@ -76,7 +76,7 @@ test "a backup holds everything and fits a database with other partitions" {
     }
 }
 
-priv fn disturb(e: Engine, n: u64) needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+priv fn disturb(e: Engine, n: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Fault } {
     // Both change at once, and what lies between them disappears.
     for k in 0..12 { put(e, "c", "p$k", ["{\"id\":\"a\",\"pk\":\"p$k\",\"v\":${n + 1}}", "{\"id\":\"z\",\"pk\":\"p$k\",\"v\":${n + 1}}"])? }
     let c = e.collection("c")?
@@ -90,7 +90,7 @@ priv fn disturb(e: Engine, n: u64) needs { std.sys.Fs, std.sys.Clock } fails { F
 }
 
 test "changes during a backup never show up in part" {
-    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
+    provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
         let e = Engine.open("/a", EngineOptions { partitions: .Some(2), durability: .Async })?
         defer Engine.close(move e)
         for name in ["c", "d"] { e.create_collection(CollectionInfo { name: name.clone(), partition_key: "pk" })? }
@@ -119,7 +119,7 @@ test "changes during a backup never show up in part" {
 }
 
 test "mass deletion during a backup does not make a piece too large" {
-    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
+    provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
         let e = Engine.open("/a", EngineOptions { partitions: .Some(1), durability: .Async })?
         defer Engine.close(move e)
         e.create_collection(CollectionInfo { name: "c", partition_key: "pk" })?
@@ -141,7 +141,7 @@ test "mass deletion during a backup does not make a piece too large" {
 }
 
 test "a pinned state is released when nobody uses it, and the backup learns about it" {
-    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
+    provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
         let e = Engine.open("/a", EngineOptions { partitions: .Some(1), durability: .Async })?
         defer Engine.close(move e)
         e.create_collection(CollectionInfo { name: "c", partition_key: "pk" })?

@@ -138,7 +138,7 @@ pub fn Engine.release_exports(e: Engine, is_old: u64 -> bool) {
 }
 
 /// The collections of a new backup and where it begins.
-pub fn Engine.start_backup(e: Engine) -> (Vec<CollectionInfo>, BackupPosition) needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+pub fn Engine.start_backup(e: Engine) -> (Vec<CollectionInfo>, BackupPosition) needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Fault } {
     if e.clustered() { e.refresh_catalog()? }
     let all = e.catalog.with { mut m => [c.clone() for c in m.values_view()] }
     let known: u32 = 0
@@ -147,7 +147,7 @@ pub fn Engine.start_backup(e: Engine) -> (Vec<CollectionInfo>, BackupPosition) n
     ([c.info() for c in all], BackupPosition { known, at: 0 })
 }
 
-pub fn Engine.read_backup(e: Engine, p: BackupPosition) -> BackupPiece needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+pub fn Engine.read_backup(e: Engine, p: BackupPosition) -> BackupPiece needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Fault } {
     let pin = if p.pin is .Some(open) { open.clone() } else { e.open_pin(p)? }
     let reply: Reply = if !e.clustered() || pin.server == e.cluster.me { e.read_export(pin.export, pin.from) } else if !e.peers.is_reachable(pin.server) { fail pin_lost() } else {
         e.call(pin.server, .Export { export: pin.export, from: pin.from.clone() }, { => false })? ?? fail pin_lost()
@@ -184,7 +184,7 @@ pub fn Engine.read_backup(e: Engine, p: BackupPosition) -> BackupPiece needs { s
 }
 
 /// Asks the leader of the partition at `p.at` to pin its state.
-priv fn Engine.open_pin(e: Engine, p: BackupPosition) -> BackupPin needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+priv fn Engine.open_pin(e: Engine, p: BackupPosition) -> BackupPin needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Fault } {
     let end = now_ms() + ROUTE_MS
     loop {
         let (id, _) = e.find(p.at)
@@ -197,7 +197,7 @@ priv fn Engine.open_pin(e: Engine, p: BackupPosition) -> BackupPin needs { std.s
 }
 
 /// The name of a collection, or `.None` once it has been dropped.
-priv fn Engine.name_of(e: Engine, id: u32) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+priv fn Engine.name_of(e: Engine, id: u32) -> Option<str> needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Fault } {
     let found = e.known_name(id)
     // The own list may be behind.
     if found is .None && e.clustered() {
@@ -217,7 +217,7 @@ pub struct Restored { pub written: u64 = 0, pub expired: u64 = 0 }
 
 /// Writes documents from a backup, one per line. Existing ones are replaced, so repeating this is harmless.
 /// They get new ETags and count as new in the change feed.
-pub fn Engine.restore(e: Engine, lines: [u8]) -> Restored needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+pub fn Engine.restore(e: Engine, lines: [u8]) -> Restored needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Fault } {
     let now = wall_ms()
     let out = Restored {}
     let writes: Vec<Write> = []
@@ -254,7 +254,7 @@ priv fn push_write(mut all: Vec<Write>, move w: Write) {
     all.push(w)
 }
 
-priv fn Engine.read_line(e: Engine, line: [u8], now: u64) -> Option<Write> needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+priv fn Engine.read_line(e: Engine, line: [u8], now: u64) -> Option<Write> needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Fault } {
     let v = parse_json(line)?
     check_fields(v, "A line of a backup", ["collection", "expires", "document"])?
     let .Some(name) = text_field(v, "collection")? else { fail bad_request("A line of a backup has no \"collection\".") }
@@ -271,7 +271,7 @@ priv fn Engine.read_line(e: Engine, line: [u8], now: u64) -> Option<Write> needs
     .Some(Write { collection: c, pk: doc.pk.clone(), changes: [Change { action: .Upsert, id: doc.id.clone(), doc: .Some(doc) }], now })
 }
 
-priv fn Engine.write_restored(e: Engine, move writes: Vec<Write>) needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+priv fn Engine.write_restored(e: Engine, move writes: Vec<Write>) needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Fault } {
     let end = now_ms() + ROUTE_MS
     let left = writes
     while left.len() > 0 {

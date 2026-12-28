@@ -32,7 +32,7 @@ priv fn parse_durability(text: str) -> kv.Durability fails { Stop } {
     fail Stop { message: "--durability must be stable, ordered or async." }
 }
 
-priv fn maintain_loop(e: Engine, stop: std.sync.WaitFlag) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+priv fn maintain_loop(e: Engine, stop: std.sync.WaitFlag) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
     while !stop.wait_timeout(MAINTAIN_EVERY_NS) {
         if e.broken() is .Some(why) {
             std.sys.Stdio.eprintln("bloodbank: $why The server is stopping.")

@@ -83,7 +83,7 @@ priv fn Engine.answer_all(e: Engine, mut tickets: Vec<Ticket>, reply: Reply) {
 
 /// Drives the group until the scope is cancelled. If storing fails, the whole server stops: it might
 /// have forgotten whatever it would still confirm after that.
-pub fn Engine.run_group(e: Engine, partition: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+pub fn Engine.run_group(e: Engine, partition: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } {
     try { e.drive(partition)? } catch {
         err => e.fail_stop("Partition $partition can no longer be stored ($err).")
     }
@@ -97,7 +97,7 @@ pub fn Engine.run_group(e: Engine, partition: u64) needs { std.sys.Fs, std.sys.C
 
 priv fn roll() -> u64 needs { std.sys.Random } { u64_of(std.sys.Random.bytes(8) ?? []) }
 
-priv fn Engine.drive(e: Engine, partition: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { kv.Error } {
+priv fn Engine.drive(e: Engine, partition: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } fails { kv.Error } {
     let (journal, saved) = Journal.open(e.ledger, partition)
     let r = raft.Raft.new(e.cluster.me, MAX_SERVERS, saved)
     let d = Desk { partition, shipping: Vec.filled(MAX_SERVERS, false) }
@@ -360,7 +360,7 @@ priv fn Engine.ask_for(e: Engine, mut d: Desk, c: MapChange) {
 }
 
 /// Passes on what the leaders of partitions want to change in the map.
-pub fn Engine.run_chores(e: Engine) needs { std.sys.Fs, std.sys.Clock } {
+pub fn Engine.run_chores(e: Engine) needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
     while !std.tasks.scope_cancelled() {
         // If it fails, the leader asks again.
         if e.chores.recv_timeout(200_000_000) is .Ok(c) { let _ = e.change_map(c) ?? 0 }
@@ -408,7 +408,7 @@ priv fn Engine.copy_half(e: Engine, parent: u64, path: str, half: Range) needs {
 
 /// Whether the copy on this server has been out of place for a while, according to the server in charge of
 /// the map and not only to the own, possibly outdated one.
-priv fn Engine.is_unwanted(e: Engine, mut d: Desk, r: raft.Raft) -> bool needs { std.sys.Fs, std.sys.Clock } {
+priv fn Engine.is_unwanted(e: Engine, mut d: Desk, r: raft.Raft) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
     let belongs = e.map.with { mut t => t.servers.is_empty() || t.belongs(d.partition, e.cluster.me) || t.placement(d.partition) is .None }
     if belongs || r.role == .Leader || d.partition == e.meta() {
         d.unwanted = 0
@@ -440,7 +440,7 @@ priv fn Engine.retire(e: Engine, partition: u64, mut journal: Journal) needs { s
 // Transferring data
 
 /// Sends data to servers that have fallen behind, one after the other.
-pub fn Engine.run_shipper(e: Engine) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+pub fn Engine.run_shipper(e: Engine) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } {
     while !std.tasks.scope_cancelled() {
         let next = e.shipments.recv_timeout(200_000_000)
         let .Ok(s) = next else { continue }
@@ -453,7 +453,7 @@ pub fn Engine.run_shipper(e: Engine) needs { std.sys.Fs, std.sys.Clock, std.sys.
     }
 }
 
-priv fn Engine.ship(e: Engine, s: Shipment) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Fault } {
+priv fn Engine.ship(e: Engine, s: Shipment) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } fails { Fault } {
     let to = s.member
     let transfer = roll() | 1
     let (snap, mark, config) = e.lanes[s.partition].part.with { mut p => p.pin() }
@@ -477,7 +477,7 @@ priv fn Engine.read_chunk(e: Engine, partition: u64, snap: kv.Snapshot, from: [u
 
 pub fn Engine.unpin(e: Engine, partition: u64, move snap: kv.Snapshot) { e.lanes[partition].part.with { mut p => p.unpin(move snap) } }
 
-priv fn Engine.expect_ready(e: Engine, to: u64, q: Request) needs { std.sys.Clock } fails { Fault } {
+priv fn Engine.expect_ready(e: Engine, to: u64, q: Request) needs { std.sys.Net, std.sys.Clock } fails { Fault } {
     if !(e.call(to, q, { => false })? is .Some(.Ready)) { fail unknown_outcome() }
 }
 
@@ -538,7 +538,7 @@ priv fn Engine.complete_transfer(e: Engine, partition: u64, transfer: u64, chunk
 // Connecting to the other servers
 
 /// Distributes what arrives from `from`. Must not wait, otherwise the connection stalls.
-pub fn Engine.on_frame(e: Engine, from: u64, f: Frame) {
+pub fn Engine.on_frame(e: Engine, from: u64, f: Frame) needs { std.sys.Net } {
     match f {
         .Raft { partition, message } => {
             // Otherwise a misconfigured server could vote on behalf of another one.
@@ -559,7 +559,7 @@ pub fn Engine.on_frame(e: Engine, from: u64, f: Frame) {
 }
 
 /// Handles requests from other servers.
-pub fn Engine.run_inbound(e: Engine) needs { std.sys.Fs, std.sys.Clock } {
+pub fn Engine.run_inbound(e: Engine) needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
     while !std.tasks.scope_cancelled() {
         if e.inbound.recv_timeout(200_000_000) is .Ok(job) {
             let reply = e.serve(job.request)

@@ -87,14 +87,14 @@ test "a continuation only fits the same groups" {
     }
 }
 
-priv fn put_one(e: Engine, id: str, fields: str) needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+priv fn put_one(e: Engine, id: str, fields: str) needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Fault } {
     let c = e.collection("c")?
     let doc = prepare(parse_json("{\"id\":\"$id\",\"pk\":\"p$id\",$fields}")?, c, .None)?
     let _ = e.write(Write { pk: doc.pk.clone(), changes: [Change { action: .Create, id: id.clone(), doc: .Some(doc) }], collection: c, now: 0 })?
 }
 
 test "missing fields, null, arrays, other types and nothing at all" {
-    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
+    provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
         let e = Engine.open("/db", EngineOptions { partitions: .Some(3), durability: .Async })?
         defer Engine.close(move e)
         e.create_collection(CollectionInfo { name: "c", partition_key: "pk" })?
@@ -120,7 +120,7 @@ test "missing fields, null, arrays, other types and nothing at all" {
 }
 
 test "long texts are separate groups on every page, even if they only differ at the end" {
-    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
+    provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
         let e = Engine.open("/db", EngineOptions { partitions: .Some(2), durability: .Async })?
         defer Engine.close(move e)
         e.create_collection(CollectionInfo { name: "c", partition_key: "pk" })?
@@ -138,7 +138,7 @@ test "long texts are separate groups on every page, even if they only differ at 
 }
 
 test "an empty copy is not mistaken for the end of the data" {
-    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
+    provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
         let cluster = Cluster { servers: [PeerAddress { host: "a", port: 1 }], me: 0 }
         let e = Engine.open("/db", EngineOptions { partitions: .Some(2), durability: .Async, cluster })?
         defer Engine.close(move e)
