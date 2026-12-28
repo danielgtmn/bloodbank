@@ -25,6 +25,7 @@ How Bloodbank works, why it is built this way, and what it does not do. For usag
 | `src/topology.blood` | The cluster map: servers, ranges, where partitions should live |
 | `src/group.blood`, `src/journal.blood` | Drives a Raft group, stores its log, splits, moves and transfers data |
 | `src/peers.blood`, `src/messages.blood`, `src/wire.blood` | Connections and messages between servers |
+| `src/export.blood`, `src/backup.blood` | Backups: the server side, and the program that writes and reads the file |
 | `src/api.blood`, `src/main.blood` | HTTP and program start |
 
 ## Threads
@@ -135,6 +136,32 @@ first one carries the shared key and the list the cluster was started with; it i
 different list is refused. Whatever cannot be delivered is dropped, Raft and the timeouts deal with it. Traffic is **not
 encrypted**, so the servers belong in a trusted network.
 
+## Backup and restore
+
+`bbank backup` is an ordinary HTTP client. It asks for one partition after the other: the leader pins the current state
+(a snapshot in `kv`) and hands it out in pieces of about 2 MiB while clients keep reading and writing.
+
+- **Every partition is saved as of one moment, but not all of them as of the same one.** Batches never span partition
+  keys, so none is saved in part. Changes to different partition keys may be: a backup can contain a later change and miss
+  an earlier one.
+- Everything confirmed before the backup began is in it. Collections created later are not; collections dropped
+  meanwhile are, but possibly only in part.
+- The position is with the client, so the server only has to remember its pins. It releases one after two minutes without
+  a request, because pins keep deleted data on disk. If a server goes away, the client truncates the file to the last
+  complete partition and reads the current one again.
+- `POST /backup/start` returns the collections and a position, `POST /backup/read` a piece and, in headers, the next
+  position, `POST /backup/write` takes lines from a backup.
+
+**The file** has one JSON object per line: the collections, then the documents, last their number and a CRC-32C of
+everything before. It says nothing about partitions, servers or the format of the data folder. So it fits any number
+of partitions and servers, and it is the way to carry data to a version with a different data format. The file is written
+under a temporary name, and renamed once it is complete and synced.
+
+**Restoring** first reads the whole file and refuses it if anything is wrong, and it only goes into a database that has none
+of its collections. Documents are written as ordinary changes, several thousand per log entry. They replace
+themselves when repeated, so unclear answers do no harm. ETags and positions in the change feed are new. The expiry time
+stays the same, and expired documents are left out.
+
 ## Maintenance
 
 Once per second: expire documents, remove data of dropped collections, and compact a partition once 64 MiB of large
@@ -156,8 +183,11 @@ documents have been overwritten. The partition pauses during that last step; up 
 - **The same script also grows and shrinks a cluster under load**: from one server to five, with splits, moves, a crash and
   a network partition in between, until the first server is removed. Meanwhile scans over documents that never change must
   return each of them exactly once, and the change feed must end with the latest version of every document.
-- **`tests/e2e.py`**: the HTTP interface, and `kill -9` in the middle of writing.
-- **`tests/mutants.py`**: plants 41 bugs and demands that the tests find every one.
+- **Backups in `tests/chaos.py`**: servers are killed and partitions split while backups are made and clients write. Each
+  backup must contain every unchanged document exactly once, no batch in part and nothing older than what was confirmed
+  before it began. The last one is restored into another cluster, also with failures, and compared.
+- **`tests/e2e.py`**: the HTTP interface, backups including damaged files, and `kill -9` in the middle of writing.
+- **`tests/mutants.py`**: plants 48 bugs and demands that the tests find every one.
 
 Not tested: power loss, full or failing disks, x86-64, data larger than memory, long-term operation.
 
@@ -223,6 +253,9 @@ with an index on all fields:
 - The first start of a cluster server takes about three seconds, because it prepares a folder for every partition it might
   get one day.
 - Transactions only work within one partition key.
+- If much is deleted while a backup runs, the leader briefly needs memory for everything deleted between two
+  documents that still exist. The same goes for data transfers between servers.
+- Backups are always complete; there are no incremental ones. They are neither compressed nor encrypted.
 - No joins, aggregates or SQL.
 - After a write error on disk, a partition of a single server accepts no changes until a restart.
 - A runtime trap ends the whole server. Run it under something that restarts it.

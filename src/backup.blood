@@ -105,9 +105,16 @@ priv fn Output.add(mut o: Output, fd: std.os.Fd, bytes: [u8]) needs { std.sys.Fs
     o.crc = std.hash.crc32c_from(o.crc, bytes)
 }
 
-/// Saves the whole database to `path`. Returns the number of documents. The file only gets its name once
+@derive(Copy)
+pub struct Saved {
+    pub documents: u64
+    /// How often a partition had to be read again, because a server went away.
+    pub repeated: u64
+}
+
+/// Saves the whole database to `path`. The file only gets its name once
 /// it is complete and durable.
-pub fn save_backup(r: Remote, path: str) -> u64 needs { http.Client, std.sys.Fs, std.sys.Clock } fails { BackupFailed } {
+pub fn save_backup(r: Remote, path: str) -> Saved needs { http.Client, std.sys.Fs, std.sys.Clock } fails { BackupFailed } {
     if std.sys.Fs.exists(path) catch { e => fail file_fault("look at", path, e) } { fail BackupFailed { message: "\"$path\" already exists." } }
     let partial = "$path.partial"
     std.sys.Fs.remove(partial) ?? ()
@@ -129,7 +136,7 @@ pub fn save_backup(r: Remote, path: str) -> u64 needs { http.Client, std.sys.Fs,
     }
 }
 
-priv fn write_backup(r: Remote, path: str, fd: std.os.Fd) -> u64 needs { http.Client, std.sys.Fs, std.sys.Clock } fails { BackupFailed } {
+priv fn write_backup(r: Remote, path: str, fd: std.os.Fd) -> Saved needs { http.Client, std.sys.Fs, std.sys.Clock } fails { BackupFailed } {
     let (first, _) = r.post("/backup/start", "application/json", b"{}") catch { why => fail give_up(why) }
     let start = first.json<BackupStart>() catch { _ => fail BackupFailed { message: "This server does not understand backups." } }
     let o = Output { path: path.clone() }
@@ -140,6 +147,7 @@ priv fn write_backup(r: Remote, path: str, fd: std.os.Fd) -> u64 needs { http.Cl
     // Where the current partition began, in the database and in the file.
     let safe = (position.clone(), o.at, o.crc, o.documents)
     let lost: u64 = 0
+    let repeated: u64 = 0
     loop {
         match move (try r.post("/backup/read", "application/json", std.bytes.of_str("{\"position\":\"$position\"}"))) {
             .Ok(reply) => {
@@ -155,6 +163,7 @@ priv fn write_backup(r: Remote, path: str, fd: std.os.Fd) -> u64 needs { http.Cl
             }
             .Err(why) => {
                 lost += 1
+                repeated += 1
                 // A server went away in the middle of a partition. Read that one again.
                 if why.code != "backup_state_lost" || lost > TRIES { fail give_up(why) }
                 position = safe.0.clone()
@@ -169,7 +178,7 @@ priv fn write_backup(r: Remote, path: str, fd: std.os.Fd) -> u64 needs { http.Cl
     let tail = BackupTail { complete: true, documents: o.documents, checksum: std.text.fmt_hex_u64(o.crc.to_u64(), 8) }
     o.add(fd, std.bytes.of_str("${std.json.encode(tail)}\n"))?
     std.sys.Fs.sync(fd, .Stable) catch { e => fail file_fault("write", path, e) }
-    o.documents
+    Saved { documents: o.documents, repeated }
 }
 
 // Loading

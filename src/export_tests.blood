@@ -163,6 +163,17 @@ test "a pinned state is released when nobody uses it, and the backup learns abou
     }
 }
 
+priv fn Part.is_refused(mut p: Part, first: u64) -> bool {
+    match move (try p.pin_from(first)) {
+        .Ok(got) => {
+            let (snap, _) = move got
+            p.unpin(move snap)
+            false
+        }
+        .Err(f) => f.code == "partition_moved"
+    }
+}
+
 priv fn exported(mut p: Part, snap: kv.Snapshot, range: Range) -> Vec<(Vec<u8>, Vec<u8>)> needs { std.sys.Fs } {
     (p.read_export(snap, range, 1, collection_prefix(TAG_DOC, 0).view_of(), 0) ?? ([], .None)).0
 }
@@ -175,6 +186,8 @@ test "after a split, a backup reads every document exactly once" {
         let at: u64 = 0x8000_0000_0000_0000
         let (before, _, _) = p.pin()
         let split = (try p.execute([.Some(.Split { child: 9, at })], .None)) is .Ok(_)
+        // Whoever still uses the old map must not skip the other half.
+        let refused = p.is_refused(at)
         let (after, _, _) = p.pin()
         // Pinned before the split: still everything. Pinned after it: the leftovers belong to somebody else.
         let all = exported(mut p, before, Range {})
@@ -183,7 +196,7 @@ test "after a split, a backup reads every document exactly once" {
         let again = exported(mut p, before, Range {})
         p.unpin(move before)
         p.unpin(move after)
-        assert split && trimmed && all.len() == 60 && again == all
+        assert refused && split && trimmed && all.len() == 60 && again == all
         assert own.len() == [i for i in 0..60 if pk_hash("k$i") < at].len() && own.len() < 60
     }
 }

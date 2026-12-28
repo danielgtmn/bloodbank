@@ -13,6 +13,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 RAFT, HARNESS = "raft/raft.blood", "raft/cluster_tests.blood"
 SIM = ["src/raft", "-k", "simulation"]
 SPLIT = ["src/split_tests.blood"]
+BACKUP = ["src/export_tests.blood"]
 RULES = ["src/raft/raft_tests.blood"]
 # name, file, old, new, tests
 MUTANTS = [
@@ -53,6 +54,13 @@ MUTANTS = [
     ("split: new partition counts from zero", "partition.blood", "    p.counter = counter\n    let batch", "    let batch", SPLIT),
     ("split: position forgets the other half", "engine.blood", "        for m in c.marks { marks.push(m.clone()) }\n", "", SPLIT),
     ("split: old tokens skip the new partition", "session.blood", "if found { s.floor(from) } else { 0 }", "0", SPLIT),
+    ("backup: split goes unnoticed", "partition.blood", "    if !p.range.contains(first) { fail moved() }\n", "", BACKUP),
+    ("backup: leftovers of a split included", "partition.blood", "if doc.is_expired(now) || !is_own(range, e.key.view_of()[5..]) { continue }", "if doc.is_expired(now) { continue }", BACKUP),
+    ("backup: reads the current state", "partition.blood", "for e in p.db.scan_at(.Some(at.view_of()), .Some(end.view_of()), snap)? {", "let _ = snap.seq()\n        for e in p.db.scan(.Some(at.view_of()), .Some(end.view_of()))? {", BACKUP),
+    ("backup: large pieces are cut off", "partition.blood", "if sent >= PAGE_BYTES { return (out, .Some(after_key(e.key))) }", "if sent >= PAGE_BYTES { break }", BACKUP),
+    ("backup: later collections included", "partition.blood", "if at[0] != TAG_DOC || id > known", "if at[0] != TAG_DOC || id > known + 1", BACKUP),
+    ("backup: expiry starts over", "export.blood", "(expires - now - 1) / 1000 + 1", "(expires - now - 1) / 1000 + 100", BACKUP),
+    ("backup: pins are never released", "export.blood", ".Some(last) => !is_old(last)", ".Some(_) => true", BACKUP),
     ("partition: leftovers in the index", "partition.blood", ".Less => { batch.delete(old[i]); i += 1 }", ".Less => { i += 1 }", []),
     ("partition: other partition keys", "partition.blood", "if std.bytes.starts_with(key[tail..], plan.tail)", "if true", []),
     ("partition: batch not rolled back", "partition.blood", ".Some(doc) => pending.docs.insert(key, doc)", ".Some(_) => {}", []),

@@ -30,7 +30,8 @@ class Server:
         self.process = subprocess.Popen([BINARY, "--data", data, "--port", str(self.port), *args], stderr=subprocess.PIPE, text=True)
         # A failed test must not leave its servers behind.
         atexit.register(self.process.kill)
-        for _ in range(200):
+        # The first start creates every partition with several syncs, which takes a while on a busy disk.
+        for _ in range(1200):
             try:
                 if call(self.port, "GET", "/health")[0] == 200:
                     return

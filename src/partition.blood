@@ -661,6 +661,13 @@ pub fn Part.sync(mut p: Part) needs { std.sys.Fs } fails { kv.Error } {
 /// Pins the current state so it can be copied at leisure. [[Part.unpin]] follows afterwards.
 pub fn Part.pin(mut p: Part) -> (kv.Snapshot, Mark, raft.Config) { (p.db.snapshot(), p.applied, p.config) }
 
+/// Pins everything from hash `first` on for a backup, and says up to where that goes.
+pub fn Part.pin_from(mut p: Part, first: u64) -> (kv.Snapshot, Range) fails { Fault } {
+    // Checked together with pinning: a split in between would leave a gap in the backup.
+    if !p.range.contains(first) { fail moved() }
+    (p.db.snapshot(), Range { first, last: p.range.last })
+}
+
 pub fn Part.unpin(mut p: Part, move snap: kv.Snapshot) {
     // If the data was swapped in the meantime, the pin belongs to the old data, which is about to close.
     match move p.db.release_snapshot(move snap) {

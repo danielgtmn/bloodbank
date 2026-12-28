@@ -83,8 +83,7 @@ priv fn pin_lost() -> Fault {
 /// Pins the state of a partition. Only [[Engine.serve]] and local reads get here, so it is up to date.
 pub fn Engine.pin_export(e: Engine, partition: u64, first: u64, known: u32) -> Reply needs { std.sys.Clock } fails { Fault } {
     if e.exports.with({ mut all => all.len_linear() }) >= MAX_EXPORTS { fail busy() }
-    let range = Range { first, last: e.lanes[partition].part.with { mut p => p.range().last } }
-    let (snap, _, _) = e.lanes[partition].part.with { mut p => p.pin() }
+    let (snap, range) = e.lanes[partition].part.with { mut p => p.pin_from(first)? }
     let used = now_ms()
     // Unique even across restarts, so an old position never finds somebody else's pin.
     let start = wall_ms() * 1024

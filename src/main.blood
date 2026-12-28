@@ -137,7 +137,10 @@ priv fn run_task(args: Cli) needs { std.sys.Host, std.tasks.Tasks } fails { Stop
     let done = provide { http.DnsLookup } {
         provide { http.Client.Reactor(config) } {
             try {
-                if what == "backup" { "Saved ${save_backup(r, path)?} documents to $path." } else {
+                if what == "backup" {
+                    let s = save_backup(r, path)?
+                    "Saved ${s.documents} documents to $path.${if s.repeated > 0 { " A server went away in between, so ${s.repeated} times part of it was read again." } else { "" }}"
+                } else {
                     let n = load_backup(r, path)?
                     "Restored ${n.written} documents${if n.expired > 0 { ", left out ${n.expired} that have expired" } else { "" }}."
                 }
