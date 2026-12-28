@@ -427,9 +427,10 @@ priv fn examine(own: Range, q: Query, c: Collection, plan: Plan, key: [u8], doc_
     let sort_key: Vec<u8> = []
     let v: std.json.Value = .Null
     let grouped = match q.grouping { .Some(g) => g.reads_fields(), .None => false }
-    if q.filters.len() > 0 || q.order is .Some(_) || grouped {
+    let unsure = q.filters.len() > 0 && !plan.is_exact
+    if unsure || q.order is .Some(_) || grouped {
         v = std.json.Value.parse(doc.text) catch { _ => fail storage_fault(.Corrupt) }
-        if !q.matches(v) || !plan.is_first_entry(c, v, key) { return .None }
+        if unsure && (!q.matches(v) || !plan.is_first_entry(c, v, key)) { return .None }
         if q.order is .Some(o) { sort_key = o.key(v, doc_tail) }
     }
     if q.grouping is .Some(g) {
