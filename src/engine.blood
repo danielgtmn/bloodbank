@@ -868,6 +868,12 @@ pub fn Engine.after_move(e: Engine, fault: Fault, end: u64) needs { std.sys.Fs, 
 pub fn Engine.write(e: Engine, move w: Write) -> (u64, Vec<Written>) needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Fault } {
     let end = now_ms() + ROUTE_MS
     let hash = pk_hash(w.pk)
+    if !e.clustered() {
+        // Nothing ever moves here, so there is nothing to repeat and no need for a copy.
+        let (at, _) = e.find(hash)
+        let .Written(all) = e.run(at, .Write(move w))? else { fail unknown_outcome() }
+        return (at, all)
+    }
     loop {
         let (at, _) = e.find(hash)
         match move (try e.run(at, .Write(w.clone()))) {
