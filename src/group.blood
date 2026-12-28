@@ -18,9 +18,13 @@ priv const RETIRE_CHECKS: u64 = 25
 priv const CHUNK_ENTRIES: u64 = 5000
 priv const CHUNK_BYTES: u64 = 2_097_152
 
+/// Who waits for the outcome of a command: a thread of this server, or one of server `server`.
+@derive(Copy)
+pub struct Caller { pub ticket: Ticket, pub server: Option<u64> = .None }
+
 pub enum Event {
     Peer(raft.Message)
-    Propose { command: Vec<u8>, ticket: Ticket }
+    Propose { command: Vec<u8>, by: Caller }
     /// Answers once a read would see everything that is committed now.
     Barrier { ticket: Ticket }
     /// Transferred data is complete in `state`.
@@ -54,7 +58,7 @@ priv fn Incoming.keep(mut i: Incoming, move db: kv.KvDb) needs { std.sys.Fs } {
 
 /// A proposed command whose result somebody is waiting for.
 @derive(Copy)
-priv struct Promised { index: u64, term: u64, ticket: Ticket }
+priv struct Promised { index: u64, term: u64, by: Caller }
 
 /// Reads that wait for the same confirmation or the same entry.
 priv struct Readers { at: u64, tickets: Vec<Ticket> }
@@ -76,6 +80,10 @@ priv struct Desk {
     applied_bytes: u64 = 0
 }
 
+priv fn Engine.tell(e: Engine, who: Caller, move reply: Reply) {
+    match who.server { .None => e.waiters.answer(who.ticket, reply), .Some(to) => e.peers.send(to, .Reply { ticket: who.ticket, reply }) }
+}
+
 priv fn Engine.answer_all(e: Engine, mut tickets: Vec<Ticket>, reply: Reply) {
     for t in tickets { e.waiters.answer(t, reply.clone()) }
     tickets.clear()
@@ -90,7 +98,10 @@ pub fn Engine.run_group(e: Engine, partition: u64) needs { std.sys.Fs, std.sys.N
     // Whoever still waits gets an answer that is certainly true: nothing was proposed.
     let left: Vec<Event> = []
     let _ = e.lanes[partition].events.drain(mut left)
-    for ev in left { if ev is .Propose { ticket, .. } | .Barrier { ticket } { e.waiters.answer(ticket, .NotLeader(.None)) } }
+    for ev in left {
+        if ev is .Propose { by, .. } { e.tell(by, .NotLeader(.None)) }
+        if ev is .Barrier { ticket } { e.waiters.answer(ticket, .NotLeader(.None)) }
+    }
     e.lanes[partition].set_leader(.None)
     e.lanes[partition].set_lead(.None)
     e.lanes[partition].set_active(false)
@@ -166,13 +177,13 @@ priv fn Engine.take_events(e: Engine, mut d: Desk, mut r: raft.Raft, mut journal
     needs { std.sys.Fs } fails { kv.Error }
 {
     let commands: Vec<Vec<u8>> = []
-    let tickets: Vec<Ticket> = []
+    let callers: Vec<Caller> = []
     for ev in move std.mem.take(mut events) {
         match move ev {
             .Peer(m) => r.receive(m)
-            .Propose { command, ticket } => {
+            .Propose { command, by } => {
                 commands.push(command)
-                tickets.push(ticket)
+                callers.push(by)
             }
             .Barrier { ticket } => d.barriers.push(ticket)
             .Installed { state, mark, config, ticket } => {
@@ -188,8 +199,8 @@ priv fn Engine.take_events(e: Engine, mut d: Desk, mut r: raft.Raft, mut journal
     }
     let leader = r.leader
     match r.propose(move commands) {
-        .Some(first) => for i in 0..tickets.len() { d.pending.push(Promised { index: first + i, term: r.term, ticket: tickets[i] }) }
-        .None => e.answer_all(mut tickets, .NotLeader(leader))
+        .Some(first) => for i in 0..callers.len() { d.pending.push(Promised { index: first + i, term: r.term, by: callers[i] }) }
+        .None => for who in callers { e.tell(who, .NotLeader(leader)) }
     }
     if r.role != .Leader {
         e.answer_all(mut d.barriers, .NotLeader(leader))
@@ -241,7 +252,7 @@ priv fn Engine.apply(e: Engine, mut d: Desk, r: raft.Raft) needs { std.sys.Fs, s
         for w in d.pending {
             if w.index > end { kept.push(w); continue }
             // A different term means the proposal was replaced and definitely did not take effect.
-            e.waiters.answer(w.ticket, if r.term_at(w.index) != w.term { .NotLeader(r.leader) } else {
+            e.tell(w.by, if r.term_at(w.index) != w.term { .NotLeader(r.leader) } else {
                 match results[w.index - applied - 1] { .Ok(o) => .Outcome(o.clone()), .Err(f) => .Failed(f.clone()) }
             })
         }
@@ -306,7 +317,7 @@ priv fn Engine.install(e: Engine, mut d: Desk, mut r: raft.Raft, mut journal: Jo
     e.lanes[d.partition].part.with { mut p => p.set_config(config) }
     if d.partition == e.meta() { e.reload_catalog() }
     // There is no way to tell here whether these proposals are part of the new data.
-    for w in d.pending { if w.index <= mark.index { e.waiters.answer(w.ticket, .Failed(unknown_outcome())) } }
+    for w in d.pending { if w.index <= mark.index { e.tell(w.by, .Failed(unknown_outcome())) } }
     d.pending.retain { w => w.index > mark.index }
 }
 
@@ -567,6 +578,15 @@ pub fn Engine.on_frame(e: Engine, from: u64, move f: Frame) needs { std.sys.Net 
                 return
             }
             let _ = e.lanes[partition].events.try_send(.Peer(message))
+        }
+        // Goes straight to the group, which also answers. Otherwise a thread would have to wait for each one,
+        // and there are only so many.
+        .Request { ticket, request: .Run { partition, command } } => {
+            if partition >= e.lanes.len_linear() || !e.hosts(partition) {
+                e.peers.send(from, .Reply { ticket, reply: .NotLeader(.None) })
+            } else if e.lanes[partition].events.try_send(.Propose { command, by: Caller { ticket, server: .Some(from) } }) is .Err(_) {
+                e.peers.send(from, .Reply { ticket, reply: .Failed(busy()) })
+            }
         }
         .Request { ticket, request } => if e.inbound.try_send(Inbound { from, ticket, request }) is .Err(_) {
             e.peers.send(from, .Reply { ticket, reply: .Failed(busy()) })

@@ -567,7 +567,7 @@ pub fn Engine.serve(e: Engine, q: Request, sender: u64) -> Reply needs { std.sys
     match q {
         .Run { partition, command } => {
             if partition >= e.lanes.len_linear() || !e.hosts(partition) { return .NotLeader(.None) }
-            e.submit(partition, { ticket => .Propose { command: command.clone(), ticket } }) ?? .Failed(unknown_outcome())
+            e.submit(partition, { ticket => .Propose { command: command.clone(), by: Caller { ticket } } }) ?? .Failed(unknown_outcome())
         }
         .Read { partition, ask, vouch } => {
             if partition >= e.lanes.len_linear() || !e.hosts(partition) { return .NotLeader(.None) }
