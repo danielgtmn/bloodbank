@@ -10,6 +10,8 @@ pub enum Command {
     Purge { id: u32 }
     /// Hands all hashes from `at` on to partition `child`, which has to exist by then.
     Split { child: u64, at: u64 }
+    /// Documents from a backup. Each one is written on its own, so repeating the command does no harm.
+    Restore(Vec<Write>)
     // Only in the partition that manages the collections.
     Create(CollectionInfo)
     Drop { name: str }
@@ -69,28 +71,60 @@ priv fn read_collection(mut r: Reader) -> Collection fails { std.Malformed } {
     Collection.decode(r.text()?) catch { _ => fail std.Malformed { at: 0 } }
 }
 
+priv fn put_write(mut b: std.bytes.Bytes, w: Write) {
+    put_bytes(mut b, w.collection.encode())
+    put_bytes(mut b, w.pk)
+    b.push_u64_be(w.now)
+    b.push_u32_be(w.changes.len().to_u32())
+    for ch in w.changes {
+        b.push_byte(action_code(ch.action))
+        put_bytes(mut b, ch.id)
+        put_guard(mut b, ch.guard)
+        match ch.doc {
+            .Some(d) => {
+                b.push_byte(1)
+                b.push_u64_be(d.ttl)
+                put_bytes(mut b, d.text)
+            }
+            .None => b.push_byte(0)
+        }
+    }
+}
+
+priv fn read_write(mut r: Reader) -> Write fails { std.Malformed } {
+    let c = read_collection(mut r)?
+    let pk = r.text()?
+    let now = r.u64()?
+    let n = r.count(MAX_CHANGES)?
+    let changes: Vec<Change> = []
+    for _ in 0..n {
+        let action = read_action(mut r)?
+        let id = r.text()?
+        let guard = read_guard(mut r)?
+        let doc: Option<Document> = .None
+        if r.bool()? {
+            let ttl = r.u64()?
+            let text = r.text()?
+            // The index is computed here instead of being sent along: fewer bytes, same result.
+            let entries = index_entries(text, c, pk, id)
+            doc = .Some(Document { id: id.clone(), pk: pk.clone(), ttl, text, entries })
+        }
+        changes.push(Change { action, id, doc, guard })
+    }
+    Write { collection: c, pk, changes, now }
+}
+
 pub fn Command.encode(c: Command) -> Vec<u8> {
     let b = std.bytes.Bytes.new()
     match c {
         .Write(w) => {
             b.push_byte(0)
-            put_bytes(mut b, w.collection.encode())
-            put_bytes(mut b, w.pk)
-            b.push_u64_be(w.now)
-            b.push_u32_be(w.changes.len().to_u32())
-            for ch in w.changes {
-                b.push_byte(action_code(ch.action))
-                put_bytes(mut b, ch.id)
-                put_guard(mut b, ch.guard)
-                match ch.doc {
-                    .Some(d) => {
-                        b.push_byte(1)
-                        b.push_u64_be(d.ttl)
-                        put_bytes(mut b, d.text)
-                    }
-                    .None => b.push_byte(0)
-                }
-            }
+            put_write(mut b, w)
+        }
+        .Restore(all) => {
+            b.push_byte(8)
+            b.push_u32_be(all.len().to_u32())
+            for w in all { put_write(mut b, w) }
         }
         .Expire { collection, now } => {
             b.push_byte(1)
@@ -110,28 +144,7 @@ pub fn Command.encode(c: Command) -> Vec<u8> {
 pub fn Command.decode(raw: [u8]) -> Command fails { std.Malformed } {
     let r = Reader.new(raw)
     let out: Command = match r.u8()? {
-        0 => {
-            let c = read_collection(mut r)?
-            let pk = r.text()?
-            let now = r.u64()?
-            let n = r.count(MAX_CHANGES)?
-            let changes: Vec<Change> = []
-            for _ in 0..n {
-                let action = read_action(mut r)?
-                let id = r.text()?
-                let guard = read_guard(mut r)?
-                let doc: Option<Document> = .None
-                if r.bool()? {
-                    let ttl = r.u64()?
-                    let text = r.text()?
-                    // The index is computed here instead of being sent along: fewer bytes, same result.
-                    let entries = index_entries(text, c, pk, id)
-                    doc = .Some(Document { id: id.clone(), pk: pk.clone(), ttl, text, entries })
-                }
-                changes.push(Change { action, id, doc, guard })
-            }
-            .Write(Write { collection: c, pk, changes, now })
-        }
+        0 => .Write(read_write(mut r)?)
         1 => {
             let collection = read_collection(mut r)?
             .Expire { collection, now: r.u64()? }
@@ -141,6 +154,10 @@ pub fn Command.decode(raw: [u8]) -> Command fails { std.Malformed } {
         4 => .Drop { name: r.text()? }
         5 => .Forget { id: r.u32()? }
         6 => .Split { child: r.u64()?, at: r.u64()? }
+        8 => {
+            let n = r.count(MAX_CHANGES)?
+            .Restore([read_write(mut r)? for _ in 0..n])
+        }
         7 => .Change(std.json.decode<MapChange>(r.text()?) catch { _ => fail std.Malformed { at: 0 } })
         _ => fail std.Malformed { at: 0 }
     }

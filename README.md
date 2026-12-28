@@ -14,6 +14,7 @@ A distributed document database written in [Blood](https://github.com/anomalyco/
 - **Clusters that grow and shrink while running**: add and remove servers, split and move partitions
 - **Read-only copies**, for example in another region
 - **ETags** for optimistic locking, **expiring documents** (TTL) and a **change feed**
+- **Backup and restore** while the database is running, into a database of any size or a later version
 - One binary, plain HTTP and JSON
 
 ## Quick start
@@ -95,6 +96,24 @@ Do not stop it before that.
 
 Splitting stops the affected partition while it is copied: about 10 seconds for 150,000 small documents on a busy laptop.
 It is better to split early or to start with enough partitions. Moving partitions does not stop anything.
+
+## Backup and restore
+
+Both work over HTTP with a running database, a single server as well as a cluster:
+
+```sh
+./bbank backup monday.backup --server http://localhost:7070
+./bbank restore monday.backup --server http://localhost:7080
+```
+
+- Clients can keep reading and writing during a backup. Batches are never saved in part, but documents with different
+  partition keys may be saved a few moments apart.
+- Restoring needs a database without the collections from the file, and nobody should write to them until it is done.
+  The number of partitions and servers does not matter. **To update to a version with a different data format**, back up with
+  the old version and restore with the new one.
+- A damaged or incomplete file is refused before anything is written.
+- The file contains all documents as plain JSON lines, unencrypted. `gzip` makes it a lot smaller.
+- With a key, set `BLOODBANK_KEY` for these commands as well.
 
 ## API
 
@@ -220,7 +239,7 @@ That is what most of the work went into:
   It also grows a cluster from one server to five, splits and moves partitions and removes the first server, all under
   load.
 - Random queries are compared with a full scan.
-- **41 bugs are planted on purpose** to prove that the tests notice them.
+- **48 bugs are planted on purpose** to prove that the tests notice them.
 
 None of this covers power loss, failing disks or months of operation. [Details](docs/architecture.md#tests).
 
@@ -229,7 +248,7 @@ None of this covers power loss, failing disks or months of operation. [Details](
 ```sh
 blood test                          # unit tests, model checking, simulation
 python3 tests/e2e.py ./bbank        # HTTP from start to finish, with kill -9
-python3 tests/chaos.py ./bbank      # cluster under failures
+python3 tests/chaos.py ./bbank      # cluster and backups under failures
 python3 tests/mutants.py            # plants bugs, the tests must find them
 bench/run.sh                        # comparison with MongoDB, needs Docker and Go
 ```

@@ -1,11 +1,15 @@
 """Tests a cluster of three real processes while servers are killed, frozen and cut off.
 
-    python3 tests/chaos.py ./bbank [seconds]
+    python3 tests/chaos.py ./bbank [seconds [job]]
 
 Every key has exactly one writer with increasing numbers. For every strong read this determines the lowest
 and highest value it may see, no matter which server answers.
 """
+import atexit
+import base64
+import concurrent.futures
 import http.client
+import http.server
 import json
 import os
 import random
@@ -79,13 +83,15 @@ class Cluster:
         self.partitions = partitions
         self.running = [None] * (size + later)
         self.log = open(os.path.join(self.folder, "log"), "a")
+        # A failed test must not leave its servers behind.
+        atexit.register(lambda: [p.kill() for p in self.running if p and p.poll() is None])
         for i in range(size):
             self.start(i)
 
     def start(self, i):
         self.running[i] = subprocess.Popen(
             [BINARY, "--data", f"{self.folder}/d{i}", "--port", str(self.ports[i]), "--peers", self.peers, "--id", str(i), "--peer-port", str(self.network.real[i]), "--partitions", str(self.partitions)],
-            stderr=self.log, env={**os.environ, "BLOODBANK_KEY": "secret"})
+            stdout=subprocess.DEVNULL, stderr=self.log, env={**os.environ, "BLOODBANK_KEY": "secret"})
 
     def status(self, i):
         return self.call(i, "GET", "/status")[1]
@@ -143,7 +149,7 @@ def everything(cluster, i, level, coll="c"):
 def failures():
     """Kill, freeze and cut off servers in turn, never two at once."""
     c = Cluster()
-    c.until("Start", lambda: c.call(0, "POST", "/collections", {"name": "c", "partition_key": "pk"})[0] in (201, 409))
+    c.until("start", lambda: c.call(0, "POST", "/collections", {"name": "c", "partition_key": "pk"})[0] in (201, 409), seconds=120)
     stop = time.time() + SECONDS
     lock = threading.Lock()
     acked, tried, problems = {}, {}, []
@@ -258,7 +264,7 @@ def failures():
 def left_behind():
     """A server is missing for so long that the log has been compacted. It needs all the data."""
     c = Cluster(partitions=2)
-    c.until("Start", lambda: c.call(0, "POST", "/collections", {"name": "c", "partition_key": "pk"})[0] in (201, 409))
+    c.until("start", lambda: c.call(0, "POST", "/collections", {"name": "c", "partition_key": "pk"})[0] in (201, 409), seconds=120)
     c.call(0, "PUT", "/collections/c/docs/old?pk=p", {"id": "old", "pk": "p"})
     c.until("all have the beginning", lambda: ("p", "old") in everything(c, 2, "eventual"))
     c.signal(2, signal.SIGKILL)
@@ -287,7 +293,7 @@ def left_behind():
 def sessions_and_minority():
     """Read levels, and no confirmation without a majority."""
     c = Cluster(partitions=3)
-    c.until("Start", lambda: c.call(1, "POST", "/collections", {"name": "c", "partition_key": "pk"})[0] in (201, 409))
+    c.until("start", lambda: c.call(1, "POST", "/collections", {"name": "c", "partition_key": "pk"})[0] in (201, 409), seconds=120)
     token = ""
     for n in range(300):
         i = n % 3
@@ -328,7 +334,7 @@ def sessions_and_minority():
 def many_servers():
     """Five servers with a vote, each partition on three of them, plus a read-only copy of everything."""
     c = Cluster(partitions=5, size=6, read_only=1)
-    c.until("start", lambda: c.call(5, "POST", "/collections", {"name": "c", "partition_key": "pk"})[0] in (201, 409))
+    c.until("start", lambda: c.call(5, "POST", "/collections", {"name": "c", "partition_key": "pk"})[0] in (201, 409), seconds=120)
     for n in range(120):
         status = c.call(n % 6, "PUT", f"/collections/c/docs/{n}?pk=p{n % 40}", {"id": str(n), "pk": f"p{n % 40}", "n": n})[0]
         if status != 201:
@@ -364,7 +370,7 @@ def is_settled(status):
 def growing_and_shrinking():
     """Starts with one server, then servers join and leave and partitions split and move, all under load."""
     c = Cluster(partitions=2, size=1, later=4)
-    c.until("start", lambda: c.call(0, "POST", "/collections", {"name": "c", "partition_key": "pk"})[0] in (201, 409))
+    c.until("start", lambda: c.call(0, "POST", "/collections", {"name": "c", "partition_key": "pk"})[0] in (201, 409), seconds=120)
     c.call(0, "POST", "/collections", {"name": "fixed", "partition_key": "pk"})
     total = 400
     for n in range(total):
@@ -550,6 +556,154 @@ def growing_and_shrinking():
     return counts
 
 
+def backups():
+    """Saves and restores while servers are killed, partitions split and clients write."""
+    c = Cluster(partitions=5)
+    c.until("start", lambda: c.call(0, "POST", "/collections", {"name": "c", "partition_key": "pk"})[0] in (201, 409), seconds=120)
+    c.until("second collection", lambda: c.call(0, "POST", "/collections", {"name": "fixed", "partition_key": "pk", "exclude": ["fill"]})[0] in (201, 409))
+    fill, total = "x" * 300_000, 120
+    for n in range(total):
+        c.until("fill", lambda: c.call(0, "PUT", f"/collections/fixed/docs/{n}?pk=k{n}", {"id": str(n), "pk": f"k{n}", "n": n, "fill": fill})[0] in (200, 201))
+    done, lock, problems = threading.Event(), threading.Lock(), []
+    acked, tried = {}, {}
+
+    def writer(w):
+        n = 0
+        while not done.is_set():
+            n += 1
+            with lock:
+                tried[f"w{w}"] = n
+            ops = [{"op": "upsert", "document": {"id": i, "pk": f"w{w}", "n": n}} for i in ("a", "b")]
+            try:
+                status = c.call(0, "POST", "/collections/c/batch", {"partition_key": f"w{w}", "operations": ops})[0]
+            except (OSError, http.client.HTTPException) as e:
+                problems.append(repr(e))
+                return
+            if status == 200:
+                with lock:
+                    acked[f"w{w}"] = n
+            elif status not in (503, 504):
+                problems.append(f"write returns {status}")
+
+    def killer(cluster, stop):
+        """Server 0 stays, because the program talks to it."""
+        while not stop.is_set():
+            victim = random.choice((1, 2))
+            cluster.signal(victim, signal.SIGKILL)
+            cluster.running[victim].wait()
+            time.sleep(random.uniform(0.1, 1))
+            cluster.start(victim)
+            stop.wait(random.uniform(1, 3))
+        cluster.until("all ready", lambda: all(cluster.call(i, "GET", "/health")[0] == 200 for i in range(3)))
+
+    armed = threading.Event()
+
+    class Relay(http.server.BaseHTTPRequestHandler):
+        """Sits between the program and server 0. Kills the server that holds the pinned state in the middle of a partition."""
+
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            conn = http.client.HTTPConnection("127.0.0.1", c.ports[0], timeout=20)
+            conn.request("POST", self.path, body, {k: v for k, v in self.headers.items() if k in ("Content-Type", "Authorization")})
+            reply = conn.getresponse()
+            data = reply.read()
+            conn.close()
+            token = reply.headers.get("Backup-Position")
+            if token and armed.is_set() and reply.headers["Backup-Partition-Done"] == "false":
+                holder = int.from_bytes(base64.urlsafe_b64decode(token + "=" * (-len(token) % 4))[13:21], "big")
+                if holder != 0:
+                    armed.clear()
+                    c.signal(holder, signal.SIGKILL)
+                    c.running[holder].wait()
+                    c.start(holder)
+            self.send_response(reply.status)
+            for k in ("Content-Type", "Backup-Position", "Backup-Partition-Done", "Backup-Documents"):
+                if reply.headers.get(k):
+                    self.send_header(k, reply.headers[k])
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *args):
+            pass
+
+    relay = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Relay)
+    threading.Thread(target=relay.serve_forever, daemon=True).start()
+
+    def tool(port, *args):
+        r = subprocess.run([BINARY, *args, "--server", f"127.0.0.1:{port}"], capture_output=True, text=True, timeout=120, env={**os.environ, "BLOODBANK_KEY": "secret"})
+        if r.returncode:
+            raise SystemExit(f"ERROR: {args[0]} fails: {r.stderr}")
+        return r.stderr
+
+    def read(file):
+        docs = [json.loads(line) for line in open(file, encoding="utf-8").readlines()[1:-1]]
+        found = {(d["collection"], d["document"]["pk"], d["document"]["id"]): d["document"] for d in docs}
+        if len(found) != len(docs):
+            raise SystemExit(f"ERROR: {len(docs) - len(found)} documents are in the backup twice")
+        return found
+
+    threads = [threading.Thread(target=writer, args=(w,), daemon=True) for w in range(10)]
+    for t in threads:
+        t.start()
+    c.until("everybody has written", lambda: len(acked) == 10)
+    end, rounds, repeated = time.time() + SECONDS, 0, 0
+    try:
+        while time.time() < end or rounds < 4 or not repeated:
+            if time.time() > end + 90:
+                raise SystemExit("ERROR: no backup was ever interrupted, the test checks nothing")
+            if rounds in (1, 2):
+                c.call(0, "POST", f"/cluster/partitions/{rounds}/split")
+            with lock:
+                low = dict(acked)
+            file = f"{c.folder}/backup-{rounds}"
+            if rounds % 2:
+                armed.set()
+            repeated += "read again" in tool(relay.server_port, "backup", file)
+            armed.clear()
+            with lock:
+                high = dict(tried)
+            docs = read(file)
+            if [docs.get(("fixed", f"k{n}", str(n)), {}).get("n") for n in range(total)] != list(range(total)):
+                raise SystemExit("ERROR: documents that never change are missing in the backup")
+            for w, n in low.items():
+                a, b = (docs.get(("c", w, i), {"n": 0})["n"] for i in ("a", "b"))
+                if a != b or not n <= a <= high[w]:
+                    raise SystemExit(f"ERROR: backup has {a} and {b} for {w}, confirmed was {n}, attempted {high[w]}")
+            rounds += 1
+            if problems:
+                raise SystemExit(f"ERROR: {problems[:3]}")
+    finally:
+        done.set()
+        for t in threads:
+            t.join()
+    relay.shutdown()
+    c.until("all ready", lambda: all(c.call(i, "GET", "/health")[0] == 200 for i in range(3)))
+    if len(c.status(0)["partitions"]) < 6:
+        raise SystemExit("ERROR: nothing was split")
+    c.close()
+
+    # Into another cluster that has failures as well.
+    other = Cluster(partitions=3)
+    other.until("start", lambda: other.call(0, "GET", "/collections")[0] == 200, seconds=120)
+    stop = threading.Event()
+    k = threading.Thread(target=killer, args=(other, stop), daemon=True)
+    k.start()
+    try:
+        tool(other.ports[0], "restore", file)
+    finally:
+        stop.set()
+        k.join()
+    for coll in ("c", "fixed"):
+        got = {}
+        other.until("readable", lambda: isinstance(got.update(r=everything(other, 1, "strong", coll)) or got["r"], dict))
+        want = {k[1:]: v for k, v in docs.items() if k[0] == coll}
+        if {k: {f: x for f, x in v.items() if f != "_etag"} for k, v in got["r"].items()} != want:
+            raise SystemExit(f"ERROR: \"{coll}\" differs after restoring")
+    other.close()
+    return f"{rounds} backups, {repeated} of them interrupted"
+
+
 if __name__ == "__main__":
     failed = []
 
@@ -560,10 +714,10 @@ if __name__ == "__main__":
             failed.append(name)
             print(name, "FAILED:", repr(e), flush=True)
 
-    jobs = [("failures", failures), ("straggler", left_behind), ("sessions and majority", sessions_and_minority), ("many servers", many_servers), ("growing and shrinking", growing_and_shrinking)]
-    threads = [threading.Thread(target=guarded, args=j) for j in jobs]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
+    jobs = [("failures", failures), ("straggler", left_behind), ("sessions and majority", sessions_and_minority), ("many servers", many_servers), ("growing and shrinking", growing_and_shrinking), ("backups", backups)]
+    if len(sys.argv) > 3:
+        jobs = [j for j in jobs if j[0] == sys.argv[3]]
+    # Two at a time: together they would start 19 servers at once, and the first start is hard on the disk.
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        list(pool.map(lambda j: guarded(*j), jobs))
     sys.exit(1 if failed else 0)

@@ -20,6 +20,10 @@ pub enum Reply {
     Doc { doc: Option<Stored>, counter: u64 }
     Page { page: Step.Page, counter: u64 }
     Catalog(Vec<str>)
+    /// The state for a backup is pinned on `server`. `range` is what it covers.
+    Pinned { server: u64, export: u64, range: Range }
+    /// Stored entries, and where the next piece begins.
+    Entries { entries: Vec<(Vec<u8>, Vec<u8>)>, next: Option<Vec<u8>> }
 }
 
 priv struct Seat { stamp: u64, reply: Option<Reply> }

@@ -6,6 +6,9 @@ priv const BLOB_BYTES: u64 = 1024
 /// A step reads at most this many keys before it releases the partition again.
 priv const STEP_KEYS: u64 = 256
 priv const STEP_DOCS: u64 = 1000
+/// A piece of a backup reads about this much before it releases the partition again.
+priv const EXPORT_KEYS: u64 = 5000
+priv const EXPORT_BYTES: u64 = 2_097_152
 /// A cleanup command removes at most this many keys or documents.
 priv const CLEAN_STEP: u64 = 1000
 /// A page ends as soon as its documents are this large.
@@ -179,6 +182,11 @@ pub fn Part.execute(mut p: Part, commands: [Option<Command>], last: Option<Mark>
         match commands[i] {
             .None => out.push(.Ok(.Done))
             .Some(.Write(w)) => out.push(match move (try p.apply(w, mut pending)) { .Ok(all) => .Ok(.Written(all)), .Err(f) => .Err(f) })
+            .Some(.Restore(all)) => {
+                let bad: Option<Fault> = .None
+                for w in all { if (try p.apply(w, mut pending)) is .Err(f) { bad = .Some(f.clone()) } }
+                out.push(match move bad { .Some(f) => .Err(f), .None => .Ok(.Done) })
+            }
             .Some(other) => {
                 // These commands read the data themselves, so everything before them must be written.
                 p.flush_group(mut pending, .None, before)?
@@ -216,7 +224,7 @@ priv fn Part.write(mut p: Part, mut batch: kv.WriteBatch, mark: Option<Mark>, be
 
 priv fn Part.special(mut p: Part, c: Command, mut batch: kv.WriteBatch) -> Outcome needs { std.sys.Fs } fails { Fault } {
     match c {
-        .Write(_) => .Done
+        .Write(_) | .Restore(_) => .Done
         .Expire { collection, now } => p.expire(collection, now, mut batch)?
         .Purge { id } => .More(p.purge(id, mut batch) catch { e => fail storage_fault(e) })
         .Create(info) => {
@@ -653,6 +661,13 @@ pub fn Part.sync(mut p: Part) needs { std.sys.Fs } fails { kv.Error } {
 /// Pins the current state so it can be copied at leisure. [[Part.unpin]] follows afterwards.
 pub fn Part.pin(mut p: Part) -> (kv.Snapshot, Mark, raft.Config) { (p.db.snapshot(), p.applied, p.config) }
 
+/// Pins everything from hash `first` on for a backup, and says up to where that goes.
+pub fn Part.pin_from(mut p: Part, first: u64) -> (kv.Snapshot, Range) fails { Fault } {
+    // Checked together with pinning: a split in between would leave a gap in the backup.
+    if !p.range.contains(first) { fail moved() }
+    (p.db.snapshot(), Range { first, last: p.range.last })
+}
+
 pub fn Part.unpin(mut p: Part, move snap: kv.Snapshot) {
     // If the data was swapped in the meantime, the pin belongs to the old data, which is about to close.
     match move p.db.release_snapshot(move snap) {
@@ -685,6 +700,48 @@ pub fn Part.read_pinned(mut p: Part, snap: kv.Snapshot, from: [u8], max_entries:
     let out: Vec<(Vec<u8>, Vec<u8>)> = []
     for e in p.db.scan_at(.Some(from), to, snap)? { out.push((e.key.clone(), e.value.clone())) }
     (out, end)
+}
+
+/// Documents of the pinned state that belong to the hashes of `range`, starting at `from`, in collections
+/// up to number `known`. The second value is where the next piece begins.
+pub fn Part.read_export(mut p: Part, snap: kv.Snapshot, range: Range, known: u32, from: [u8], now: u64)
+    -> (Vec<(Vec<u8>, Vec<u8>)>, Option<Vec<u8>>) needs { std.sys.Fs } fails { kv.Error }
+{
+    let out: Vec<(Vec<u8>, Vec<u8>)> = []
+    let at = from.to_vec()
+    let seen: u64 = 0
+    let bytes: u64 = 0
+    loop {
+        let id = u32_of(at.view_of()[1..])
+        if at[0] != TAG_DOC || id > known { return (out, .None) }
+        // One collection at a time: once dropped, its data is of no use, and the pinned state still has
+        // all of it.
+        let to = after_prefix(collection_prefix(TAG_DOC, id).view_of())
+        if p.dropped.contains(id) {
+            at = to
+            continue
+        }
+        // As in `read_pinned`, the current state provides the end point.
+        let end = to.clone()
+        let _ = p.db.scan_each_while(.Some(at.view_of()), .Some(to.view_of())) { key, value =>
+            seen += 1
+            bytes += value.len()
+            let full = seen >= EXPORT_KEYS || bytes >= EXPORT_BYTES
+            if full { end = after_key(key) }
+            !full
+        }?
+        let sent: u64 = 0
+        for e in p.db.scan_at(.Some(at.view_of()), .Some(end.view_of()), snap)? {
+            let doc = decode_stored(e.value) catch { _ => fail kv.Error.Corrupt }
+            if doc.is_expired(now) || !is_own(range, e.key.view_of()[5..]) { continue }
+            sent += e.value.len()
+            out.push((e.key.clone(), e.value.clone()))
+            // Much may have been deleted since the state was pinned, and then the end point is far away.
+            if sent >= PAGE_BYTES { return (out, .Some(after_key(e.key))) }
+        }
+        at = end
+        if seen >= EXPORT_KEYS || bytes >= EXPORT_BYTES || sent > 0 { return (out, .Some(at)) }
+    }
 }
 
 /// Cleans up overwritten large documents once at least `min_dead` bytes have accumulated.

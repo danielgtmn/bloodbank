@@ -24,6 +24,9 @@ priv const ROUTE_REMOVE_SERVER: u32 = 15
 priv const ROUTE_REBALANCE: u32 = 16
 priv const ROUTE_MOVE: u32 = 17
 priv const ROUTE_SPLIT: u32 = 18
+priv const ROUTE_BACKUP_START: u32 = 19
+priv const ROUTE_BACKUP_READ: u32 = 20
+priv const ROUTE_BACKUP_WRITE: u32 = 21
 
 pub layer Exchange.Api: http.Exchange {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -45,6 +48,9 @@ pub layer Exchange.Api: http.Exchange {
         b.add_with_plan(.Post, "/cluster/rebalance", ROUTE_REBALANCE, .Worker {})?
         b.add_with_plan(.Post, "/cluster/partitions/{id}/move", ROUTE_MOVE, .Worker {})?
         b.add_with_plan(.Post, "/cluster/partitions/{id}/split", ROUTE_SPLIT, .Worker {})?
+        b.add_with_plan(.Post, "/backup/start", ROUTE_BACKUP_START, .Worker {})?
+        b.add_with_plan(.Post, "/backup/read", ROUTE_BACKUP_READ, .Worker {})?
+        b.add_with_plan(.Post, "/backup/write", ROUTE_BACKUP_WRITE, .Worker {})?
     }
 
     /// Runs on the reactor: only the health check and everything without a route.
@@ -161,13 +167,17 @@ priv fn required_pk(req: http.Request) -> str fails { Fault } {
     pk
 }
 
+priv fn require_type(req: http.Request, want: str) fails { Fault } {
+    let kind = req.header("Content-Type") ?? ""
+    if !kind.lower().starts_with(want) {
+        fail Fault { status: 415, code: "json_required", message: "Send the body with \"Content-Type: $want\"." }
+    }
+}
+
 /// Requires `application/json`. Browsers ask for permission first, which they never get here, so
 /// foreign websites cannot write anything.
 priv fn body(req: http.Request) -> std.json.Value fails { Fault } {
-    let kind = req.header("Content-Type") ?? ""
-    if !kind.lower().starts_with("application/json") {
-        fail Fault { status: 415, code: "json_required", message: "Send the body with \"Content-Type: application/json\"." }
-    }
+    require_type(req, "application/json")?
     parse_json(req.body_bytes())?
 }
 
@@ -264,6 +274,17 @@ priv fn answer(e: Engine, req: http.Request) -> http.Response needs { std.sys.Fs
         ROUTE_BATCH => batch(e, req, e.collection(segment(req, 0))?, body(req)?)?
         ROUTE_QUERY => query(e, req, e.collection(segment(req, 0))?, body(req)?)?
         ROUTE_CHANGES => changes(e, e.collection(segment(req, 0))?, body(req)?)?
+        ROUTE_BACKUP_START => {
+            let _ = body(req)?
+            let (all, from) = e.start_backup()?
+            json(200, std.json.encode(BackupStart { collections: all, position: from.encode() }))
+        }
+        ROUTE_BACKUP_READ => read_backup(e, body(req)?)?
+        ROUTE_BACKUP_WRITE => {
+            require_type(req, BACKUP_TYPE)?
+            let done = e.restore(req.body_bytes())?
+            json(200, "{\"written\":${done.written},\"expired\":${done.expired}}")
+        }
         ROUTE_STATUS => json(200, e.status())
         _ => change_cluster(e, req)?
     }
@@ -377,6 +398,15 @@ priv fn changes(e: Engine, c: Collection, v: std.json.Value) -> http.Response ne
     out.push_str(std.json.encode(at.text()))
     out.push_byte('}')
     json(200, out.to_str() catch { _ => fail storage_fault(.Corrupt) })
+}
+
+priv fn read_backup(e: Engine, v: std.json.Value) -> http.Response needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+    check_fields(v, "A request for a backup", ["position"])?
+    let piece = e.read_backup(BackupPosition.decode(text_field(v, "position")? ?? "")?)?
+    let r = http.Response.text(200, piece.lines.to_str() catch { _ => fail storage_fault(.Corrupt) }).with_content_type(BACKUP_TYPE)
+    r = r.with_header("Backup-Documents", "${piece.documents}").with_header("Backup-Partition-Done", if piece.partition_done { "true" } else { "false" })
+    if piece.next is .Some(next) { r = r.with_header("Backup-Position", next.encode()) }
+    r
 }
 
 /// Changes to the cluster only state a goal. The servers then work towards it, and `/status` shows how far

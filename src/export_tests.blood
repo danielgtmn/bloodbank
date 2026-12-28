@@ -1,0 +1,202 @@
+/// Backups at the level of the engine. `tests/e2e.py` covers the program and the file.
+namespace bloodbank
+
+priv fn put(e: Engine, coll: str, pk: str, texts: Vec<str>, now: u64 = 0) needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let c = e.collection(coll)?
+    let changes: Vec<Change> = []
+    for text in texts {
+        let doc = prepare(parse_json(text)?, c, .None)?
+        changes.push(Change { action: .Upsert, id: doc.id.clone(), doc: .Some(doc) })
+    }
+    let _ = e.write(Write { collection: c, pk: pk.clone(), changes, now })?
+}
+
+/// All documents of a collection without ETags, sorted.
+priv fn content(e: Engine, coll: str) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let c = e.collection(coll)?
+    let out: Vec<str> = []
+    let next = ""
+    loop {
+        let page = e.query(c, Query.parse(parse_json("{\"limit\":1000$next}")?, c)?)?
+        for d in page.documents { out.push(prepare(parse_json(d)?, c, .None)?.text.clone()) }
+        match page.continuation { .Some(t) => next = ",\"continuation\":\"$t\"", .None => break }
+    }
+    out.sort()
+    out
+}
+
+/// Carries out a whole backup and calls `between` after every piece.
+priv fn back_up(e: Engine, between: u64 -> bool) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let (_, first) = e.start_backup()?
+    let at: Option<BackupPosition> = .Some(first)
+    let out = std.bytes.Bytes.new()
+    let n: u64 = 0
+    let documents: u64 = 0
+    while at is .Some(p) {
+        // Through text, as over HTTP.
+        let piece = e.read_backup(BackupPosition.decode(p.encode())?)?
+        out.push_bytes(piece.lines.view_of())
+        documents += piece.documents
+        at = piece.next
+        assert between(n)
+        n += 1
+    }
+    assert (out.to_str() ?? "").lines().len() == documents
+    out
+}
+
+test "a backup holds everything and fits a database with other partitions" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
+        let a = Engine.open("/a", EngineOptions { partitions: .Some(5), durability: .Async })?
+        defer Engine.close(move a)
+        a.create_collection(CollectionInfo { name: "gone", partition_key: "pk" })?
+        a.drop_collection("gone")?
+        a.create_collection(CollectionInfo { name: "c", partition_key: "pk", exclude: ["o"] })?
+        a.create_collection(CollectionInfo { name: "t", partition_key: "a.b", ttl: -1 })?
+        for i in 0..200 { put(a, "c", "p${i % 23}", ["{\"id\":\"$i\",\"pk\":\"p${i % 23}\",\"n\":1.50,\"o\":[$i,null],\"t\":\"ä\\u0000\\n${std.text.repeat("x", i * 20)}\"}"])? }
+        let now = wall_ms()
+        put(a, "t", "x", ["{\"id\":\"never\",\"a\":{\"b\":\"x\"}}", "{\"id\":\"soon\",\"a\":{\"b\":\"x\"},\"ttl\":100}"], now)?
+        let raw = back_up(a) { _ => true }?
+        assert a.exports.with { mut all => all.len_linear() } == 0
+
+        let b = Engine.open("/b", EngineOptions { partitions: .Some(3), durability: .Async })?
+        defer Engine.close(move b)
+        for info in a.collections()? { b.create_collection(info)? }
+        std.sys.Clock.Test.advance(std.time.seconds(40))
+        // Repeating it changes nothing.
+        for _ in 0..2 { assert b.restore(raw.view_of())?.written == 202 }
+        for name in ["c", "t"] { assert content(a, name)? == content(b, name)? && content(b, name)?.len() > 1 }
+        let q = Query.parse(parse_json(r#"{"filter":[{"path":"n","op":"=","value":1.5}],"limit":1000}"#)?, b.collection("c")?)?
+        assert b.query(b.collection("c")?, q)?.documents.len() == 200
+        // The time before the backup counts: 60 of 100 seconds are left.
+        assert b.get("t", "x", "soon")?.0.expires <= now + 101_000
+        std.sys.Clock.Test.advance(std.time.seconds(70))
+        assert (try b.get("t", "x", "soon")) is .Err(_) && (try b.get("t", "x", "never")) is .Ok(_)
+        assert b.restore(raw.view_of())?.expired == 1
+    }
+}
+
+priv fn disturb(e: Engine, n: u64) needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+    // Both change at once, and what lies between them disappears.
+    for k in 0..12 { put(e, "c", "p$k", ["{\"id\":\"a\",\"pk\":\"p$k\",\"v\":${n + 1}}", "{\"id\":\"z\",\"pk\":\"p$k\",\"v\":${n + 1}}"])? }
+    let c = e.collection("c")?
+    for k in 0..12 { let _ = try e.write(Write { collection: c.clone(), pk: "p$k", changes: [Change { action: .Delete, id: "m", doc: .None }], now: 0 }) }
+    for i in 0..2 { e.lanes[i].part.with { mut p => p.db.compact() ?? () } }
+    if n == 0 { e.drop_collection("d")? }
+    if n == 1 {
+        e.create_collection(CollectionInfo { name: "d", partition_key: "pk" })?
+        put(e, "d", "new", ["{\"id\":\"new\",\"pk\":\"new\"}"])?
+    }
+}
+
+test "changes during a backup never show up in part" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
+        let e = Engine.open("/a", EngineOptions { partitions: .Some(2), durability: .Async })?
+        defer Engine.close(move e)
+        for name in ["c", "d"] { e.create_collection(CollectionInfo { name: name.clone(), partition_key: "pk" })? }
+        // Large enough that every partition takes several pieces.
+        let fill = std.text.repeat("x", 300_000)
+        for k in 0..12 { put(e, "c", "p$k", ["{\"id\":\"a\",\"pk\":\"p$k\",\"v\":0,\"f\":\"$fill\"}", "{\"id\":\"m\",\"pk\":\"p$k\",\"f\":\"$fill\"}", "{\"id\":\"z\",\"pk\":\"p$k\",\"v\":0,\"f\":\"$fill\"}"])? }
+        for k in 0..12 { put(e, "d", "p$k", ["{\"id\":\"a\",\"pk\":\"p$k\"}"])? }
+        let pieces: u64 = 0
+        let raw = back_up(e) { n =>
+            pieces += 1
+            (try disturb(e, n)) is .Ok(_)
+        }?
+        assert pieces > 4
+        let found: Map<str, str> = Map.new()
+        for line in raw.to_str()?.lines() {
+            let v = parse_json(std.bytes.of_str(line))?
+            let doc = v.get("document")?
+            let id = text_field(doc, "id")? ?? ""
+            // The second collection of that name began after the backup.
+            assert id != "new"
+            if text_field(v, "collection")? == .Some("c") && id != "m" { found.insert("${text_field(doc, "pk")? ?? ""}/$id", doc.get("v")?.encode()) }
+        }
+        assert found.len() == 24
+        for k in 0..12 { assert found.get("p$k/a")? == found.get("p$k/z")? }
+    }
+}
+
+test "mass deletion during a backup does not make a piece too large" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
+        let e = Engine.open("/a", EngineOptions { partitions: .Some(1), durability: .Async })?
+        defer Engine.close(move e)
+        e.create_collection(CollectionInfo { name: "c", partition_key: "pk" })?
+        let fill = std.text.repeat("x", 900_000)
+        for i in 0..30 { put(e, "c", "p", ["{\"id\":\"${10 + i}\",\"pk\":\"p\",\"f\":\"$fill\"}"])? }
+        let c = e.collection("c")?
+        let largest: u64 = 0
+        let (_, at) = e.start_backup()?
+        let total: u64 = 0
+        loop {
+            let piece = e.read_backup(at)?
+            if total == 0 { for i in 0..30 { let _ = e.write(Write { collection: c.clone(), pk: "p", changes: [Change { action: .Delete, id: "${10 + i}", doc: .None }], now: 0 })? } }
+            total += piece.documents
+            largest = std.num.max(largest, piece.lines.len())
+            match piece.next { .Some(next) => at = next, .None => break }
+        }
+        assert total == 30 && largest < PAGE_BYTES + 2_000_000
+    }
+}
+
+test "a pinned state is released when nobody uses it, and the backup learns about it" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
+        let e = Engine.open("/a", EngineOptions { partitions: .Some(1), durability: .Async })?
+        defer Engine.close(move e)
+        e.create_collection(CollectionInfo { name: "c", partition_key: "pk" })?
+        let fill = std.text.repeat("x", 900_000)
+        for i in 0..6 { put(e, "c", "p", ["{\"id\":\"$i\",\"pk\":\"p\",\"f\":\"$fill\"}"])? }
+        let (_, start) = e.start_backup()?
+        let .Some(next) = e.read_backup(start)?.next else { assert false; return }
+        let stop = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move stop)
+        std.sys.Clock.Test.advance(std.time.seconds(100))
+        e.maintain(stop)?
+        assert (try e.read_backup(next)) is .Ok(_)
+        std.sys.Clock.Test.advance(std.time.seconds(121))
+        e.maintain(stop)?
+        assert e.exports.with { mut all => all.len_linear() } == 0
+        match (try e.read_backup(next)) { .Ok(_) => assert false, .Err(f) => assert f.code == "backup_state_lost" }
+        assert e.read_backup(start)?.documents > 0
+        for bad in ["", "x", "AAAA", start.encode()[1..].clone()] { assert (try BackupPosition.decode(bad)) is .Err(_) }
+    }
+}
+
+priv fn Part.is_refused(mut p: Part, first: u64) -> bool {
+    match move (try p.pin_from(first)) {
+        .Ok(got) => {
+            let (snap, _) = move got
+            p.unpin(move snap)
+            false
+        }
+        .Err(f) => f.code == "partition_moved"
+    }
+}
+
+priv fn exported(mut p: Part, snap: kv.Snapshot, range: Range) -> Vec<(Vec<u8>, Vec<u8>)> needs { std.sys.Fs } {
+    (p.read_export(snap, range, 1, collection_prefix(TAG_DOC, 0).view_of(), 0) ?? ([], .None)).0
+}
+
+test "after a split, a backup reads every document exactly once" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let c = Collection.new(1, CollectionInfo { name: "c", partition_key: "pk", ttl: 100 })?
+        let p = filled("/p", c)?
+        defer Part.close(move p)
+        let at: u64 = 0x8000_0000_0000_0000
+        let (before, _, _) = p.pin()
+        let split = (try p.execute([.Some(.Split { child: 9, at })], .None)) is .Ok(_)
+        // Whoever still uses the old map must not skip the other half.
+        let refused = p.is_refused(at)
+        let (after, _, _) = p.pin()
+        // Pinned before the split: still everything. Pinned after it: the leftovers belong to somebody else.
+        let all = exported(mut p, before, Range {})
+        let own = exported(mut p, after, Range { first: 0, last: at - 1 })
+        let trimmed = (try p.trim([])) is .Ok(_)
+        let again = exported(mut p, before, Range {})
+        p.unpin(move before)
+        p.unpin(move after)
+        assert refused && split && trimmed && all.len() == 60 && again == all
+        assert own.len() == [i for i in 0..60 if pk_hash("k$i") < at].len() && own.len() < 60
+    }
+}
