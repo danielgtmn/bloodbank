@@ -15,3 +15,8 @@ A document database in Blood, modelled after Cosmos DB. An experiment, not for p
 - Whatever a split leaves behind differs between servers. Commands must not depend on it.
 - Runtime traps in an HTTP handler take the whole server down. For request data only use operations that return a
   recoverable error (`get_view`, `checked_add`, `parse_*`).
+- `.okf/` holds knowledge about the project in the Open Knowledge Format: rules, decisions, playbooks. Start at
+  `.okf/index.md`. When a change affects a concept there, update it in the same pull request and check it with
+  `uv run .claude/skills/validate/scripts/okf_validate.py .okf --strict`.
+- The skills for that are in `.claude/skills/` (from [okf-skills](https://github.com/scaccogatto/okf-skills) 0.6.0, MIT). The
+  [skill for Blood](https://github.com/anomalyco/blood/tree/main/skills/blood) is not included, install it yourself.

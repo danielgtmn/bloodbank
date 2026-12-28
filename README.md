@@ -229,6 +229,34 @@ MongoDB with an index on all fields, writes confirmed after syncing to disk:
 In the cluster, Bloodbank confirms every read with a majority; MongoDB reads from its primary without doing so.
 [Setup, ranges and latencies](docs/architecture.md#comparison-with-mongodb)
 
+## Compared with Cosmos DB and MongoDB
+
+Bloodbank follows the model of Cosmos DB and runs on your own machine like MongoDB. The other two are mature products,
+this one is an experiment. If you need a database for real data, take one of them.
+
+| | Bloodbank | Azure Cosmos DB (NoSQL API) | MongoDB (self-managed) |
+|---|---|---|---|
+| Ready for production | **No** | Yes | Yes |
+| Where it runs | Your servers, one binary | Azure; an [emulator](https://learn.microsoft.com/en-us/azure/cosmos-db/emulator-linux) for development | Your servers; also as a service (Atlas) |
+| License | MIT | Proprietary service | [SSPL](https://www.mongodb.com/legal/licensing/community-edition) or commercial |
+| Interface | HTTP and JSON, no client libraries | SDKs, HTTP, SQL-like queries | Drivers for many languages, own query language |
+| Partition key | Required | [Required](https://learn.microsoft.com/en-us/azure/cosmos-db/partitioning-overview) | Only for sharded collections |
+| Index on all fields | Automatic | [Automatic](https://learn.microsoft.com/en-us/azure/cosmos-db/index-policy) | On request, as a [wildcard index](https://www.mongodb.com/docs/manual/core/indexes/index-types/index-wildcard/) |
+| Joins across documents | No | No, only within a document | Yes (`$lookup`) |
+| Transactions | Within a partition key, up to 1,000 changes | [Within a partition key](https://learn.microsoft.com/en-us/azure/cosmos-db/transactional-batch), up to [100 operations](https://learn.microsoft.com/en-us/azure/cosmos-db/concepts-limits) per batch | [Across documents and shards](https://www.mongodb.com/docs/manual/core/transactions/) |
+| Largest document | 1 MiB | [2 MB](https://learn.microsoft.com/en-us/azure/cosmos-db/concepts-limits) | [16 MiB](https://www.mongodb.com/docs/manual/reference/limits/) |
+| Consistency | Per request: strong, session, eventual | [Five levels](https://learn.microsoft.com/en-us/azure/cosmos-db/consistency-levels) | Read and write concerns per operation |
+| Copies of the data | Three (Raft), plus read-only copies | [At least four](https://learn.microsoft.com/en-us/azure/cosmos-db/partitioning-overview) per region | Replica set of a size you choose |
+| Writes in several regions | No | [Yes](https://learn.microsoft.com/en-us/azure/cosmos-db/multi-region-writes) | One primary per shard |
+| Splitting and balancing | On request; a split pauses that partition | Automatic | [Automatic](https://www.mongodb.com/docs/manual/core/sharding-balancer-administration/) |
+| Expiring documents | Yes | Yes | [Yes](https://www.mongodb.com/docs/manual/core/index-ttl/), with a TTL index |
+| Change feed | Latest version, no deletions | [Latest version, or all changes](https://learn.microsoft.com/en-us/azure/cosmos-db/change-feed) with deletions | [Change streams](https://www.mongodb.com/docs/manual/changeStreams/), with deletions |
+| Backup | Complete, to a file, while running | [Continuous](https://learn.microsoft.com/en-us/azure/cosmos-db/continuous-backup-restore-introduction), any point within 7 to 35 days | `mongodump`, snapshots |
+| Users, roles, encryption | One key, no encryption | Yes | Yes |
+
+As of December 2026, from the linked documentation. [Performance](#performance) is only compared with MongoDB, because
+Cosmos DB is a hosted service and cannot be measured on the same machine.
+
 ## Is it correct?
 
 That is what most of the work went into:
@@ -254,6 +282,10 @@ bench/run.sh                        # comparison with MongoDB, needs Docker and 
 ```
 
 [docs/architecture.md](docs/architecture.md) explains the design, the data format and the known limits.
+
+Contributions are welcome. Decisions, rules and playbooks are in [.okf/](.okf/index.md), readable for people and coding agents;
+the skills to maintain them come with the repository in `.claude/skills/`. If you work with an agent, install the
+[Blood skill](https://github.com/anomalyco/blood/tree/main/skills/blood) as well.
 
 ## License
 
