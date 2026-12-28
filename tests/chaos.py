@@ -529,6 +529,12 @@ def growing_and_shrinking():
             return status == 202 or status
         c.until(f"split {partition}", go)
 
+    def is_split(count):
+        # Nobody finds the other half before the map is up to date, so this must not take long.
+        begin = time.time()
+        c.until(f"{count} partitions", lambda: len(c.status(alive[-1])["partitions"]) >= count, seconds=9)
+        counts["slowest split"] = round(max(counts.get("slowest split", 0), time.time() - begin), 1)
+
     def settle(what):
         c.until(what, lambda: is_settled(c.status(alive[-1])) or c.status(alive[-1]), seconds=60)
         if problems:
@@ -567,6 +573,7 @@ def growing_and_shrinking():
         settle("five servers")
         for child in (2, 3):
             split(child)
+            is_split(child + 3)
         settle("split again")
         # The server everything began with leaves for good.
         alive.remove(0)

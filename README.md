@@ -136,7 +136,7 @@ These requests only state the goal; the servers then work towards it. `/status` 
 (`servers`) and where it should be (`target`). A server that is being removed disappears from the list once it is empty.
 Do not stop it before that.
 
-Splitting stops the affected partition while it is copied: about 10 seconds for 150,000 small documents on a busy laptop.
+Splitting stops the affected partition while it is copied: about 2 seconds for 150,000 small documents on a laptop.
 It is better to split early or to start with enough partitions. Moving partitions does not stop anything.
 
 ## Backup and restore
