@@ -1,5 +1,6 @@
 # Update Log
 
 ## 2026-12-28
+* **Creation**: [HTTP interface](/system/http.md), with reads answered on the reactor and several reactors on Linux.
 * **Creation**: First version with [system](/system/index.md), [decisions](/decisions/index.md) and [playbooks](/playbooks/index.md).
 * **Update**: Aggregates added to [Queries](/system/queries.md).
