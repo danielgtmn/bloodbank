@@ -1,0 +1,39 @@
+---
+type: Component
+title: Raft group
+description: Replicates one partition to three servers and applies its log.
+resource: https://github.com/danielgtmn/bloodbank/blob/main/src/group.blood
+tags: [raft, replication]
+status: stable
+generated: { by: claude-code/claude-opus-5-6, at: 2026-12-28T20:25:00Z }
+sources:
+  - id: architecture
+    resource: https://github.com/danielgtmn/bloodbank/blob/main/docs/architecture.md
+    title: Architecture
+    last_modified: 2026-12-28
+  - id: raft
+    resource: https://github.com/danielgtmn/bloodbank/blob/main/src/raft/raft.blood
+    title: Raft as pure logic
+    last_modified: 2026-12-28
+---
+
+# Overview
+
+Every partition of a cluster is a Raft group with a thread of its own. The rules are pure logic in `src/raft/`, without
+clock, network or disk.[^raft] That is what makes [model checking](/playbooks/run-the-checks.md) possible. `src/group.blood`
+drives it: collect events, decide, store, send, apply.
+
+# Rules
+
+- Store first, then send. The one exception is new entries of a leader, which followers may store at the same time.[^architecture]
+- A server that cannot store stops instead of confirming something it might forget.
+- Members change one voter at a time, and only after the previous change is committed.
+- A blank server does not vote, see [blank servers](/decisions/blank-servers-do-not-vote.md).
+
+# Related
+
+What the group replicates is described in [replicated commands](/decisions/replicate-commands.md). Where its members
+should be comes from the [cluster map](/system/cluster-map.md).
+
+[^architecture]: Architecture
+[^raft]: Raft as pure logic

@@ -255,6 +255,10 @@ bench/run.sh                        # comparison with MongoDB, needs Docker and 
 
 [docs/architecture.md](docs/architecture.md) explains the design, the data format and the known limits.
 
+Contributions are welcome. Decisions, rules and playbooks are in [.okf/](.okf/index.md), readable for people and coding agents;
+the skills to maintain them come with the repository in `.claude/skills/`. If you work with an agent, install the
+[Blood skill](https://github.com/anomalyco/blood/tree/main/skills/blood) as well.
+
 ## License
 
 [MIT](LICENSE)
