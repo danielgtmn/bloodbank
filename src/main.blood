@@ -102,6 +102,7 @@ priv fn serve(args: Cli, e: Engine, cluster: Cluster, key: str) needs { std.sys.
         scope {
             let running = fork { pool.run() }
             let cleaning = fork { maintain_loop(e, handle, stop) }
+            let supplying = fork { e.tend_log(stop) }
             // Without a cluster this call returns immediately.
             let joined = fork { if cluster.servers.len() > 0 { e.run_cluster(listener) } }
             let ended: str = provide { http.WorkerLane.FromPool(pool) } {
@@ -119,6 +120,7 @@ priv fn serve(args: Cli, e: Engine, cluster: Cluster, key: str) needs { std.sys.
             pool.close()
             running.join_ok()
             cleaning.join_ok()
+            supplying.join_ok()
             // Only now: the last requests still needed the cluster.
             std.tasks.Task.cancel(move joined)
             ended
@@ -154,7 +156,7 @@ priv fn start(args: Cli) needs { std.sys.Host, std.tasks.Tasks } fails { Stop } 
     let key = std.sys.Env.var("BLOODBANK_KEY") ?? ""
     if args.public && key.is_empty() { fail Stop { message: "Set BLOODBANK_KEY to a key of your choice. Without one, the server does not accept connections from other machines (--public)." } }
     let cluster = parse_cluster(args, key)?
-    let options = EngineOptions { partitions: args.partitions, durability: parse_durability(args.durability)?, cluster: cluster.clone() }
+    let options = EngineOptions { partitions: args.partitions, durability: parse_durability(args.durability)?, cluster: cluster.clone(), segment_bytes: SEGMENT_BYTES }
     let e = Engine.open(args.data, options) catch {
         OpenFault { message } => fail Stop { message }
         err => fail Stop { message: "Cannot open the data folder ($err)." }

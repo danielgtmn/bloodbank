@@ -8,7 +8,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 rounds=${1:-3}; shift || true
 targets=("$@"); [ ${#targets[@]} -gt 0 ] || targets=(blood mongo-wildcard mongo blood-cluster mongo-cluster)
-net=bbank-bench name=bbank-bench-db
+# Its own names, so that several runs do not get in the way of each other.
+net=bbank-bench-$$ name=bbank-bench-$$-
 
 (cd bench/load && CGO_ENABLED=0 GOOS=linux GOARCH="$(docker version -f '{{.Server.Arch}}')" go build -o ../../.bench/load .)
 [ -n "${IMAGE:-}" ] || docker build -q -t bloodbank . >&2

@@ -316,3 +316,40 @@ test "the change feed returns every document with its last change" {
         assert fresh.len() == 1 && id_of(fresh[0]) == "9"
     }
 }
+
+test "a single server gets everything confirmed back from the log alone" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
+        let options = EngineOptions { partitions: .Some(3), segment_bytes: 20_000 }
+        {
+            let e = Engine.open("/db", options)?
+            defer Engine.close(move e)
+            e.create_collection(info("c", "pk"))?
+        }
+        // The state on disk if nothing written later without a sync survives.
+        for part in ["p0", "p1", "p2", "p3"] { for f in std.sys.Fs.list("/db/$part/state-0")? {
+            std.sys.Fs.make_dir_all("/old/$part/state-0")?
+            if f.name != "LOCK" { std.sys.Fs.write("/old/$part/state-0/${f.name}", std.sys.Fs.read("/db/$part/state-0/${f.name}")?)? }
+        } }
+        std.sys.Fs.write("/old/layout.json", std.sys.Fs.read("/db/layout.json")?)?
+        std.sys.Fs.make_dir_all("/old/log")?
+        let want: Vec<str> = []
+        {
+            let e = Engine.open("/db", options)?
+            defer Engine.close(move e)
+            for n in 0..40 {
+                let k = (n * 7 + seed) % 11
+                let _ = change(e, "c", .Upsert, "{\"id\":\"$k\",\"pk\":\"p$k\",\"n\":$n}")?
+                // A rejected change is in the log as well and must be rejected again.
+                assert (try change(e, "c", .Create, "{\"id\":\"$k\",\"pk\":\"p$k\",\"n\":-1}")) is .Err(_)
+                if n % 9 == 8 { delete(e, "c", "p$k", "$k")? }
+            }
+            want = run(e, "c", "{}")?.documents.clone()
+            for f in std.sys.Fs.list("/db/log")? { std.sys.Fs.write("/old/log/${f.name}", std.sys.Fs.read("/db/log/${f.name}")?)? }
+        }
+        for _ in 0..2 {
+            let e = Engine.open("/old", options)?
+            defer Engine.close(move e)
+            assert run(e, "c", "{}")?.documents == want && want.len() > 5
+        }
+    }
+}

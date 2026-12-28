@@ -48,6 +48,7 @@ pub fn Reader.count(mut r: Reader, max: u64) -> u64 fails { std.Malformed } {
     n
 }
 
+pub fn Reader.is_at_end(r: Reader) -> bool { r.at == r.data.len() }
 pub fn Reader.end(r: Reader) fails { std.Malformed } { if r.at != r.data.len() { fail std.Malformed { at: r.at } } }
 
 pub fn put_bool(mut b: std.bytes.Bytes, v: bool) { b.push_byte(if v { 1 } else { 0 }) }

@@ -4,14 +4,15 @@ test "after a restart Raft knows what it knew before" (seed: u64) {
     provide { std.sys.MemFs } {
         let x: u64 = seed * 977 + 3
         let r = raft.Raft.new(1, 3, raft.Saved { term: 1, base: 1, base_term: 1, base_config: raft.Config { voters: 7 } })
+        std.sys.Fs.make_dir_all("/log")?
         let started = false
         let state: u64 = 0
         for _ in 0..60 {
-            let l = Ledger.open(.Some("/log"))?
+            let l = Ledger.open("/log", 9, 700)?
             defer Ledger.close(move l)
-            let (j, saved) = Journal.open(l, 7)?
+            let (j, saved) = Journal.open(l, 7)
             // The neighbours share the file but not the content.
-            assert Journal.open(l, 6)?.1 == raft.Saved {} && Journal.open(l, 8)?.1 == raft.Saved {}
+            assert Journal.open(l, 6).1 == raft.Saved {} && Journal.open(l, 8).1 == raft.Saved {}
             // Before anything is stored, there is nothing to remember.
             if !started { saved = raft.Saved { term: 1, base: 1, base_term: 1, base_config: raft.Config { voters: 7 } } }
             started = true

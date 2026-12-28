@@ -1,0 +1,116 @@
+namespace bloodbank
+
+priv fn entry(n: u64) -> raft.Entry { raft.Entry { term: 1, data: std.bytes.of_str("entry $n ${std.text.repeat("x", n % 40)}") } }
+
+/// Adds entry `n` to partition `p`.
+priv fn log(l: Ledger, p: u64, n: u64, base: u64 = 0) needs { std.sys.Fs } fails { kv.Error } {
+    l.write(Change.Log { partition: p, head: Head { term: 1, base }, first: n, last: n, entries: [encode_entry(entry(n))] })?
+}
+
+priv fn segments(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = [f.name.clone() for f in std.sys.Fs.list(dir)? if f.name.starts_with("wal-")]
+    out.sort()
+    out
+}
+
+test "an unfinished record at the end is dropped, a damaged one before it is reported" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/log")?
+        {
+            let l = Ledger.open("/log", 2, 4096)?
+            defer Ledger.close(move l)
+            for n in 1..=5 { log(l, 1, n)? }
+        }
+        let good = std.sys.Fs.read("/log/wal-1")?
+        let ends: Vec<u64> = []
+        let at: u64 = 0
+        while record_end(good, at, 1) is .Some(end) { ends.push(end); at = end }
+        assert ends.len() == 5
+        // Every place in the last record: the first four entries survive, and writing goes on after them.
+        for i in ends[3]..ends[4] {
+            let raw = good.clone()
+            raw[i] = raw[i] ^ 0x5a
+            std.sys.Fs.write("/log/wal-1", raw)?
+            let l = Ledger.open("/log", 2, 4096)?
+            defer Ledger.close(move l)
+            assert l.take_entries(1) == [entry(n) for n in 1..=4]
+            log(l, 1, 5)?
+        }
+        {
+            let l = Ledger.open("/log", 2, 4096)?
+            defer Ledger.close(move l)
+            assert l.take_entries(1).len() == 5
+        }
+        // The content of an earlier record was confirmed. Losing it silently would be worse than not starting.
+        for i in ends[1] + RECORD_HEAD_BYTES..ends[2] {
+            let raw = good.clone()
+            raw[i] = raw[i] ^ 0x5a
+            std.sys.Fs.write("/log/wal-1", raw)?
+            match move (try Ledger.open("/log", 2, 4096)) {
+                .Ok(l) => {
+                    Ledger.close(move l)
+                    assert false
+                }
+                .Err(e) => assert e == .Corrupt
+            }
+        }
+    }
+}
+
+test "segments are used again, and a quiet partition does not lose anything" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/log")?
+        {
+            let l = Ledger.open("/log", 3, 2000)?
+            defer Ledger.close(move l)
+            log(l, 2, 1)?
+            for n in 1..=300 { log(l, 0, n, n - 1)? }
+            // Partition 2 holds the first segment back until it is told to let go.
+            assert l.is_crowded_by(2) && !l.is_crowded_by(0) && segments("/log")?.len() > CROWDED_SEGMENTS
+            log(l, 2, 2, 1)?
+            for n in 301..=400 { log(l, 0, n, n - 1)? }
+            log(l, 2, 3, 2)?
+            log(l, 0, 401, 400)?
+            assert segments("/log")?.len() <= CROWDED_SEGMENTS && !l.is_crowded_by(2)
+            assert std.sys.Fs.exists("/log/spare")?
+            // The next segments still contain old records with valid checksums.
+            for n in 402..=440 { log(l, 0, n, n - 2)? }
+        }
+        let l = Ledger.open("/log", 3, 2000)?
+        defer Ledger.close(move l)
+        assert l.head(0).base == 438 && l.take_entries(0) == [entry(439), entry(440)]
+        assert l.head(2).base == 2 && l.take_entries(2) == [entry(3)] && l.take_entries(1).is_empty()
+    }
+}
+
+test "a segment prepared in advance is used next" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/log")?
+        let l = Ledger.open("/log", 1, 2000)?
+        defer Ledger.close(move l)
+        l.prepare()?
+        l.prepare()?
+        assert std.sys.Fs.exists("/log/spare")? && !std.sys.Fs.exists("/log/next")?
+        for n in 1..=20 { log(l, 0, n)? }
+        assert !std.sys.Fs.exists("/log/spare")? && segments("/log")? == ["wal-1", "wal-2"]
+        l.prepare()?
+        assert std.sys.Fs.exists("/log/spare")?
+    }
+}
+
+test "a record larger than a segment gets one of its own" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/log")?
+        let big = raft.Entry { term: 1, data: Vec.filled(10_000, 7) }
+        {
+            let l = Ledger.open("/log", 1, 2000)?
+            defer Ledger.close(move l)
+            log(l, 0, 1)?
+            l.write(Change.Log { partition: 0, head: Head { term: 1 }, first: 2, last: 2, entries: [encode_entry(big)] })?
+            log(l, 0, 3)?
+        }
+        let l = Ledger.open("/log", 1, 2000)?
+        defer Ledger.close(move l)
+        assert l.take_entries(0) == [entry(1), big, entry(3)]
+    }
+}
