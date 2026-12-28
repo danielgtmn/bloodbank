@@ -166,6 +166,7 @@ def stop(group):
 def stop_all(*_):
     for group in list(running):
         stop(group)
+    shutil.rmtree(CACHE.name, ignore_errors=True)
     os._exit(1)
 
 
