@@ -306,13 +306,13 @@ priv fn answer(e: Engine, req: http.Request) -> http.Response needs { std.sys.Fs
         ROUTE_INSERT => {
             let c = e.collection(segment(req, 0))?
             let v = body(req)?
-            let doc = prepare(v, c, if v.get_view("id") is .None { .Some(new_id()?) } else { .None })?
+            let doc = prepare(v, c, if v.get_view("id") is .None { .Some(new_id()?) } else { .None }, !e.clustered())?
             written_response(req, e, 201, write_one(e, c, .Create, doc, .Always)?)
         }
         ROUTE_GET => get_document(e, req)?
         ROUTE_PUT => {
             let c = e.collection(segment(req, 0))?
-            let doc = prepare(body(req)?, c, .Some(segment(req, 1)))?
+            let doc = prepare(body(req)?, c, .Some(segment(req, 1)), !e.clustered())?
             if query_pk(req)? is .Some(pk) {
                 if pk != doc.pk { fail bad_request("The partition key in the address does not match the document.") }
             }
@@ -384,7 +384,7 @@ priv fn batch(e: Engine, req: http.Request, c: Collection, v: std.json.Value) ->
     let changes: Vec<Change> = Vec.with_capacity(list.len())
     for i in 0..list.len() {
         if list.at_view(i) is .Some(item) {
-            match move (try parse_operation(item, c, pk)) {
+            match move (try parse_operation(item, c, pk, !e.clustered())) {
                 .Ok(change) => changes.push(change)
                 .Err(fault) => fail Fault { operation: .Some(i), ..fault }
             }
@@ -402,7 +402,7 @@ priv fn batch(e: Engine, req: http.Request, c: Collection, v: std.json.Value) ->
     with_session(json(200, w.finish()), req, e, [(at, written[written.len() - 1].etag)])
 }
 
-priv fn parse_operation(v: std.json.Value, c: Collection, pk: str) -> Change needs { std.sys.Random } fails { Fault } {
+priv fn parse_operation(v: std.json.Value, c: Collection, pk: str, index: bool) -> Change needs { std.sys.Random } fails { Fault } {
     check_fields(v, "A change", ["op", "id", "document", "if_match"])?
     let op = text_field(v, "op")? ?? ""
     let guard: Guard = match text_field(v, "if_match")? {
@@ -423,7 +423,7 @@ priv fn parse_operation(v: std.json.Value, c: Collection, pk: str) -> Change nee
     }
     let .Some(raw) = v.get_view("document") else { fail bad_request("A change has no \"document\".") }
     if id is .None && raw.get_view("id") is .None && action == .Create { id = .Some(new_id()?) }
-    let doc = prepare(raw, c, id)?
+    let doc = prepare(raw, c, id, index)?
     if doc.pk != pk { fail bad_request("All documents of a batch must have the same partition key.") }
     Change { action, id: doc.id.clone(), doc: .Some(doc), guard }
 }

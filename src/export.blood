@@ -260,7 +260,7 @@ priv fn Engine.read_line(e: Engine, line: [u8], now: u64) -> Option<Write> needs
     let .Some(name) = text_field(v, "collection")? else { fail bad_request("A line of a backup has no \"collection\".") }
     let .Some(raw) = v.get_view("document") else { fail bad_request("A line of a backup has no \"document\".") }
     let c = e.collection(name)?
-    let doc = prepare(raw, c, .None)?
+    let doc = prepare(raw, c, .None, !e.clustered())?
     // The time already spent before the backup counts.
     doc.ttl = 0
     if v.get_view("expires") is .Some(when) {

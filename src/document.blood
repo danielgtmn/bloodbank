@@ -93,7 +93,7 @@ pub struct Document {
     pub text: str
     /// Seconds until it expires, 0 means never.
     pub ttl: u64
-    /// All index keys, sorted and without duplicates.
+    /// All index keys, sorted and without duplicates. Empty if [[prepare]] was told to leave them out.
     pub entries: Vec<Vec<u8>>
 }
 
@@ -161,7 +161,10 @@ priv fn single_text(v: std.json.Value, path: Path) -> Option<str> {
 
 /// Validates `v` and prepares it for writing. `id` fills in a missing id in the document and must match
 /// it otherwise. An `_etag` sent along is dropped.
-pub fn prepare(v: std.json.Value, c: Collection, id: Option<str>) -> Document fails { Fault } {
+///
+/// Without `index` there are no index keys. That is only for documents that end up in an encoded command:
+/// whoever decodes it computes them again.
+pub fn prepare(v: std.json.Value, c: Collection, id: Option<str>, index: bool = true) -> Document fails { Fault } {
     let .Object { keys, values } = v else { fail bad_request("A document must be a JSON object.") }
     let doc_id: str = match v.get_view("id") {
         .Some(found) => {
@@ -198,7 +201,8 @@ pub fn prepare(v: std.json.Value, c: Collection, id: Option<str>) -> Document fa
     if text.len() > MAX_DOC_BYTES {
         fail Fault { status: 413, code: "document_too_large", message: "A document must be at most $MAX_DOC_BYTES bytes." }
     }
-    let entries = entries_of(v, c, pk, doc_id)
+    // An indexed value takes at least two bytes, so a short text cannot have too many.
+    let entries: Vec<Vec<u8>> = if index || text.len() / 2 > MAX_INDEX_ENTRIES { entries_of(v, c, pk, doc_id) } else { [] }
     if entries.len() > MAX_INDEX_ENTRIES {
         fail bad_request("The document has more than $MAX_INDEX_ENTRIES indexed values. Exclude large fields from the index.")
     }
