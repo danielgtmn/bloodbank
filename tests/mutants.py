@@ -6,6 +6,7 @@ import concurrent.futures
 import os
 import pathlib
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -128,14 +129,49 @@ def check(mutant):
         if old:
             path.write_text(text.replace(old, new))
         # The large models are left out, they would slow down every run.
-        run = subprocess.run(["blood", "test", *(tests or ["src/query_tests.blood", "src/engine_tests.blood"])], cwd=folder, env=ENV, capture_output=True, text=True, timeout=1500)
-        out = run.stdout + run.stderr
+        code, out = run_tests(["blood", "test", *(tests or ["src/query_tests.blood", "src/engine_tests.blood"])], folder)
+        if code is None:
+            # Without a bug, every run ends.
+            return name, "found"
         if "refused=0" not in out:
             return name, "INVALID: does not build\n" + out[-1500:]
-        return name, "found" if run.returncode else "NOT FOUND"
+        return name, "found" if code else "NOT FOUND"
+
+
+running = set()
+
+
+def run_tests(command, folder):
+    """Exit code and output. The code is `None` if the run does not end. The compiler starts the tests as separate
+    programs, and those would go on forever if only the compiler was stopped."""
+    p = subprocess.Popen(command, cwd=folder, env=ENV, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
+    running.add(p.pid)
+    try:
+        out = p.communicate(timeout=1500)[0]
+        return p.returncode, out
+    except subprocess.TimeoutExpired:
+        return None, ""
+    finally:
+        stop(p.pid)
+        running.discard(p.pid)
+
+
+def stop(group):
+    try:
+        os.killpg(group, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def stop_all(*_):
+    for group in list(running):
+        stop(group)
+    os._exit(1)
 
 
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, stop_all)
+    signal.signal(signal.SIGINT, stop_all)
     subprocess.run(["blood", "pkg", "fetch"], cwd=ROOT, env=ENV, check=True, capture_output=True)
     chosen = [m for m in MUTANTS if len(sys.argv) < 2 or sys.argv[1] in m[0]]
     # If the tests already fail without a bug, "found" means nothing.
