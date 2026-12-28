@@ -2,3 +2,4 @@
 !package.blood
 !package.lock
 !src
+!tools/install-blood.sh

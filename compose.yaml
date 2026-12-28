@@ -1,0 +1,31 @@
+# A cluster of three servers on one machine, to try it out:
+#   BLOODBANK_KEY=choose-a-key docker compose up -d --wait
+# To survive the loss of a machine, the three servers have to run on three machines.
+x-server: &server
+  image: ghcr.io/danielgtmn/bloodbank:latest
+  build: .  # only used if there is no published image
+  restart: unless-stopped
+  environment:
+    BLOODBANK_KEY: ${BLOODBANK_KEY:?choose a key}
+
+services:
+  db0:
+    <<: *server
+    command: --peers db0:7071,db1:7071,db2:7071 --id 0
+    ports: ["127.0.0.1:7080:7070"]
+    volumes: [db0:/data]
+  db1:
+    <<: *server
+    command: --peers db0:7071,db1:7071,db2:7071 --id 1
+    ports: ["127.0.0.1:7081:7070"]
+    volumes: [db1:/data]
+  db2:
+    <<: *server
+    command: --peers db0:7071,db1:7071,db2:7071 --id 2
+    ports: ["127.0.0.1:7082:7070"]
+    volumes: [db2:/data]
+
+volumes:
+  db0:
+  db1:
+  db2:

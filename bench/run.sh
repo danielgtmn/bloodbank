@@ -10,8 +10,8 @@ rounds=${1:-3}; shift || true
 targets=("$@"); [ ${#targets[@]} -gt 0 ] || targets=(blood mongo-wildcard mongo blood-cluster mongo-cluster)
 net=bbank-bench name=bbank-bench-db
 
-(cd bench/load && CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o ../../.bench/load .)
-[ -n "${IMAGE:-}" ] || docker build -q -t bloodbank -f bench/Dockerfile . >&2
+(cd bench/load && CGO_ENABLED=0 GOOS=linux GOARCH="$(docker version -f '{{.Server.Arch}}')" go build -o ../../.bench/load .)
+[ -n "${IMAGE:-}" ] || docker build -q -t bloodbank . >&2
 clean() { for i in 0 1 2; do docker rm -f $name$i >/dev/null 2>&1 || true; docker volume rm $name$i >/dev/null 2>&1 || true; done; }
 trap 'clean; docker network rm $net >/dev/null 2>&1 || true' EXIT
 docker network create $net >/dev/null 2>&1 || true

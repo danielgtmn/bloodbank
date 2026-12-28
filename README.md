@@ -19,40 +19,82 @@ A distributed document database written in [Blood](https://github.com/anomalyco/
 
 ## Quick start
 
+> [!NOTE]
+> The image and the downloads exist only once the first version has been released. Until then, run
+> `docker build -t ghcr.io/danielgtmn/bloodbank .` in a clone of this repository first, or
+> [build from source](#building-from-source).
+
+```sh
+docker run -d --name bloodbank -p 127.0.0.1:7070:7070 -v bloodbank:/data \
+  -e BLOODBANK_KEY=choose-a-key ghcr.io/danielgtmn/bloodbank
+```
+
+The image runs on arm64 and x86-64. It does not start without a key.
+
+```sh
+auth='Authorization: Bearer choose-a-key'
+json='Content-Type: application/json'
+db=http://localhost:7070/collections
+
+# A collection needs to know which field is the partition key
+curl $db -H "$auth" -H "$json" -d '{"name":"orders","partition_key":"customer"}'
+
+curl $db/orders/docs -H "$auth" -H "$json" -d '{"id":"1","customer":"ada","total":42,"tags":["new"]}'
+curl "$db/orders/docs/1?pk=ada" -H "$auth"
+curl $db/orders/query -H "$auth" -H "$json" -d '{"filter":[{"path":"total","op":">","value":10}]}'
+```
+
+- The data is in the volume `/data`. The server runs as user 10001, so a folder of your own mounted there has to be
+  writable for that user.
+- Options go at the end of the command, for example `--partitions 32`. Leave `--port` alone and change the first port of
+  `-p` instead.
+
+### Downloads
+
+[Releases](https://github.com/danielgtmn/bloodbank/releases) have the program for `linux-x86_64`, `linux-arm64` and
+`macos-arm64`, with checksums in `SHA256SUMS.txt`:
+
+```sh
+version=0.1.0 system=linux-x86_64
+url=https://github.com/danielgtmn/bloodbank/releases/download/v$version
+curl -fLO $url/bbank-$version-$system.tar.gz
+curl -fL $url/SHA256SUMS.txt | grep $system | shasum -a 256 -c -
+tar -xzf bbank-$version-$system.tar.gz bbank
+./bbank --data data        # http://127.0.0.1:7070, only from this machine and without a key
+```
+
+They need glibc 2.34 (Debian 12, Ubuntu 22.04) or macOS 15. The processor must support AVX2 on x86-64 and ARMv8.2 on
+Linux arm64, which rules out the Raspberry Pi 4. The same goes for the image. For an older processor, build it yourself
+with `BLOOD_CPU=generic`.
+
+### Building from source
+
 You need [Blood 0.0.23](https://github.com/anomalyco/blood/releases) and Clang 16 or newer, on macOS (arm64) or Linux.
 
 ```sh
 git clone https://github.com/danielgtmn/bloodbank && cd bloodbank
 blood pkg fetch
 blood build -o ./bbank
-./bbank --data data        # http://127.0.0.1:7070
-```
-
-In a second terminal:
-
-```sh
-json='Content-Type: application/json'
-db=http://localhost:7070/collections
-
-# A collection needs to know which field is the partition key
-curl $db -H "$json" -d '{"name":"orders","partition_key":"customer"}'
-
-curl $db/orders/docs -H "$json" -d '{"id":"1","customer":"ada","total":42,"tags":["new"]}'
-curl "$db/orders/docs/1?pk=ada"
-curl $db/orders/query -H "$json" -d '{"filter":[{"path":"total","op":">","value":10}]}'
-```
-
-With Docker, on arm64:
-
-```sh
-docker build -t bloodbank -f bench/Dockerfile .
-docker run -p 7070:7070 -v bloodbank:/data -e BLOODBANK_KEY=choose-a-key bloodbank
-curl localhost:7070/collections -H 'Authorization: Bearer choose-a-key'
+./bbank --data data
 ```
 
 ## Running a cluster
 
-Start three servers with the same list. `--id` says which entry a server is.
+[compose.yaml](compose.yaml) starts three servers in containers, on the ports 7080 to 7082:
+
+```sh
+curl -fLO https://raw.githubusercontent.com/danielgtmn/bloodbank/main/compose.yaml
+export BLOODBANK_KEY=choose-a-key
+docker compose up -d --wait
+curl localhost:7080/status -H "Authorization: Bearer $BLOODBANK_KEY"
+
+docker compose stop db0      # the other two keep working
+docker compose start db0     # it catches up
+```
+
+In a clone of this repository, the same command builds the image if it has not been published yet.
+
+Without containers, start three servers with the same list. `--id` says which entry a server is.
 
 ```sh
 peers=127.0.0.1:7071,127.0.0.1:7072,127.0.0.1:7073
@@ -114,6 +156,15 @@ Both work over HTTP with a running database, a single server as well as a cluste
 - A damaged or incomplete file is refused before anything is written.
 - The file contains all documents as plain JSON lines, unencrypted. `gzip` makes it a lot smaller.
 - With a key, set `BLOODBANK_KEY` for these commands as well.
+
+With the image, next to the container `bloodbank` from above:
+
+```sh
+docker run --rm --network container:bloodbank --user "$(id -u)" -v "$PWD:/backup" \
+  -e BLOODBANK_KEY=choose-a-key ghcr.io/danielgtmn/bloodbank backup /backup/monday.backup
+```
+
+`restore /backup/monday.backup` works the same way.
 
 ## API
 
@@ -277,6 +328,7 @@ None of this covers power loss, failing disks or months of operation. [Details](
 blood test                          # unit tests, model checking, simulation
 python3 tests/e2e.py ./bbank        # HTTP from start to finish, with kill -9
 python3 tests/chaos.py ./bbank      # cluster and backups under failures
+tests/image.sh IMAGE                # the container image, needs Docker
 python3 tests/mutants.py            # plants bugs, the tests must find them
 bench/run.sh                        # comparison with MongoDB, needs Docker and Go
 ```
