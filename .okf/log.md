@@ -6,3 +6,4 @@
 * **Creation**: First version with [system](/system/index.md), [decisions](/decisions/index.md) and [playbooks](/playbooks/index.md).
 * **Update**: Aggregates added to [Queries](/system/queries.md).
 * **Update**: [Partition](/system/partition.md) maps its tables, a [Raft group](/system/raft-group.md) answers forwarded writes itself.
+* **Update**: Partitions move data into tables ahead of time, see [Partition](/system/partition.md) and [Raft group](/system/raft-group.md).

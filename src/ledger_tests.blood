@@ -115,12 +115,12 @@ test "a segment prepared in advance is used next" {
         std.sys.Fs.make_dir_all("/log")?
         let l = Ledger.open("/log", 1, 2000)?
         defer Ledger.close(move l)
-        l.prepare()?
-        l.prepare()?
+        l.prepare({ => true })?
+        l.prepare({ => true })?
         assert std.sys.Fs.exists("/log/spare")? && !std.sys.Fs.exists("/log/next")?
         for n in 1..=20 { log(l, 0, n)? }
         assert !std.sys.Fs.exists("/log/spare")? && segments("/log")? == ["wal-1", "wal-2"]
-        l.prepare()?
+        l.prepare({ => true })?
         assert std.sys.Fs.exists("/log/spare")?
     }
 }

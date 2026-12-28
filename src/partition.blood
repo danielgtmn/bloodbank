@@ -77,6 +77,9 @@ pub linear struct Part {
     priv dead_bytes: u64
     /// Up to where `kv` had moved changes into tables when [[Part.map_tables]] last looked.
     priv mapped_to: u64
+    /// The last log entry whose effects are in tables, as far as known. Tables are synced when they are made, so
+    /// the log is not needed up to here.
+    priv stored: u64
     /// Documents written since then, as hashes of their keys. See [[Part.is_in_memory]].
     priv fresh: Set<u64>
     priv hash_key: std.crypto.SipKey
@@ -116,7 +119,7 @@ pub fn Part.open(dir: str, durability: kv.Durability, hash_key: std.crypto.SipKe
     }
     let range = match db.get(RANGE_KEY)? { .Some(raw) => Range { first: u64_of(raw), last: u64_of(raw.view_of()[8..]) }, .None => Range {} }
     let dropped = [u32_of(entry.key.view_of()[1..]) for entry in db.scan_prefix([TAG_DROPPED])?]
-    Part { db: move db, durability, counter, applied, range, config: raft.Config {}, dropped, dead_bytes: 0, mapped_to: db.stats().flushed_seq, fresh: Set.new(), hash_key }
+    Part { db: move db, durability, counter, applied, range, config: raft.Config {}, dropped, dead_bytes: 0, mapped_to: db.stats().flushed_seq, stored: 0, fresh: Set.new(), hash_key }
 }
 
 pub fn Part.close(move p: Part) needs { std.sys.Fs } {
@@ -125,6 +128,7 @@ pub fn Part.close(move p: Part) needs { std.sys.Fs } {
 }
 
 pub fn Part.applied(p: Part) -> Mark { p.applied }
+pub fn Part.stored(p: Part) -> u64 { p.stored }
 pub fn Part.counter(p: Part) -> u64 { p.counter }
 pub fn Part.set_config(mut p: Part, c: raft.Config) { p.config = c }
 pub fn Part.range(p: Part) -> Range { p.range }
@@ -237,15 +241,28 @@ priv fn Part.commit(mut p: Part, batch: kv.WriteBatch, durability: kv.Durability
     wrote?
 }
 
-/// Maps tables that `kv` has written since the last time. It reads those through several system calls per
-/// lookup until then, which cost more than everything else about an update.
-priv fn Part.map_tables(mut p: Part) needs { std.sys.Fs } {
+/// Notices when `kv` has moved its memory into tables, and maps those. It reads unmapped tables through several
+/// system calls per lookup, which cost more than everything else about an update. `again` maps them in any case.
+priv fn Part.map_tables(mut p: Part, again: bool = false) needs { std.sys.Fs } {
     let now = p.db.stats().flushed_seq
-    if now == p.mapped_to { return }
-    p.mapped_to = now
-    p.fresh = Set.new()
+    if now == p.mapped_to && !again { return }
+    if now != p.mapped_to {
+        p.mapped_to = now
+        p.fresh = Set.new()
+        p.stored = p.applied.index
+    }
     // What cannot be mapped is still read the slow way.
     p.db.remap_tables() ?? ()
+}
+
+/// How full the memory of `kv` is, in percent. At 100, the next change first has to move it into a table.
+pub fn Part.memory_used(p: Part) -> u64 { p.db.stats().mem_bytes * 100 / kv.DEFAULT_MEMTABLE_BYTES }
+
+/// Moves what is in memory into a table, before a change has to wait for it.
+pub fn Part.store(mut p: Part) needs { std.sys.Fs } fails { kv.Error } {
+    let done = try p.db.flush()
+    p.map_tables()
+    done?
 }
 
 /// Whether reading this document certainly does not have to wait for the disk. A mapped table does not help
@@ -805,7 +822,6 @@ pub fn Part.reclaim(mut p: Part, min_dead: u64) -> u64 needs { std.sys.Fs } fail
     p.db.compact()?
     p.dead_bytes = 0
     let freed = p.db.blob_gc(30)?
-    p.mapped_to = 0
-    p.map_tables()
+    p.map_tables(true)
     freed
 }

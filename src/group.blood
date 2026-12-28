@@ -6,8 +6,9 @@ namespace bloodbank
 priv const TICK_MS: u64 = 50
 priv const EVENTS_PER_TURN: u64 = 1024
 priv const APPLY_PER_TURN: u64 = 512
-/// The log is compacted from this many entries or bytes on.
-priv const LOG_ENTRIES: u64 = 8192
+/// From this many entries or bytes on, the data is synced just to compact the log. Usually that is not necessary,
+/// because the data moves into tables before.
+priv const LOG_ENTRIES: u64 = 24_576
 pub const LOG_BYTES: u64 = 67_108_864
 /// This many entries are kept for servers that are slightly behind.
 priv const LOG_KEEP: u64 = 2048
@@ -31,6 +32,8 @@ pub enum Event {
     Installed { state: u64, mark: Mark, config: raft.Config, ticket: Ticket }
     /// The transfer to this member is over, successful or not.
     Shipped { member: u64 }
+    /// The partition can be used again, see [[Engine.tend_memory]].
+    Stored
 }
 
 /// A request to send a member all the data.
@@ -78,6 +81,8 @@ priv struct Desk {
     /// No further request to change the map before this check.
     quiet_until: u64 = 0
     applied_bytes: u64 = 0
+    /// See [[Part.stored]].
+    stored: u64 = 0
 }
 
 priv fn Engine.tell(e: Engine, who: Caller, move reply: Reply) {
@@ -142,6 +147,9 @@ priv fn Engine.drive(e: Engine, partition: u64) needs { std.sys.Fs, std.sys.Net,
         }
         e.store_and_send(partition, mut r, mut journal)?
         e.lanes[partition].set_leader(r.leader)
+        // While the partition is busy with itself, the group goes on without it. Otherwise it would neither store
+        // new entries nor show that it is still there, and the others would elect somebody else.
+        if e.lanes[partition].is_storing() { continue }
         e.apply(mut d, r)?
         e.release_readers(mut d, mut r)
         e.ship_and_compact(mut d, mut r, mut journal)?
@@ -195,6 +203,7 @@ priv fn Engine.take_events(e: Engine, mut d: Desk, mut r: raft.Raft, mut journal
                 // If something is still missing, the next reply will say so.
                 r.needs_snapshot[member] = false
             }
+            .Stored => {}
         }
     }
     let leader = r.leader
@@ -215,7 +224,8 @@ priv fn Engine.take_events(e: Engine, mut d: Desk, mut r: raft.Raft, mut journal
 /// Applies what is committed and passes on the results.
 priv fn Engine.apply(e: Engine, mut d: Desk, r: raft.Raft) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { kv.Error } {
     let lane = d.partition
-    let applied = e.lanes[lane].part.with { mut p => p.applied().index }
+    let (applied, stored) = e.lanes[lane].part.with { mut p => (p.applied().index, p.stored()) }
+    d.stored = stored
     while applied < r.commit {
         let end = applied
         let commands: Vec<Option<Command>> = []
@@ -284,6 +294,12 @@ priv fn Engine.ship_and_compact(e: Engine, mut d: Desk, mut r: raft.Raft, mut jo
     }
     // After the data, the receiver needs the entries that arrive in the meantime.
     let crowded = e.ledger.is_crowded_by(d.partition)
+    if !busy && d.stored > r.base + LOG_KEEP * 2 {
+        // The next turn stores the new beginning of the log, usually together with new entries.
+        r.compact(d.stored - LOG_KEEP)
+        d.applied_bytes = 0
+        return
+    }
     if busy || (!crowded && r.log.len() < LOG_ENTRIES && d.applied_bytes < LOG_BYTES) { return }
     // Nothing to let go of. Whatever has not been applied yet has to stay.
     if crowded && r.commit <= r.base { return }

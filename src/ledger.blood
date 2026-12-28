@@ -14,6 +14,9 @@ pub const SEGMENT_BYTES: u64 = 67_108_864
 priv const RECORD_HEAD_BYTES: u64 = 16
 /// Beyond this many segments, partitions with old entries are asked to let go of them.
 priv const CROWDED_SEGMENTS: u64 = 4
+/// Partitions with fewer entries than this are asked as soon as their entries are old. For them it is cheap, and
+/// one that hardly ever changes would otherwise hold on to a segment until all others have to let go as well.
+priv const QUIET_ENTRIES: u64 = 1024
 
 /// What a partition has to remember besides its entries.
 @derive(Copy, Eq, Show)
@@ -82,6 +85,8 @@ pub struct Ledger {
     /// Per partition, see [[Ledger.is_crowded_by]].
     priv crowded: Vec<Flag>
     priv was_crowded: std.sync.Atomic<bool>
+    /// How much of the segment being written is used, in percent, or 0 if the next one exists already.
+    priv need: std.sync.Atomic<u64>
 }
 
 /// The cheapest sync that survives a power loss. On Linux that is `fdatasync`: the size of a segment never
@@ -92,18 +97,22 @@ priv fn segment_path(dir: str, number: u64) -> str { "$dir/wal-$number" }
 priv fn spare_path(dir: str) -> str { "$dir/spare" }
 priv fn sync_dir(dir: str) needs { std.sys.Fs } fails { kv.Error } { (std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir)) catch { _ => fail kv.Error.Io }) }
 
-/// Creates a file of `size` bytes and stores it completely, so that later syncs only have to store content.
-priv fn create_full(path: str, size: u64) needs { std.sys.Fs } fails { kv.Error } {
+/// Creates a file of `size` bytes and stores it completely, so that later syncs only have to store content. After
+/// each step but the last, `go_on` decides whether to continue.
+priv fn create_full(path: str, size: u64, go_on: std.os.Fd -> bool) needs { std.sys.Fs } fails { kv.Error } {
     let fd = std.sys.Fs.open(path, .ReadWriteCreateTrunc) catch { _ => fail kv.Error.Io }
-    let wrote = try fill(fd, size)
+    let wrote = try fill(fd, size, go_on)
     std.sys.Fs.close_quiet(move fd)
     wrote?
 }
 
-priv fn fill(fd: std.os.Fd, size: u64) needs { std.sys.Fs } fails { kv.Error } {
+priv fn fill(fd: std.os.Fd, size: u64, go_on: std.os.Fd -> bool) needs { std.sys.Fs } fails { kv.Error } {
     let zeros: Vec<u8> = Vec.filled(std.num.min(size, 1_048_576), 0)
     let at: u64 = 0
-    while at < size { at += (std.sys.Fs.write_at(fd, at, zeros.view_of()[..std.num.min(size - at, zeros.len())]) catch { _ => fail kv.Error.Io }) }
+    while at < size {
+        at += (std.sys.Fs.write_at(fd, at, zeros.view_of()[..std.num.min(size - at, zeros.len())]) catch { _ => fail kv.Error.Io })
+        if at < size && !go_on(fd) { fail kv.Error.Io }
+    }
     std.sys.Fs.sync(fd, .Stable) catch { _ => fail kv.Error.Io }
 }
 
@@ -129,7 +138,7 @@ pub fn Ledger.open(dir: str, partitions: u64, size: u64 = SEGMENT_BYTES) -> Ledg
     for p in 0..partitions { check_track(tracks[p], mut logs[p])? }
     let number: u64 = 1
     if numbers.len() > 0 { number = numbers[numbers.len() - 1] } else {
-        create_full(segment_path(dir, 1), size)?
+        create_full(segment_path(dir, 1), size, { _ => true })?
         sync_dir(dir)?
         numbers.push(1)
     }
@@ -149,7 +158,7 @@ pub fn Ledger.open(dir: str, partitions: u64, size: u64 = SEGMENT_BYTES) -> Ledg
         file: std.sync.Mutex.new<LogFile>(LogFile { dir: dir.clone(), size, sync: lasting_sync(), fd: move fd, number, length, at, segments: numbers, has_spare, tracks, failed: false })
         queue: std.sync.Mutex.new<Waiting>(Waiting {}), seats: move seats
         found: std.sync.Mutex.new<Vec<Vec<raft.Entry>>>(logs)
-        crowded: move crowded, was_crowded: std.sync.Atomic.new<bool>(false)
+        crowded: move crowded, was_crowded: std.sync.Atomic.new<bool>(false), need: std.sync.Atomic.new<u64>(0)
     }
 }
 
@@ -319,6 +328,7 @@ pub fn Ledger.write(l: Ledger, move change: Change.Log) needs { std.sys.Fs } fai
     let error = l.file.with { mut f =>
         let failed: Option<kv.Error> = match (try f.append(taken)) { .Ok(_) => .None, .Err(e) => .Some(e) }
         l.note_crowded(f)
+        l.need.store(if f.has_spare { 0 } else { f.at * 100 / f.length }, .Relaxed)
         failed
     }
     let next = l.queue.with { mut q =>
@@ -393,7 +403,7 @@ priv fn LogFile.start_segment(mut f: LogFile, room: u64) needs { std.sys.Fs } fa
         std.sys.Fs.rename(spare_path(f.dir), path) catch { _ => fail kv.Error.Io }
         f.has_spare = false
     } else {
-        create_full(path, std.num.max(f.size, need)) catch { _ => {
+        create_full(path, std.num.max(f.size, need), { _ => true }) catch { _ => {
             std.sys.Fs.remove(path) ?? ()
             fail kv.Error.Exhausted
         } }
@@ -410,11 +420,22 @@ priv fn LogFile.start_segment(mut f: LogFile, room: u64) needs { std.sys.Fs } fa
 
 /// Makes sure that the next segment is ready before it is needed. Creating one takes long enough for everybody
 /// writing to notice.
-pub fn Ledger.prepare(l: Ledger) needs { std.sys.Fs } fails { kv.Error } {
+///
+/// Even in the background, a disk that gets all of it at once keeps the syncs of the log waiting for hundreds of
+/// milliseconds. So it is written in small steps, each of them synced, with a `pause` in between unless there is
+/// no time for that. `pause` returns whether to go on.
+pub fn Ledger.prepare(l: Ledger, pause: () -> bool) needs { std.sys.Fs } fails { kv.Error } {
     let (missing, dir, size) = l.file.with { mut f => (!f.has_spare && !f.failed, f.dir.clone(), f.size) }
     if !missing { return }
     let path = "$dir/next"
-    create_full(path, size)?
+    let made = try create_full(path, size, { fd =>
+        // A failed sync is only reported once, so the last one would not notice.
+        if (try std.sys.Fs.sync(fd, lasting_sync())) is .Err(_) { false } else { l.need.load(.Relaxed) >= 50 || pause() }
+    })
+    if made is .Err(e) {
+        std.sys.Fs.remove(path) ?? ()
+        fail e
+    }
     l.file.with { mut f =>
         // A used segment may have taken the place in the meantime.
         if f.has_spare { std.sys.Fs.remove(path) ?? () } else {
@@ -444,14 +465,22 @@ priv fn LogFile.drop_unused(mut f: LogFile) needs { std.sys.Fs } {
 pub fn Ledger.is_crowded_by(l: Ledger, partition: u64) -> bool { l.crowded[partition].get() }
 
 priv fn Ledger.note_crowded(l: Ledger, f: LogFile) {
-    let crowded = f.segments.len() > CROWDED_SEGMENTS
-    if !crowded && !l.was_crowded.load(.Relaxed) { return }
-    l.was_crowded.store(crowded, .Relaxed)
+    // Nothing can be old yet.
+    if f.segments.len() <= CROWDED_SEGMENTS / 2 && !l.was_crowded.load(.Relaxed) { return }
+    let full = f.segments.len() > CROWDED_SEGMENTS
+    let any = false
     for p in 0..f.tracks.len() {
         let old = match f.tracks[p].oldest() { .Some(n) => n + CROWDED_SEGMENTS / 2 <= f.number, .None => false }
-        l.crowded[p].set(crowded && old)
+        let asked = old && (full || f.tracks[p].last - f.tracks[p].head.base < QUIET_ENTRIES)
+        l.crowded[p].set(asked)
+        any = any || asked
     }
+    l.was_crowded.store(any, .Relaxed)
 }
+
+/// Whether it is time to [[Ledger.prepare]]. Not right after a segment has begun: the oldest one often becomes free
+/// shortly after, and can be used again.
+pub fn Ledger.needs_segment(l: Ledger) -> bool { l.need.load(.Relaxed) >= 25 }
 
 pub fn Ledger.head(l: Ledger, partition: u64) -> Head { l.file.with { mut f => f.tracks[partition].head } }
 

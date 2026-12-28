@@ -355,7 +355,7 @@ That is what most of the work went into:
   It also grows a cluster from one server to five, splits and moves partitions and removes the first server, all under
   load.
 - Random queries are compared with a full scan.
-- **82 bugs are planted on purpose** to prove that the tests notice them.
+- **85 bugs are planted on purpose** to prove that the tests notice them.
 
 Power loss is only simulated, and nothing covers failing disks or months of operation. [Details](docs/architecture.md#tests).
 

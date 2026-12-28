@@ -33,6 +33,11 @@ priv const SCAN_MS: u64 = 2000
 priv const SCAN_BYTES: u64 = 16_777_216
 priv const MISSES_IN_A_ROW: u64 = 8
 priv const RETRY_EVERY: u64 = 64
+/// How often [[Engine.tend_memory]] looks at the partitions, and how long it waits after a failure.
+priv const STORE_EVERY_NS: u64 = 50_000_000
+priv const STORE_RETRY_NS: u64 = 5_000_000_000
+/// Between two steps of [[Ledger.prepare]].
+priv const PREPARE_PAUSE_NS: u64 = 20_000_000
 priv const NO_LEADER: u64 = 0xffff_ffff_ffff_ffff
 
 /// How long a request waits for the leader before it gives up.
@@ -81,6 +86,8 @@ pub struct Lane {
     incoming: std.sync.Mutex<Incoming>
     /// Reads in a row that memory could not answer, see [[Engine.get_at_once]].
     misses: std.sync.Atomic<u64>
+    /// The partition is moving data into tables and is of no use to anybody until that is done.
+    storing: std.sync.Atomic<bool>
 }
 
 priv struct Inbound { from: u64, ticket: Ticket, request: Request }
@@ -180,7 +187,7 @@ priv fn current_state(dir: str, partition: u64, ledger: Ledger) -> u64 needs { s
 
 priv fn close_lanes(move lanes: Vec<Lane>) needs { std.sys.Fs } {
     Vec.drain_with<Lane>(move lanes) { move lane =>
-        let Lane { part, queue, solo, events, leader: _, term: _, lead, active: _, wanted: _, trim, incoming, misses: _ } = move lane
+        let Lane { part, queue, solo, events, leader: _, term: _, lead, active: _, wanted: _, trim, incoming, misses: _, storing: _ } = move lane
         let _ = std.sync.Mutex.into_inner<Option<Vec<u8>>>(move trim)
         let _ = std.sync.Mutex.into_inner<Queue>(move queue)
         let _ = std.sync.Mutex.into_inner<Solo>(move solo)
@@ -240,7 +247,7 @@ pub fn Engine.open(dir: str, options: EngineOptions = EngineOptions {}) -> Engin
             wanted: std.sync.Atomic.new<bool>(has_log)
             trim: std.sync.Mutex.new<Option<Vec<u8>>>(.None)
             incoming: std.sync.Mutex.new<Incoming>(Incoming.none())
-            misses: std.sync.Atomic.new<u64>(0)
+            misses: std.sync.Atomic.new<u64>(0), storing: std.sync.Atomic.new<bool>(false)
         })
     }
     let e = Engine {
@@ -357,8 +364,48 @@ pub fn Engine.start_trim(e: Engine, partition: u64) { e.lanes[partition].trim.wi
 /// Keeps the log supplied with empty segments until `stop` is set.
 pub fn Engine.tend_log(e: Engine, stop: std.sync.WaitFlag) needs { std.sys.Fs } {
     // If this fails, whoever needs the segment creates it and reports the error.
-    while !stop.wait_timeout(50_000_000) { e.ledger.prepare() ?? () }
+    while !stop.wait_timeout(50_000_000) { if e.ledger.needs_segment() { e.ledger.prepare({ => !stop.wait_timeout(PREPARE_PAUSE_NS) }) ?? () } }
 }
+
+/// Moves the data of partitions into tables until `stop` is set, one after the other. That takes a few syncs and
+/// up to a second on a slow disk. Left to itself, `kv` does it during a write once its memory is full, and that
+/// happens to all partitions at about the same time, because they grow at the same rate.
+pub fn Engine.tend_memory(e: Engine, stop: std.sync.WaitFlag) needs { std.sys.Fs } {
+    let pause = STORE_EVERY_NS
+    // Trying again right away would keep the partition from everybody else, for nothing if the disk is full.
+    while !stop.wait_timeout(pause) { pause = if e.store_full() { STORE_EVERY_NS } else { STORE_RETRY_NS } }
+}
+
+/// `false` if one of them failed.
+pub fn Engine.store_full(e: Engine) -> bool needs { std.sys.Fs } {
+    let fine = true
+    for i in 0..e.lanes.len_linear() {
+        // Whoever is using the partition right now does not have to wait for the question.
+        let used = e.lanes[i].part.try_with { mut p => p.memory_used() } ?? 0
+        if used >= e.store_at(i) && !e.store(i) { fine = false }
+        // Whoever writes takes care of this as well, but a partition may never change again. In a cluster, its
+        // group does it.
+        if !e.clustered() && e.ledger.is_crowded_by(i) { e.let_go(i) ?? () }
+    }
+    fine
+}
+
+/// The copies of a partition have the same content, so each server starts at a different point. Those that
+/// follow go first: nobody waits for them, and whoever leads next probably has it behind them.
+priv fn Engine.store_at(e: Engine, partition: u64) -> u64 {
+    if e.leads(partition) { 90 } else { 55 + (e.cluster.me + partition) % 3 * 10 }
+}
+
+pub fn Engine.store(e: Engine, partition: u64) -> bool needs { std.sys.Fs } {
+    e.lanes[partition].set_storing(true)
+    // If it fails, nothing is lost, and a change that finds no room reports it.
+    let done = e.lanes[partition].part.with { mut p => (try p.store()) is .Ok(_) }
+    e.lanes[partition].set_storing(false)
+    if e.clustered() { let _ = e.lanes[partition].events.try_send(.Stored) }
+    done
+}
+pub fn Lane.is_storing(lane: Lane) -> bool { lane.storing.load(.Acquire) }
+priv fn Lane.set_storing(lane: Lane, on: bool) { lane.storing.store(on, .Release) }
 
 /// Stops the server: continuing could corrupt data.
 pub fn Engine.fail_stop(e: Engine, why: str) { e.broken.with { mut b => if b is .None { b = .Some(why.clone()) } } }
@@ -466,12 +513,20 @@ priv fn Engine.log_and_apply(e: Engine, partition: u64, mut s: Solo, commands: V
             fail unknown_outcome()
         }
     }
-    let results = e.lanes[partition].part.with { mut p => p.execute(commands, .Some(Mark { index: last, term: 1 })) catch { _ => {
-        s.stuck = true
-        fail unknown_outcome()
-    } } }
+    let (results, stored) = e.lanes[partition].part.with { mut p =>
+        let out = p.execute(commands, .Some(Mark { index: last, term: 1 })) catch { _ => {
+            s.stuck = true
+            fail unknown_outcome()
+        } }
+        (out, p.stored())
+    }
     s.last = last
     s.bytes += size
+    if stored > s.base {
+        // What is in tables is durable. The next change tells the log.
+        s.base = stored
+        s.bytes = 0
+    }
     if s.bytes >= LOG_BYTES || e.ledger.is_crowded_by(partition) {
         if (try e.shorten_log(partition, mut s)) is .Err(_) { s.stuck = true }
     }

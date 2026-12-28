@@ -31,6 +31,8 @@ in `src/keys.blood`.[^keys]
 - `pk_hash` must never change. It decides where existing documents are found.
 - Everything `Part` writes goes through `Part.commit`, which maps tables that `kv` has just made. Unmapped ones still work,
   but lookups in them are several times slower.
+- `Part.stored` says up to where the log is no longer needed, because everything before is in synced tables. It may be
+  too low, never too high.
 - A mapped table can make a thread wait for the disk without any error. Whoever must not wait asks
   `Part.is_in_memory` first.
 - Commands must be deterministic, see [replicated commands](/decisions/replicate-commands.md).

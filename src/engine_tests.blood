@@ -396,6 +396,8 @@ priv fn until_power_loss(mut d: Dice, mut known: Known, fault: bool) needs { std
 
         if fault { std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 1 + d.roll(400), space: 0 }) }
         for _ in 0..d.roll(40) {
+            // Moves data into tables, which lets go of the log without syncing anything else.
+            if d.roll(6) == 0 { let _ = e.store(d.roll(3)) }
             let id = "${d.roll(9)}"
             let n = (known.docs.get_cloned(id) ?? 0) + 1
             match (try change(e, "c", .Upsert, "{\"id\":\"$id\",\"pk\":\"p$id\",\"n\":$n,\"fill\":\"${std.text.repeat("x", d.roll(300))}\"}")) {
@@ -505,6 +507,32 @@ test "documents stay readable and changeable while kv moves them into tables" {
     }
 }
 
+test "moving data into tables in time lets go of the log without a sync" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
+        let e = Engine.open("/db", EngineOptions { partitions: .Some(1), segment_bytes: 20_000_000 })?
+        defer Engine.close(move e)
+        // The log has room, so nothing but the table makes it shorter.
+        e.create_collection(info("c", "pk"))?
+        let i: u64 = 0
+        while e.lanes[0].part.with({ mut p => p.memory_used() }) < 90 {
+            let _ = change(e, "c", .Upsert, fill_text(i * 2, 0))?
+            i += 1
+            assert i < 30
+        }
+        let before = e.lanes[0].solo.with { mut s => (s.base, s.last) }
+        assert before.0 == 0 && before.1 == i
+        assert e.store_full()
+        assert e.lanes[0].part.with { mut p => p.memory_used() } == 0
+        assert !e.lanes[0].is_storing()
+        let _ = change(e, "c", .Upsert, fill_text(1, 0))?
+        // Everything up to the table is gone from the log with the change after the next one.
+        assert e.lanes[0].solo.with { mut s => (s.base, s.last) } == (i, i + 1)
+        let _ = change(e, "c", .Upsert, fill_text(3, 0))?
+        assert e.ledger.head(0).base == i
+        for k in 0..i { assert e.get("c", "p", "${k * 2}")?.0.text == fill_text(k * 2, 0) }
+    }
+}
+
 test "a restart in the middle of a batch applies nothing twice" {
     let key = provide { std.sys.Random.Live } { std.crypto.SipKey.random()? }
     let c = Collection.new(1, info("c", "pk"))?
@@ -532,4 +560,20 @@ test "a restart in the middle of a batch applies nothing twice" {
         } }
     }
     assert halfway > 0
+}
+
+test "a partition that no longer changes does not keep the log from being used again" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
+        let e = Engine.open("/db", EngineOptions { partitions: .Some(2), segment_bytes: 20_000 })?
+        defer Engine.close(move e)
+        // This is the last thing that the partition with the collections has to do.
+        e.create_collection(info("c", "pk"))?
+        for i in 0..600 {
+            let _ = change(e, "c", .Upsert, "{\"id\":\"${i % 5}\",\"pk\":\"p\",\"fill\":\"${std.text.repeat("x", 500)}\"}")?
+            if i % 20 == 0 { assert e.store_full() }
+        }
+        let n: u64 = 0
+        for f in std.sys.Fs.list("/db/log")? { if f.name.starts_with("wal-") { n += 1 } }
+        assert n <= 6
+    }
 }
