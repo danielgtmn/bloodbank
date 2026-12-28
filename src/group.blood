@@ -148,18 +148,18 @@ priv fn Engine.drive(e: Engine, partition: u64) needs { std.sys.Fs, std.sys.Net,
 pub fn Engine.store_and_send(e: Engine, partition: u64, mut r: raft.Raft, mut journal: Journal) needs { std.sys.Fs, std.sys.Net } fails { kv.Error } {
     e.lanes[partition].set_term(r.term)
     let later: Vec<raft.Message> = []
-    for m in std.mem.take(mut r.outbox) {
-        if m.body is .Append { .. } && journal.term() == r.term { e.send_raft(partition, m) } else { later.push(m.clone()) }
+    for m in move std.mem.take(mut r.outbox) {
+        if m.body is .Append { .. } && journal.term() == r.term { e.send_raft(partition, m) } else { later.push(m) }
     }
     journal.save(e.ledger, mut r, journal.state())?
-    for m in later { e.send_raft(partition, m) }
+    for m in move later { e.send_raft(partition, m) }
 }
 
 /// Keeps back what is from a term this server does not show yet. That never happens as long as
 /// [[Engine.store_and_send]] keeps to its order.
-pub fn Engine.send_raft(e: Engine, partition: u64, m: raft.Message) needs { std.sys.Net } {
+pub fn Engine.send_raft(e: Engine, partition: u64, move m: raft.Message) needs { std.sys.Net } {
     if m.term > e.lanes[partition].term_now() { return }
-    e.peers.send(m.to, .Raft { partition, message: m.clone() })
+    e.peers.send(m.to, .Raft { partition, message: m })
 }
 
 priv fn Engine.take_events(e: Engine, mut d: Desk, mut r: raft.Raft, mut journal: Journal, mut events: Vec<Event>)
@@ -556,8 +556,8 @@ priv fn Engine.complete_transfer(e: Engine, partition: u64, transfer: u64, chunk
 // Connecting to the other servers
 
 /// Distributes what arrives from `from`. Must not wait, otherwise the connection stalls.
-pub fn Engine.on_frame(e: Engine, from: u64, f: Frame) needs { std.sys.Net } {
-    match f {
+pub fn Engine.on_frame(e: Engine, from: u64, move f: Frame) needs { std.sys.Net } {
+    match move f {
         .Raft { partition, message } => {
             // Otherwise a misconfigured server could vote on behalf of another one.
             if partition >= e.lanes.len_linear() || message.from != from || message.to != e.cluster.me || from == e.cluster.me { return }
@@ -566,12 +566,12 @@ pub fn Engine.on_frame(e: Engine, from: u64, f: Frame) needs { std.sys.Net } {
                 e.lanes[partition].want()
                 return
             }
-            let _ = e.lanes[partition].events.try_send(.Peer(message.clone()))
+            let _ = e.lanes[partition].events.try_send(.Peer(message))
         }
-        .Request { ticket, request } => if e.inbound.try_send(Inbound { from, ticket, request: request.clone() }) is .Err(_) {
+        .Request { ticket, request } => if e.inbound.try_send(Inbound { from, ticket, request }) is .Err(_) {
             e.peers.send(from, .Reply { ticket, reply: .Failed(busy()) })
         }
-        .Reply { ticket, reply } => e.waiters.answer(ticket, reply.clone())
+        .Reply { ticket, reply } => e.waiters.answer(ticket, reply)
         .Confirm { ticket, leads } => e.peers.send(from, .Reply { ticket, reply: e.agree(leads) })
         .Hello { .. } | .Ping => {}
     }
@@ -599,7 +599,7 @@ pub fn Engine.run_cluster(e: Engine, listener: std.os.Fd)
         for _ in 0..INBOUND_WORKERS { running.push_linear(fork { e.run_inbound() }) }
         running.push_linear(fork { e.run_shipper() })
         running.push_linear(fork { e.run_chores() })
-        running.push_linear(fork { e.peers.run_listener(listener, { from, f => e.on_frame(from, f) }) })
+        running.push_linear(fork { e.peers.run_listener(listener, { from, move f => e.on_frame(from, move f) }) })
         // Partitions and servers come and go while the cluster is running.
         while !std.tasks.scope_cancelled() {
             for i in 0..e.lanes.len_linear() {

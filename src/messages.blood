@@ -373,7 +373,9 @@ priv fn read_reply(mut r: Reader) -> Reply fails { std.Malformed } {
 
 /// The complete frame, ready to send.
 pub fn Frame.encode(f: Frame) -> Vec<u8> {
-    let b = std.bytes.Bytes.new()
+    let b = std.bytes.Bytes.with_capacity(256)
+    // Length and checksum follow once the content is there.
+    b.push_u64_be(0)
     match f {
         .Hello { key, from, cluster, host, port } => {
             b.push_byte(0)
@@ -393,11 +395,10 @@ pub fn Frame.encode(f: Frame) -> Vec<u8> {
             put_leads(mut b, leads)
         }
     }
-    let out = std.bytes.Bytes.with_capacity(FRAME_HEAD_BYTES + b.len())
-    out.push_u32_be(b.len().to_u32())
-    out.push_u32_be(std.hash.crc32c(b.view_of()))
-    out.push_bytes(b.view_of())
-    out.into_vec()
+    let sum = std.hash.crc32c(b.view_of()[FRAME_HEAD_BYTES..])
+    b.put_u32_be(0, (b.len() - FRAME_HEAD_BYTES).to_u32())
+    b.put_u32_be(4, sum)
+    b.into_vec()
 }
 
 /// Reads the content of a frame whose checksum has already been verified.
