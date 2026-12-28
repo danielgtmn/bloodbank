@@ -405,7 +405,7 @@ test "many threads write at once and every change counts exactly once" {
         assert wins.load(.Acquire) == 50
         assert failures.load(.Acquire) == 0
         assert paged(e, "", 7)?.len() == 50
-        for i in 0..2 { assert e.lanes[i].queue.with({ mut q => q.done.len() + q.jobs.len() }) == 0 }
+        for i in 0..2 { assert e.lanes[i].queue.with({ mut q => q.jobs.len() + if q.busy { 1 } else { 0 } }) == 0 }
     }
 }
 

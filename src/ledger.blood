@@ -48,7 +48,8 @@ priv struct Track {
     places: Vec<(u64, u64)> = []
 }
 
-priv struct Waiting { next: u64 = 0, changes: Vec<(u64, Change.Log)> = [], done: Map<u64, Option<kv.Error>> = Map.new() }
+/// `busy` while somebody writes. Whoever that is, appoints a successor.
+priv struct Waiting { changes: Vec<Change.Log> = [], busy: bool = false }
 
 priv linear struct LogFile {
     dir: str
@@ -74,6 +75,8 @@ priv fn Flag.set(f: Flag, on: bool) { f.on.store(on, .Relaxed) }
 pub struct Ledger {
     priv file: std.sync.Mutex<LogFile>
     priv queue: std.sync.Mutex<Waiting>
+    /// One per partition.
+    priv seats: Vec<Seat.Log>
     /// Entries found when opening, until their partition fetches them.
     priv found: std.sync.Mutex<Vec<Vec<raft.Entry>>>
     /// Per partition, see [[Ledger.is_crowded_by]].
@@ -133,17 +136,23 @@ pub fn Ledger.open(dir: str, partitions: u64, size: u64 = SEGMENT_BYTES) -> Ledg
     let fd = std.sys.Fs.open(segment_path(dir, number), .ReadWrite) catch { _ => fail kv.Error.Io }
     let length = std.sys.Fs.size(fd) ?? 0
     let crowded = Vec.new_linear<Flag>()
+    let seats = Vec.new_linear<Seat.Log>()
+    for _ in 0..partitions { seats.push_linear(Seat.Log { result: std.sync.Mutex.new<Option<Option<kv.Error>>>(.None), bell: std.sync.Semaphore.new(0) }) }
     for _ in 0..partitions { crowded.push_linear(Flag { on: std.sync.Atomic.new<bool>(false) }) }
     Ledger {
         file: std.sync.Mutex.new<LogFile>(LogFile { dir: dir.clone(), size, sync: lasting_sync(), fd: move fd, number, length, at, segments: numbers, has_spare, tracks, failed: false })
-        queue: std.sync.Mutex.new<Waiting>(Waiting {})
+        queue: std.sync.Mutex.new<Waiting>(Waiting {}), seats: move seats
         found: std.sync.Mutex.new<Vec<Vec<raft.Entry>>>(logs)
         crowded: move crowded, was_crowded: std.sync.Atomic.new<bool>(false)
     }
 }
 
 pub fn Ledger.close(move l: Ledger) needs { std.sys.Fs } {
-    let Ledger { file, queue, found, .. } = move l
+    let Ledger { file, queue, found, seats, .. } = move l
+    Vec.drain_with<Seat.Log>(move seats) { move s =>
+        let Seat.Log { result, .. } = move s
+        let _ = std.sync.Mutex.into_inner<Option<Option<kv.Error>>>(move result)
+    }
     let _ = std.sync.Mutex.into_inner<Waiting>(move queue)
     let _ = std.sync.Mutex.into_inner<Vec<Vec<raft.Entry>>>(move found)
     let LogFile { fd, .. } = std.sync.Mutex.into_inner<LogFile>(move file)
@@ -266,34 +275,57 @@ priv fn Track.oldest(t: Track) -> Option<u64> {
 
 // Writing
 
-/// Stores `change` durably, together with whatever other partitions are writing right now.
+/// Stores `change` durably, together with whatever other partitions are writing right now. A partition only
+/// writes one change at a time.
+///
+/// Whoever comes first writes for everybody who is waiting. Those who arrive meanwhile wait for the next round,
+/// and one of them leads it. Everybody is woken directly: if they had to queue for a lock to learn that they
+/// are done, they would sit through the syncs of others.
 pub fn Ledger.write(l: Ledger, move change: Change.Log) needs { std.sys.Fs } fails { kv.Error } {
-    let ticket = l.queue.with { mut q =>
-        q.next += 1
-        q.changes.push((q.next, move change))
-        q.next
+    let me = change.partition
+    let leads = l.queue.with { mut q =>
+        q.changes.push(move change)
+        let first = !q.busy
+        q.busy = true
+        first
     }
-    let failed = l.file.with { mut f =>
-        let ready = l.queue.with { mut q => q.done.remove(ticket) }
-        if ready is .None {
-            let taken = l.queue.with { mut q => std.mem.take(mut q.changes) }
-            let error: Option<kv.Error> = match (try f.append(taken)) { .Ok(_) => .None, .Err(e) => .Some(e) }
-            l.note_crowded(f)
-            l.queue.with { mut q =>
-                for one in taken { q.done.insert(one.0, error) }
-                ready = q.done.remove(ticket)
-            }
+    if !leads {
+        l.seats[me].bell.acquire(1)
+        match move l.seats[me].take() {
+            .Some(.Some(e)) => fail e
+            .Some(.None) => return
+            // No result yet, so it is this one's turn to write.
+            .None => {}
         }
-        ready ?? .Some(kv.Error.Usage)
     }
-    if failed is .Some(e) { fail e }
+    let taken = l.queue.with { mut q => std.mem.take(mut q.changes) }
+    let error = l.file.with { mut f =>
+        let failed: Option<kv.Error> = match (try f.append(taken)) { .Ok(_) => .None, .Err(e) => .Some(e) }
+        l.note_crowded(f)
+        failed
+    }
+    let next = l.queue.with { mut q =>
+        q.busy = q.changes.len() > 0
+        if q.busy { Option.Some(q.changes[0].partition) } else { Option.None }
+    }
+    if next is .Some(p) { l.seats[p].bell.release(1) }
+    for c in taken { if c.partition != me { l.seats[c.partition].give(error) } }
+    if error is .Some(e) { fail e }
 }
 
-priv fn LogFile.append(mut f: LogFile, changes: Vec<(u64, Change.Log)>) needs { std.sys.Fs } fails { kv.Error } {
+/// Where a partition waits for the result of its change.
+priv struct Seat.Log { result: std.sync.Mutex<Option<Option<kv.Error>>>, bell: std.sync.Semaphore }
+
+priv fn Seat.Log.take(s: Seat.Log) -> Option<Option<kv.Error>> { s.result.with { mut r => std.mem.take(mut r) } }
+priv fn Seat.Log.give(s: Seat.Log, error: Option<kv.Error>) {
+    s.result.with { mut r => r = .Some(error) }
+    s.bell.release(1)
+}
+
+priv fn LogFile.append(mut f: LogFile, changes: Vec<Change.Log>) needs { std.sys.Fs } fails { kv.Error } {
     if f.failed { fail kv.Error.Poisoned }
     let b = std.bytes.Bytes.new()
-    for one in changes {
-        let c = one.1
+    for c in changes {
         b.push_byte(KIND_CHANGE)
         b.push_u32_be(c.partition.to_u32())
         put_head(mut b, c.head)
@@ -304,8 +336,7 @@ priv fn LogFile.append(mut f: LogFile, changes: Vec<(u64, Change.Log)>) needs { 
     }
     if f.at + RECORD_HEAD_BYTES + b.len() > f.length { f.start_segment(b.len())? }
     f.put_record(b.view_of())?
-    for one in changes {
-        let c = one.1
+    for c in changes {
         f.tracks[c.partition].change(c.head, c.first, c.entries.len(), c.last, f.number)
     }
     f.drop_unused()

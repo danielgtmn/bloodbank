@@ -38,8 +38,9 @@ priv const CATCH_UP_MS: u64 = 500
 @derive(Copy, std.Json)
 priv struct Layout { format: u64, partitions: u64, servers: u64, server: u64 }
 
-priv struct Job { ticket: u64, command: Option<Command> }
-priv struct Queue { next: u64 = 0, jobs: Vec<Job> = [], done: Map<u64, Result<Outcome, Fault>> = Map.new() }
+priv struct Job { ticket: Ticket, command: Option<Command> }
+/// `busy` while somebody writes. Whoever that is, appoints a successor.
+priv struct Queue { jobs: Vec<Job> = [], busy: bool = false }
 
 /// Where a partition of a single server is in the log. There, too, a change is first logged and then applied.
 @derive(Copy)
@@ -364,9 +365,7 @@ priv fn busy() -> Fault {
 
 /// Runs a command and only returns once it is as durable as configured.
 pub fn Engine.run(e: Engine, partition: u64, move c: Command) -> Outcome needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
-    let reply: Reply = if e.clustered() { e.route(partition, .Run { partition, command: c.encode() })? } else {
-        match e.run_alone(partition, move c) { .Ok(o) => .Outcome(o), .Err(f) => .Failed(f) }
-    }
+    let reply: Reply = if e.clustered() { e.route(partition, .Run { partition, command: c.encode() })? } else { e.run_alone(partition, move c) }
     match move reply {
         .Outcome(o) => {
             if partition == e.meta() { e.reload_catalog() }
@@ -391,28 +390,44 @@ priv fn Part.catch_up(mut p: Part, head: Head, move log: Vec<raft.Entry>) -> Sol
     Solo { last: std.num.max(applied, last), base: head.base, bytes }
 }
 
-/// Runs a command on a single server. Whoever gets the partition also takes care of everything that has queued up
-/// in the meantime, and the log combines the syncs of all partitions.
-priv fn Engine.run_alone(e: Engine, partition: u64, move c: Command) -> Result<Outcome, Fault> needs { std.sys.Fs } {
-    let ticket = e.lanes[partition].enqueue(move c)
-    let result = e.lanes[partition].solo.with { mut s =>
-        let ready = e.lanes[partition].queue.with { mut q => q.done.remove(ticket) }
-        if ready is .None {
-            let jobs = e.lanes[partition].queue.with { mut q => std.mem.take(mut q.jobs) }
-            let tickets = [j.ticket for j in jobs]
-            let commands: Vec<Option<Command>> = []
-            for j in move jobs { commands.push(j.command) }
-            let results = try e.log_and_apply(partition, mut s, commands)
-            e.lanes[partition].queue.with { mut q =>
-                for i in 0..tickets.len() {
-                    q.done.insert(tickets[i], match results { .Ok(all) => all[i].clone(), .Err(fault) => .Err(fault.clone()) })
-                }
-                ready = q.done.remove(ticket)
-            }
-        }
-        ready
+/// Runs a command on a single server. Whoever finds the partition idle takes care of everything that is waiting,
+/// and those who arrive meanwhile wait for the next round, as in [[Ledger.write]]. The log combines the syncs of
+/// all partitions.
+priv fn Engine.run_alone(e: Engine, partition: u64, move c: Command) -> Reply needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(ticket) = e.waiters.open() else { return .Failed(busy()) }
+    let leads = e.lanes[partition].queue.with { mut q =>
+        q.jobs.push(Job { ticket, command: .Some(move c) })
+        let first = !q.busy
+        q.busy = true
+        first
     }
-    result ?? .Err(storage_fault(.Usage))
+    if !leads {
+        // Never gives up: whoever writes is a thread of this server and answers in any case.
+        let reply = e.waiters.wait(ticket, std.u64.MAX / 2_000_000, { => false }) ?? .Failed(unknown_outcome())
+        if !(reply is .Ready) { return reply }
+    }
+    // From here on, it is this one's turn.
+    let jobs = e.lanes[partition].queue.with { mut q => std.mem.take(mut q.jobs) }
+    let tickets = [j.ticket for j in jobs]
+    let commands: Vec<Option<Command>> = []
+    for j in move jobs { commands.push(j.command) }
+    let results = e.lanes[partition].solo.with { mut s => try e.log_and_apply(partition, mut s, commands) }
+    let next: Option<Ticket> = e.lanes[partition].queue.with { mut q =>
+        q.busy = q.jobs.len() > 0
+        if q.busy { .Some(q.jobs[0].ticket) } else { .None }
+    }
+    if next is .Some(t) { e.waiters.answer(t, .Ready) }
+    let own: Reply = .Failed(unknown_outcome())
+    for i in 0..tickets.len() {
+        let reply: Reply = match results {
+            .Ok(all) => match all[i] { .Ok(o) => .Outcome(o.clone()), .Err(f) => .Failed(f.clone()) }
+            .Err(fault) => .Failed(fault.clone())
+        }
+        if tickets[i] == ticket { own = reply } else { e.waiters.answer(tickets[i], move reply) }
+    }
+    // Gives the slot back if it was not needed for waiting.
+    if leads { let _ = e.waiters.wait(ticket, 0, { => true }) }
+    own
 }
 
 /// Readers only see what is durable already, because the data changes after the log.
@@ -474,14 +489,6 @@ pub fn Lane.want(lane: Lane) { lane.wanted.store(true, .Release) }
 pub fn Lane.take_wanted(lane: Lane) -> bool { lane.wanted.swap(false, .AcqRel) }
 priv fn Lane.term_now(lane: Lane) -> u64 { lane.term.load(.Relaxed) }
 pub fn Lane.set_term(lane: Lane, term: u64) { lane.term.store(term, .Relaxed) }
-
-priv fn Lane.enqueue(lane: Lane, move c: Command) -> u64 {
-    lane.queue.with { mut q =>
-        q.next += 1
-        q.jobs.push(Job { ticket: q.next, command: .Some(move c) })
-        q.next
-    }
-}
 
 /// Takes a request to the leader of the partition and waits for the reply.
 priv fn Engine.route(e: Engine, partition: u64, q: Request) -> Reply needs { std.sys.Fs, std.sys.Clock } fails { Fault } {

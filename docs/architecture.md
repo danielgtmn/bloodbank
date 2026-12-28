@@ -24,7 +24,8 @@ How Bloodbank works, why it is built this way, and what it does not do. For usag
 | `src/engine.blood` | All partitions, collections, routing, paging, maintenance |
 | `src/raft/` | Raft as pure logic, without clock, network or disk |
 | `src/topology.blood` | The cluster map: servers, ranges, where partitions should live |
-| `src/group.blood`, `src/journal.blood` | Drives a Raft group, stores its log, splits, moves and transfers data |
+| `src/ledger.blood`, `src/journal.blood` | The log file of a server, and the log of one partition in it |
+| `src/group.blood` | Drives a Raft group, splits, moves and transfers data |
 | `src/peers.blood`, `src/messages.blood`, `src/wire.blood` | Connections and messages between servers |
 | `src/export.blood`, `src/backup.blood` | Backups: the server side, and the program that writes and reads the file |
 | `src/api.blood`, `src/main.blood` | HTTP and program start |
@@ -82,16 +83,24 @@ collections and, in a cluster, the cluster map.
 
 ## Writing
 
-**Single server.** Every partition has a queue in front of its lock. Whoever gets the lock writes everything that is
-waiting with one sync. A rejected change does not affect the others; if writing itself fails, all of them fail.
+**The log.** A server has one log file for all partitions. Everything that arrives while a sync is running shares the
+next one. The log consists of segments of 64 MiB that have their full size before they are used and are overwritten later.
+Because the size never changes, `fdatasync` is enough on Linux, and the file system has nothing of its own to store.
+Every record has a checksum. On start, an unfinished one at the very end is dropped. A damaged one before that is an
+error, because it was confirmed. A partition that holds back old segments is asked to sync its data and let go of them.
+
+**Single server.** A change is first logged and then applied, so readers only see what is durable. All changes waiting for
+a partition go into the log together. A rejected change does not affect the others. If the disk is full, the server
+answers with 507 and nothing has happened. If writing fails otherwise, it is unclear whether the change counts after a
+restart, and the answer is 504.
 
 **Cluster.** Every partition is a Raft group of three servers. A change is confirmed once two of them have stored it
 durably. The log contains the request, not its effect: every server executes the same commands in the same order and
 gets the same result, which is why the time is part of the command.
 
-- All groups of a server share one log file and its syncs. Followers store new entries while the leader still does.
+- Followers store new entries while the leader still does.
 - The data itself is written without a sync, because it can be rebuilt from the log. Before the log is compacted
-  (8,192 entries or 64 MiB), the data is synced.
+  (8,192 entries, 64 MiB, or when the log asks for it), the data is synced.
 - A server that has fallen too far behind gets a copy of the partition from a pinned snapshot. It is built up in a
   separate folder and replaces the old data atomically.
 - If storing fails, the server stops instead of confirming something it might forget.
@@ -200,7 +209,8 @@ documents have been overwritten. The partition pauses during that last step; up 
 - **`tests/image.sh`**: the container image: start, restart, clean stop, backup and restore.
 - **`tests/mutants.py`**: plants 59 bugs and demands that the tests find every one.
 
-On x86-64, all of this except the planted bugs has passed under emulation, but not yet on a real processor.
+GitHub runs all of this except the planted bugs for every pull request on Linux x86-64 and arm64, and without the chaos
+tests on macOS.
 
 Not tested: power loss, full or failing disks, data larger than memory, long-term operation.
 
@@ -272,7 +282,8 @@ with an index on all fields:
 - No joins or SQL. Groups cannot be filtered by their aggregates, and there is no `count` of different values.
 - Aggregates read all matching documents, even where the index would be enough. They run at normal priority, so many large
   ones at once slow down other requests.
-- After a write error on disk, a partition of a single server accepts no changes until a restart.
+- After a write error on disk, a single server accepts no changes until a restart.
+- A server needs at least 128 MiB for its log, usually up to 384 MiB.
 - A runtime trap ends the whole server. Run it under something that restarts it.
 - Without pre-vote, a server that returns after a network partition can trigger one unnecessary election.
 

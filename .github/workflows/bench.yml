@@ -1,0 +1,49 @@
+# Compares this version with an earlier one and with MongoDB, on machines that do nothing else.
+# Runs for branches named bench/…; the result is in the summary of the run.
+name: Benchmark
+on:
+  push:
+    branches: ["bench/**"]
+
+permissions:
+  contents: read
+
+env:
+  BASELINE: 465e86d
+
+jobs:
+  bench:
+    name: ${{ matrix.kind }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        kind: [server, cluster]
+    env:
+      KIND: ${{ matrix.kind }}
+      # The machine has four processors. Everybody may use all of them.
+      CPUS: 4
+      CPUS_CLUSTER: 4
+      CPUS_CLIENT: 4
+      SECONDS_EACH: 4
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - run: |
+          docker build -q -t bbank-new .
+          git worktree add -q /tmp/baseline "$BASELINE"
+          docker build -q -t bbank-old /tmp/baseline
+      - run: |
+          if [ "$KIND" = server ]; then blood=blood mongo=mongo-wildcard; else blood=blood-cluster mongo=mongo-cluster; fi
+          for _ in 1 2 3; do
+            IMAGE=bbank-old bench/run.sh 1 $blood | sed 's/^blood/old/' | tee -a result.csv
+            IMAGE=bbank-new bench/run.sh 1 $blood | sed 's/^blood/new/' | tee -a result.csv
+            bench/run.sh 1 $mongo | tee -a result.csv
+          done
+        env:
+          IMAGE: bbank-new
+      - if: always()
+        run: python3 bench/table.py result.csv | tee -a "$GITHUB_STEP_SUMMARY"
