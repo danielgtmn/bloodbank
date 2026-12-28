@@ -604,8 +604,7 @@ priv fn Engine.answer(e: Engine, partition: u64, ask: Ask) -> Reply needs { std.
                 let q = Query.parse(parse_json(std.bytes.of_str(source))?, collection)?
                 let plan = q.plan(collection)
                 let at = if std.bytes.cmp(from, plan.from) is .Greater { from.clone() } else { plan.from.clone() }
-                if q.grouping is .Some(g) { return e.answer_groups(partition, q, g, collection, plan, at, room, now, range)? }
-                e.lanes[partition].part.with { mut p => .Page { page: p.read(q, collection, plan, at, room, now, range)?, counter: p.counter() } }
+                e.read_own(partition, collection, q, plan, at, room, range)?
             }
             .Changes { collection, after, room, range } => e.lanes[partition].part.with { mut p => .Page { page: p.changes(collection, after, room, now, range)?, counter: p.counter() } }
             .Pin { first, known } => e.pin_export(partition, first, known)?
@@ -646,6 +645,15 @@ priv fn Engine.answer_groups(e: Engine, partition: u64, q: Query, g: Grouping, c
         // The lock is not fair: without a pause, this thread would get it again right away.
         std.sys.Clock.sleep(std.time.nanos(50_000))
     }
+}
+
+/// Reads a page from the data of this server, however up to date it is.
+priv fn Engine.read_own(e: Engine, partition: u64, c: Collection, q: Query, plan: Plan, from: [u8], room: u64, range: Range) -> Reply
+    needs { std.sys.Fs, std.sys.Clock } fails { Fault }
+{
+    let now = wall_ms()
+    if q.grouping is .Some(g) { return e.answer_groups(partition, q, g, c, plan, from.to_vec(), room, now, range)? }
+    e.lanes[partition].part.with { mut p => .Page { page: p.read(q, c, plan, from, room, now, range)?, counter: p.counter() } }
 }
 
 /// Reads from a partition, as up to date as requested.
@@ -871,11 +879,8 @@ pub fn Freshness.level(f: Freshness, partition: u64) -> Level {
     match f { .Strong => .Strong, .Any => .AtLeast(0), .Session(s) => .AtLeast(s.floor(partition)) }
 }
 
-priv fn Engine.read_page(e: Engine, partition: u64, ask: Ask, f: Freshness, mut out: QueryResult, early: Option<Reply> = .None) -> Step.Page
-    needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Fault }
-{
-    if early is .Some(.Failed(fault)) { fail fault.clone() }
-    let reply = if early is .Some(r) { r.clone() } else { e.read(partition, ask, f.level(partition))? }
+/// Takes the page out of a reply and counts what it took.
+priv fn QueryResult.take_page(mut out: QueryResult, partition: u64, move reply: Reply) -> Step.Page fails { Fault } {
     match move reply {
         .Page { page, counter } => {
             out.keys_read += page.keys_read
@@ -970,7 +975,7 @@ priv fn Early.add(mut early: Early, parts: Vec<(u64, Range, u64)>, pages: Vec<Op
 }
 
 /// Reads the next piece and moves the cursor. The second value says whether anything is left.
-priv fn Engine.read_next(e: Engine, c: Collection, q: Query, mut cur: Cursor, room: u64, f: Freshness, mut early: Early, mut out: QueryResult) -> (Step.Page, bool)
+priv fn Engine.read_next(e: Engine, c: Collection, q: Query, plan: Plan, mut cur: Cursor, room: u64, f: Freshness, mut early: Early, mut out: QueryResult) -> (Step.Page, bool)
     needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Fault }
 {
     let deadline = now_ms() + ROUTE_MS
@@ -982,8 +987,15 @@ priv fn Engine.read_next(e: Engine, c: Collection, q: Query, mut cur: Cursor, ro
         // Requested before the room was known: what does not fit any more is read again later.
         if got is .Some(.Page { page, .. }) { if page.hits.len() > room { got = .None } }
         if got is .Some(.Failed(_)) { got = .None }
-        let ask = Ask.Page { collection: c.clone(), source: q.source.clone(), from, room, range }
-        match move (try e.read_page(id, ask, f, mut out, got)) {
+        let step = try {
+            // Without a detour through a request, which would mean parsing the query again.
+            if got is .None && (!e.clustered() || e.is_fresh(id, f.level(id))) { got = .Some(e.read_own(id, c, q, plan, from, room, range)?) }
+            let reply = if got is .Some(ready) { ready } else {
+                e.read(id, .Page { collection: c.clone(), source: q.source.clone(), from, room, range }, .Strong)?
+            }
+            out.take_page(id, reply)?
+        }
+        match move step {
             .Ok(page) => {
                 let more = cur.advance(range.last, page.next)
                 return (page, more)
@@ -1020,7 +1032,7 @@ pub fn Engine.query(e: Engine, c: Collection, q: Query, f: Freshness = .Strong) 
     if e.clustered() && f is .Strong && plan.index is .Some(_) { early = e.read_early(c, q, plan, cur, q.limit) }
     let bytes: u64 = 0
     loop {
-        let (page, more) = e.read_next(c, q, mut cur, q.limit - out.documents.len(), f, mut early, mut out)?
+        let (page, more) = e.read_next(c, q, plan, mut cur, q.limit - out.documents.len(), f, mut early, mut out)?
         for hit in page.hits {
             bytes += hit.text.len()
             out.documents.push(hit.text.clone())
@@ -1047,7 +1059,7 @@ priv fn Engine.query_sorted(e: Engine, c: Collection, q: Query, o: Order, plan: 
     let early = Early {}
     if e.clustered() && f is .Strong { early = e.read_early(c, q, plan, cur, std.u64.MAX) }
     loop {
-        let (page, more) = e.read_next(c, q, mut cur, std.u64.MAX, f, mut early, mut out)?
+        let (page, more) = e.read_next(c, q, plan, mut cur, std.u64.MAX, f, mut early, mut out)?
         for hit in page.hits {
             if after is .Some(key) { if !(o.cmp(key, hit.sort_key) is .Less) { continue } }
             bytes += hit.text.len()
@@ -1083,7 +1095,7 @@ priv fn Engine.query_groups(e: Engine, c: Collection, q: Query, g: Grouping, pla
     let early = Early {}
     if e.clustered() && f is .Strong { early = e.read_early(c, q, plan, cur, room) }
     loop {
-        let (page, more) = e.read_next(c, q, mut cur, room, f, mut early, mut out)?
+        let (page, more) = e.read_next(c, q, plan, mut cur, room, f, mut early, mut out)?
         groups.merge(g, page.groups)?
         if groups.bytes() > SORT_BYTES { fail bad_request("Grouping needs too much memory. Narrow the query or group by something with fewer different values.") }
         if !more { break }
@@ -1134,7 +1146,7 @@ pub fn Engine.changes(e: Engine, c: Collection, mut at: Session, limit: u64) -> 
         for p in all {
             while complete && out.documents.len() < limit && bytes < PAGE_BYTES {
                 let room = limit - out.documents.len()
-                match move (try e.read_page(p.id, .Changes { collection: c.id, after: at.floor(p.id), room, range: p.range }, .Strong, mut out)) {
+                match move (try { out.take_page(p.id, e.read(p.id, .Changes { collection: c.id, after: at.floor(p.id), room, range: p.range }, .Strong)?)? }) {
                     .Ok(page) => {
                         for hit in page.hits {
                             bytes += hit.text.len()
