@@ -250,7 +250,7 @@ documents have been overwritten. The partition pauses during that last step; up 
   before it began. The last one is restored into another cluster, also with failures, and compared.
 - **`tests/e2e.py`**: the HTTP interface, backups including damaged files, and `kill -9` in the middle of writing.
 - **`tests/image.sh`**: the container image: start, restart, clean stop, backup and restore.
-- **`tests/mutants.py`**: plants 81 bugs and demands that the tests find every one.
+- **`tests/mutants.py`**: plants 82 bugs and demands that the tests find every one.
 
 GitHub runs all of this except the planted bugs for every pull request on Linux x86-64 and arm64, and without the chaos
 tests on macOS.

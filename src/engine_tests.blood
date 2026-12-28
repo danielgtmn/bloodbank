@@ -504,3 +504,32 @@ test "documents stay readable and changeable while kv moves them into tables" {
         for i in 0..40 { assert e.get("c", "p", "$i")?.0.text == fill_text(i, 2) }
     }
 }
+
+test "a restart in the middle of a batch applies nothing twice" {
+    let key = provide { std.sys.Random.Live } { std.crypto.SipKey.random()? }
+    let c = Collection.new(1, info("c", "pk"))?
+    let doc = prepare(parse_json(r#"{"id":"1","pk":"p"}"#)?, c, .None)?
+    let changes: Vec<Change> = [Change { action: .Upsert, id: "1", doc: .Some(doc) }]
+    let halfway: u64 = 0
+    // The disk refuses to write at some point, wherever that may be.
+    for at in 1..30 {
+        provide { std.sim.SimDisk } { provide { std.sys.SimFs } {
+            std.sys.Fs.make_dir_all("/p")?
+            {
+                let p = Part.open("/p", .Stable, key)?
+                defer Part.close(move p)
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0 })
+                // The second command stands for all those that are written separately.
+                let batch: Vec<Option<Command>> = [.Some(.Write(Write { collection: c.clone(), pk: "p", changes: changes.clone(), now: 1 })), .Some(.Purge { id: 9 })]
+                let _ = try p.execute(batch, .Some(Mark { index: 2, term: 1 }))
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            }
+            let p = Part.open("/p", .Stable, key)?
+            defer Part.close(move p)
+            // Whatever is there must also count as applied, otherwise the log would bring it a second time.
+            assert (p.counter() == 1) == (p.applied().index >= 1)
+            if p.applied().index == 1 { halfway += 1 }
+        } }
+    }
+    assert halfway > 0
+}

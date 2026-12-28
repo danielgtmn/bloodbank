@@ -192,8 +192,10 @@ pub fn Part.execute(mut p: Part, commands: [Option<Command>], last: Option<Mark>
                 out.push(match move bad { .Some(f) => .Err(f), .None => .Ok(.Done) })
             }
             .Some(other) => {
-                // These commands read the data themselves, so everything before them must be written.
-                p.flush_group(mut pending, .None, before)?
+                // These commands read the data themselves, so everything before them must be written. It also counts
+                // as applied: after a crash, the log must not bring it a second time.
+                let so_far: Option<Mark> = match mark { .Some(m) => if i > 0 { .Some(Mark { index: m.index - 1, term: m.term }) } else { .None }, .None => .None }
+                p.flush_group(mut pending, so_far, before)?
                 before = p.counter
                 let batch = kv.WriteBatch.new()
                 out.push(try p.special(other, mut batch))
