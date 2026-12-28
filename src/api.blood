@@ -368,8 +368,8 @@ priv fn parse_operation(v: std.json.Value, c: Collection, pk: str) -> Change nee
     Change { action, id: doc.id.clone(), doc: .Some(doc), guard }
 }
 
-priv fn push_documents(mut out: std.bytes.Bytes, documents: Vec<str>) {
-    out.push_str("{\"documents\":[")
+priv fn push_documents(mut out: std.bytes.Bytes, documents: Vec<str>, name: str = "documents") {
+    out.push_str("{\"$name\":[")
     for i in 0..documents.len() {
         if i > 0 { out.push_byte(',') }
         out.push_str(documents[i])
@@ -378,9 +378,10 @@ priv fn push_documents(mut out: std.bytes.Bytes, documents: Vec<str>) {
 }
 
 priv fn query(e: Engine, req: http.Request, c: Collection, v: std.json.Value) -> http.Response needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
-    let r = e.query(c, Query.parse(v, c)?, freshness(req, e)?)?
+    let q = Query.parse(v, c)?
+    let r = e.query(c, q, freshness(req, e)?)?
     let out = std.bytes.Bytes.new()
-    push_documents(mut out, r.documents)
+    push_documents(mut out, r.documents, if q.grouping is .Some(_) { "groups" } else { "documents" })
     out.push_str(std.json.encode(r.continuation))
     out.push_str(",\"stats\":{\"index\":")
     out.push_str(std.json.encode(r.index))

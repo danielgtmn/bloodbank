@@ -20,6 +20,11 @@ priv const FORMAT: u64 = 3
 priv const SORT_BYTES: u64 = 67_108_864
 /// Maintenance cleans up a partition once this many bytes have been overwritten.
 pub const RECLAIM_BYTES: u64 = 67_108_864
+/// So long a server computes groups in one partition before it returns what it has. Far below [[REPLY_MS]].
+priv const GROUPS_MS: u64 = 250
+/// Partial groups in one reply. With many partitions, all of them together may need [[SORT_BYTES]].
+priv const MIN_GROUPS_BYTES: u64 = 1_048_576
+priv const MAX_GROUPS_BYTES: u64 = 8_388_608
 priv const NO_LEADER: u64 = 0xffff_ffff_ffff_ffff
 
 /// How long a request waits for the leader before it gives up.
@@ -459,6 +464,7 @@ priv fn Engine.answer(e: Engine, partition: u64, ask: Ask) -> Reply needs { std.
                 let q = Query.parse(parse_json(std.bytes.of_str(source))?, collection)?
                 let plan = q.plan(collection)
                 let at = if std.bytes.cmp(from, plan.from) is .Greater { from.clone() } else { plan.from.clone() }
+                if q.grouping is .Some(g) { return e.answer_groups(partition, q, g, collection, plan, at, room, now, range)? }
                 e.lanes[partition].part.with { mut p => .Page { page: p.read(q, collection, plan, at, room, now, range)?, counter: p.counter() } }
             }
             .Changes { collection, after, room, range } => e.lanes[partition].part.with { mut p => .Page { page: p.changes(collection, after, room, now, range)?, counter: p.counter() } }
@@ -467,6 +473,39 @@ priv fn Engine.answer(e: Engine, partition: u64, ask: Ask) -> Reply needs { std.
             .Map => .Catalog([std.json.encode(t) for t in [e.lanes[partition].part.with { mut p => p.map()? }] if t is .Some(_)])
         }
     } catch { f => .Failed(f) }
+}
+
+/// Computes the groups of a partition in many steps, so that not every step costs a round trip. Writers
+/// get to the partition in between.
+priv fn Engine.answer_groups(e: Engine, partition: u64, q: Query, g: Grouping, c: Collection, plan: Plan, from: Vec<u8>, room: u64, now: u64, range: Range) -> Reply
+    needs { std.sys.Fs, std.sys.Clock } fails { Fault }
+{
+    let end = now_ms() + GROUPS_MS
+    let at = from.clone()
+    let groups = Groups.new(e.hash_key)
+    let all = Step.Page {}
+    // A server that has to give up its copy puts an empty one in its place, which would look like the end
+    // of the data.
+    let applied: u64 = if e.clustered() { 1 } else { 0 }
+    loop {
+        let (page, counter) = e.lanes[partition].part.with { mut p =>
+            if p.applied().index < applied { fail moved() }
+            applied = p.applied().index
+            (p.read(q, c, plan, at, room, now, range)?, p.counter())
+        }
+        all.keys_read += page.keys_read
+        all.docs_read += page.docs_read
+        groups.merge(g, page.groups)?
+        let done = page.next is .None
+        if page.next is .Some(next) { at = next.clone() }
+        if done || groups.bytes() >= room || now_ms() >= end {
+            if !done { all.next = .Some(at) }
+            all.groups = Groups.into_list(move groups)
+            return .Page { page: all, counter }
+        }
+        // The lock is not fair: without a pause, this thread would get it again right away.
+        std.sys.Clock.sleep(std.time.nanos(50_000))
+    }
 }
 
 /// Reads from a partition, as up to date as requested.
@@ -652,7 +691,7 @@ pub fn Engine.write(e: Engine, move w: Write) -> (u64, Vec<Written>) needs { std
 // Queries
 
 pub struct QueryResult {
-    /// Finished JSON texts.
+    /// Finished JSON texts: documents, or groups if the query asks for them.
     pub documents: Vec<str> = []
     pub continuation: Option<str> = .None
     pub index: Option<str> = .None
@@ -784,6 +823,10 @@ pub fn Engine.query(e: Engine, c: Collection, q: Query, f: Freshness = .Strong) 
         cur.end = cur.at
     }
     let out = QueryResult { index: if plan.index is .Some(p) { .Some(p.text.clone()) } else { .None } }
+    if q.grouping is .Some(g) {
+        e.query_groups(c, q, g, plan, mut cur, f, mut out)?
+        return out
+    }
     if q.order is .Some(o) {
         e.query_sorted(c, q, o, plan, mut cur, f, mut out)?
         return out
@@ -849,6 +892,38 @@ priv fn Engine.query_sorted(e: Engine, c: Collection, q: Query, o: Order, plan: 
         sent += hit.text.len()
         last = hit.sort_key.clone()
         out.documents.push(hit.text.clone())
+    }
+}
+
+/// Merges what the partitions have computed. Every page computes all groups again.
+priv fn Engine.query_groups(e: Engine, c: Collection, q: Query, g: Grouping, plan: Plan, mut cur: Cursor, f: Freshness, mut out: QueryResult)
+    needs { std.sys.Fs, std.sys.Clock } fails { Fault }
+{
+    let room = std.num.clamp(SORT_BYTES / std.num.max(e.placements().len(), 1), MIN_GROUPS_BYTES, MAX_GROUPS_BYTES)
+    let groups = Groups.new(e.hash_key)
+    groups.ensure_total(g)
+    let early = Early {}
+    if e.clustered() && f is .Strong { early = e.read_early(c, q, plan, cur, room) }
+    loop {
+        let (page, more) = e.read_next(c, q, mut cur, room, f, mut early, mut out)?
+        groups.merge(g, page.groups)?
+        if groups.bytes() > SORT_BYTES { fail bad_request("Grouping needs too much memory. Narrow the query or group by something with fewer different values.") }
+        if !more { break }
+    }
+    let after: Option<Vec<u8>> = .None
+    if q.start is .Some(s) { if s.marks.len() > 0 { after = .Some(s.marks[0].1.clone()) } }
+    let sent: u64 = 0
+    let last: Vec<u8> = []
+    // One more than the page, to know whether anything follows.
+    for one in groups.first(g, after, q.limit + 1) {
+        if out.documents.len() >= q.limit || sent >= PAGE_BYTES {
+            out.continuation = .Some(Position { at: 0, marks: [(0, last)] }.encode(q.fingerprint))
+            return
+        }
+        let text = groups.text(g, one.1)
+        sent += text.len()
+        last = one.0.clone()
+        out.documents.push(text)
     }
 }
 

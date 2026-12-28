@@ -82,9 +82,9 @@ priv fn index_used(c: Collection, filters: str) -> str fails { Fault } {
 }
 
 @derive(Copy)
-priv struct Rng { x: u64 }
+pub struct Rng { x: u64 }
 
-priv fn Rng.pick(mut r: Rng, n: u64) -> u64 {
+pub fn Rng.pick(mut r: Rng, n: u64) -> u64 {
     r.x = r.x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
     (r.x >> 33) % n
 }
@@ -115,7 +115,8 @@ priv fn random_doc(mut r: Rng, id: u64, pk: u64) -> str {
     out
 }
 
-priv fn random_query(mut r: Rng) -> str {
+/// Filters and maybe a partition key.
+priv fn random_selection(mut r: Rng) -> str {
     let filters: Vec<str> = []
     for _ in 0..r.pick(4) {
         let path = (["x", "x", "o.y", "t[]", "id", "pk"])[r.pick(6)].clone()
@@ -128,6 +129,11 @@ priv fn random_query(mut r: Rng) -> str {
     }
     let out = "\"filter\":[${std.text.join(filters, ",")}],"
     if r.pick(2) == 0 { out.push("\"partition_key\":\"p${r.pick(6)}\",") }
+    out
+}
+
+priv fn random_query(mut r: Rng) -> str {
+    let out = random_selection(mut r)
     if r.pick(2) == 0 {
         let path = (["x", "o.y", "id"])[r.pick(3)].clone()
         let dir = if r.pick(2) == 0 { "asc" } else { "desc" }
@@ -156,19 +162,180 @@ priv fn expected(docs: Map<str, str>, c: Collection, body: str) -> Vec<str> fail
     [r.1.clone() for r in rows]
 }
 
-priv fn paged(e: Engine, body: str, limit: u64) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+/// Everything a query returns, page by page.
+pub fn all_pages(e: Engine, body: str, limit: u64) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
     let c = e.collection("c")?
     let out: Vec<str> = []
     let next: str = ""
     for _ in 0..1000 {
         let page = e.query(c, Query.parse(parse_json("{$body\"limit\":$limit$next}")?, c)?)?
-        for d in page.documents {
-            let v = parse_json(d)?
-            out.push("${text_field(v, "pk")? ?? ""}/${text_field(v, "id")? ?? ""}")
-        }
+        assert page.documents.len() <= limit
+        for d in page.documents { out.push(d.clone()) }
         match page.continuation { .Some(t) => next = ",\"continuation\":\"$t\"", .None => return out }
     }
     fail bad_request("Paging does not end.")
+}
+
+priv fn paged(e: Engine, body: str, limit: u64) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let out: Vec<str> = []
+    for d in all_pages(e, body, limit)? {
+        let v = parse_json(d)?
+        out.push("${text_field(v, "pk")? ?? ""}/${text_field(v, "id")? ?? ""}")
+    }
+    out
+}
+
+priv fn random_group_query(mut r: Rng) -> str {
+    let out = random_selection(mut r)
+    let names: Vec<str> = []
+    let by: Vec<str> = []
+    for path in ["x", "o.y", "pk", "t", "id"] {
+        if r.pick(4) == 0 {
+            by.push("\"$path\"")
+            names.push(path.clone())
+        }
+    }
+    let wanted: Vec<str> = []
+    for i in 0..r.pick(5) + (if by.is_empty() { 1 } else { 0 }) {
+        let op = (["count", "sum", "avg", "min", "max"])[r.pick(5)].clone()
+        let path = (["x", "o.y", "t[]", "id", "t[]", "x"])[r.pick(6)].clone()
+        let plain = op == "count" && r.pick(2) == 0
+        wanted.push("{\"name\":\"a$i\",\"op\":\"$op\"${if plain { "" } else { ",\"path\":\"$path\"" }}}")
+        names.push("a$i")
+    }
+    if by.len() > 0 { out.push("\"group_by\":[${std.text.join(by, ",")}],") }
+    if wanted.len() > 0 { out.push("\"aggregate\":[${std.text.join(wanted, ",")}],") }
+    if r.pick(3) > 0 {
+        let dir = if r.pick(2) == 0 { "asc" } else { "desc" }
+        out.push("\"order_by\":{\"path\":\"${names[r.pick(names.len())]}\",\"direction\":\"$dir\"},")
+    }
+    out
+}
+
+// The groups once more, computed in the simplest way and without anything from `aggregate.blood`.
+
+priv struct PlainGroup { fields: Vec<Option<Scalar>>, seen: Vec<Vec<Scalar>>, results: Vec<Option<Scalar>> }
+
+priv fn plain_kind(v: Option<Scalar>) -> u64 {
+    match v { .None => 0, .Some(.Null) => 1, .Some(.Bool(_)) => 2, .Some(.Num(_)) => 3, .Some(.Text(_)) => 4 }
+}
+
+priv fn plain_cmp(a: Option<Scalar>, b: Option<Scalar>) -> Ordering {
+    if plain_kind(a) != plain_kind(b) { return if plain_kind(a) < plain_kind(b) { .Less } else { .Greater } }
+    match (a, b) {
+        (.Some(.Bool(x)), .Some(.Bool(y))) => if x == y { .Equal } else if y { .Less } else { .Greater }
+        (.Some(.Num(x)), .Some(.Num(y))) => if x < y { .Less } else if x > y { .Greater } else { .Equal }
+        (.Some(.Text(x)), .Some(.Text(y))) => std.bytes.cmp(std.bytes.of_str(x), std.bytes.of_str(y))
+        _ => .Equal
+    }
+}
+
+priv fn plain_cmp_all(a: Vec<Option<Scalar>>, b: Vec<Option<Scalar>>) -> Ordering {
+    for i in 0..a.len() {
+        let one = plain_cmp(a[i], b[i])
+        if !(one is .Equal) { return one }
+    }
+    .Equal
+}
+
+priv fn plain_result(op: str, seen: Vec<Scalar>) -> Option<Scalar> {
+    if op == "count" { return .Some(.Num(seen.len().to_f64())) }
+    let sum: f64 = 0.0
+    let numbers: u64 = 0
+    let best: Option<Scalar> = .None
+    for v in seen {
+        if v is .Num(x) {
+            sum = sum + x
+            numbers += 1
+        }
+        if v is .Null { continue }
+        let order = plain_cmp(.Some(v.clone()), best)
+        if best is .None || (op == "min" && order is .Less) || (op == "max" && order is .Greater) { best = .Some(v.clone()) }
+    }
+    if op == "sum" { return .Some(.Num(sum)) }
+    if op == "avg" { return .Some(if numbers == 0 { .Null } else { .Num(sum / numbers.to_f64()) }) }
+    .Some(best ?? Scalar.Null)
+}
+
+priv fn plain_text(v: Scalar) -> str {
+    match v {
+        .Null => "null"
+        .Bool(b) => "$b"
+        .Text(t) => std.json.encode(t)
+        .Num(x) => if x.to_i64().to_f64() == x { "${x.to_i64()}" } else { std.json.encode(x) }
+    }
+}
+
+priv fn plain_object(names: Vec<str>, values: Vec<Option<Scalar>>) -> str {
+    let parts: Vec<str> = []
+    for i in 0..names.len() { if values[i] is .Some(v) { parts.push("\"${names[i]}\":${plain_text(v)}") } }
+    "{${std.text.join(parts, ",")}}"
+}
+
+priv fn expected_groups(docs: Map<str, str>, c: Collection, body: str) -> Vec<str> fails { Fault } {
+    let request = parse_json("{$body\"limit\":1}")?
+    let q = Query.parse(request, c)?
+    let want = text_field(request, "partition_key")?
+    let by: Vec<str> = []
+    if request.get_view("group_by") is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(p) { by.push(p.as_str() ?? "") } } }
+    let names: Vec<str> = []
+    let ops: Vec<str> = []
+    let paths: Vec<Option<str>> = []
+    if request.get_view("aggregate") is .Some(list) {
+        for i in 0..list.len() {
+            let .Some(one) = list.at_view(i) else { continue }
+            names.push(text_field(one, "name")? ?? "")
+            ops.push(text_field(one, "op")? ?? "")
+            paths.push(text_field(one, "path")?)
+        }
+    }
+    let groups: Vec<PlainGroup> = []
+    if by.is_empty() { groups.push(PlainGroup { fields: [], seen: [[] for _ in names], results: [] }) }
+    for text in docs.values_view() {
+        let v = parse_json(text)?
+        if want is .Some(p) { if p != (text_field(v, "pk")? ?? "") { continue } }
+        if !q.matches(v) { continue }
+        let fields: Vec<Option<Scalar>> = []
+        for path in by {
+            let found: Vec<Scalar> = []
+            resolve(v, Path.parse(path)?.steps, 0, mut found)
+            fields.push(if found.len() > 0 { .Some(found[0].clone()) } else { .None })
+        }
+        let at = groups.len()
+        for i in 0..groups.len() { if plain_cmp_all(groups[i].fields, fields) is .Equal { at = i } }
+        if at == groups.len() { groups.push(PlainGroup { fields, seen: [[] for _ in names], results: [] }) }
+        for i in 0..names.len() {
+            if paths[i] is .Some(path) { resolve(v, Path.parse(path)?.steps, 0, mut groups[at].seen[i]) } else { groups[at].seen[i].push(.Bool(true)) }
+        }
+    }
+    for g in mut groups { for i in 0..names.len() { g.results.push(plain_result(ops[i], g.seen[i])) } }
+    let order = match request.get_view("order_by") { .Some(o) => text_field(o, "path")? ?? "", .None => "" }
+    let down = match request.get_view("order_by") { .Some(o) => (text_field(o, "direction")? ?? "") == "desc", .None => false }
+    groups.sort_by { a, b =>
+        let first: Ordering = .Equal
+        for i in 0..names.len() { if names[i] == order { first = plain_cmp(a.results[i], b.results[i]) } }
+        for i in 0..by.len() { if by[i] == order { first = plain_cmp(a.fields[i], b.fields[i]) } }
+        if first is .Equal { first = plain_cmp_all(a.fields, b.fields) }
+        if !down { first } else { match first { .Less => .Greater, .Greater => .Less, .Equal => .Equal } }
+    }
+    ["{\"group\":${plain_object(by, g.fields)},\"values\":${plain_object(names, g.results)}}" for g in groups]
+}
+
+/// The same groups, but every partition has to stop after `room` bytes.
+priv fn groups_in_pieces(e: Engine, c: Collection, body: str, room: u64) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let q = Query.parse(parse_json("{$body\"limit\":1}")?, c)?
+    let .Some(g) = q.grouping else { fail bad_request("This is not a query for groups.") }
+    let all = Groups.new(std.crypto.SipKey.from_bytes([7u8; 16]))
+    all.ensure_total(g)
+    for p in e.placements() {
+        let from: Option<Vec<u8>> = .Some([])
+        while from is .Some(key) {
+            let .Page { page, .. } = e.read(p.id, .Page { collection: c.clone(), source: q.source.clone(), from: key.clone(), room, range: p.range }, .Strong)? else { fail no_document() }
+            all.merge(g, page.groups)?
+            from = page.next.clone()
+        }
+    }
+    [all.text(g, one.1) for one in all.first(g, .None, 10_000)]
 }
 
 @timeout(ms: 300000)
@@ -206,6 +373,12 @@ test "every query returns the same across all pages as a full scan" (seed: u64) 
                     got.sort()
                 }
                 std.test.assert_eq(body, std.text.join(got, " "), std.text.join(want, " "))
+            }
+            for _ in 0..60 {
+                let body = random_group_query(mut r)
+                let want = std.text.join(expected_groups(docs, c, body)?, " ")
+                std.test.assert_eq(body, std.text.join(all_pages(e, body, 1 + r.pick(9))?, " "), want)
+                std.test.assert_eq("in pieces: $body", std.text.join(groups_in_pieces(e, c, body, 1 + r.pick(2000))?, " "), want)
             }
         }
     }

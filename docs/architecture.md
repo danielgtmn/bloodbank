@@ -19,6 +19,7 @@ How Bloodbank works, why it is built this way, and what it does not do. For usag
 | `src/keys.blood` | Key encoding, assignment to partitions |
 | `src/document.blood`, `src/collection.blood` | Validation, finding the fields for index and filters |
 | `src/query.blood` | Parsing queries, choosing an access path, comparing |
+| `src/aggregate.blood` | Groups and aggregates: parsing, computing, merging |
 | `src/command.blood`, `src/partition.blood` | Commands that change data, and one partition that executes them |
 | `src/engine.blood` | All partitions, collections, routing, paging, maintenance |
 | `src/raft/` | Raft as pure logic, without clock, network or disk |
@@ -66,6 +67,14 @@ collections and, in a cluster, the cluster map.
 - If a range matches several elements of an array, only the smallest matching index key counts. A document therefore
   appears once, even across pages.
 - `order_by` reads all candidates for every page and only keeps the page in memory (limit 64 MiB).
+- **Aggregates are computed where the data is.** A partition returns partial groups, and the asking server merges them.
+  One request covers many read steps, up to 250 ms or 1 to 8 MiB of groups; between steps, writers get to the partition.
+  If the partition is split or leaves the server meanwhile, the whole piece is discarded and requested again.
+- Where the pieces are cut depends on timing, so sums are kept exactly and rounded only once at the end. Otherwise the
+  last digit could differ between two pages, and with it the order of the groups. Numbers from 2^900 (about 8e270) on
+  make `sum` and `avg` `null`, because adding them could overflow.
+- Every page of groups computes all of them again and holds them in memory (limit 64 MiB, estimated). Group keys above
+  4 KiB are sorted by their first 4 KiB and then by a hash, to keep continuations short.
 - Pages are not a snapshot: changes between two pages can become visible. A continuation refers to hashes, not to
   partitions, so it stays valid when a partition is split between two pages.
 - Numbers compare as f64, so whole numbers above 2^53 can count as equal. Field names with `.`, `[` or `]` are stored
@@ -170,8 +179,8 @@ documents have been overwritten. The partition pauses during that last step; up 
 ## Tests
 
 - **`blood test`**: key order, index maintenance, ETags, batches, expiry, change feed, broken network messages. Random
-  queries across all pages are compared with a full scan. Two partitions that get the same commands in different
-  portions must end up byte-identical.
+  queries across all pages are compared with a full scan, and random groups with a second, simple implementation. Two
+  partitions that get the same commands in different portions must end up byte-identical.
 - **Raft model checking**: all orders and losses of messages for small cases with three servers, about 2 million states,
   including a voter that joins, leaves or is wiped.
   The checker drives the real code, not a separate model. Larger cases are only covered by random simulation, with loss,
@@ -182,13 +191,14 @@ documents have been overwritten. The partition pauses during that last step; up 
   neither lost nor duplicated.
 - **The same script also grows and shrinks a cluster under load**: from one server to five, with splits, moves, a crash and
   a network partition in between, until the first server is removed. Meanwhile scans over documents that never change must
-  return each of them exactly once, and the change feed must end with the latest version of every document.
+  return each of them exactly once, aggregates over them must always be right, and the change feed must end with the latest
+  version of every document.
 - **Backups in `tests/chaos.py`**: servers are killed and partitions split while backups are made and clients write. Each
   backup must contain every unchanged document exactly once, no batch in part and nothing older than what was confirmed
   before it began. The last one is restored into another cluster, also with failures, and compared.
 - **`tests/e2e.py`**: the HTTP interface, backups including damaged files, and `kill -9` in the middle of writing.
 - **`tests/image.sh`**: the container image: start, restart, clean stop, backup and restore.
-- **`tests/mutants.py`**: plants 48 bugs and demands that the tests find every one.
+- **`tests/mutants.py`**: plants 59 bugs and demands that the tests find every one.
 
 On x86-64, all of this except the planted bugs has passed under emulation, but not yet on a real processor.
 
@@ -259,7 +269,9 @@ with an index on all fields:
 - If much is deleted while a backup runs, the leader briefly needs memory for everything deleted between two
   documents that still exist. The same goes for data transfers between servers.
 - Backups are always complete; there are no incremental ones. They are neither compressed nor encrypted.
-- No joins, aggregates or SQL.
+- No joins or SQL. Groups cannot be filtered by their aggregates, and there is no `count` of different values.
+- Aggregates read all matching documents, even where the index would be enough. They run at normal priority, so many large
+  ones at once slow down other requests.
 - After a write error on disk, a partition of a single server accepts no changes until a restart.
 - A runtime trap ends the whole server. Run it under something that restarts it.
 - Without pre-vote, a server that returns after a network partition can trigger one unnecessary election.

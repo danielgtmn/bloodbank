@@ -406,6 +406,8 @@ pub struct Hit {
 @derive(Eq, Show)
 pub struct Step.Page {
     pub hits: Vec<Hit> = []
+    /// Takes the place of `hits` in queries for groups: only what this step has read.
+    pub groups: Vec<Group> = []
     pub next: Option<Vec<u8>> = .None
     pub keys_read: u64 = 0
     pub docs_read: u64 = 0
@@ -417,21 +419,28 @@ priv fn is_own(own: Range, doc_tail: [u8]) -> bool {
     match read_text_key(doc_tail, 0) { .Some(pk) => own.contains(pk_hash(pk)), .None => false }
 }
 
-/// The hit for a stored value if it matches the query.
-priv fn examine(own: Range, q: Query, c: Collection, plan: Plan, key: [u8], doc_tail: [u8], raw: [u8], now: u64) -> Option<Hit> fails { Fault } {
+/// The hit for a stored value if it matches the query. If the query asks for groups, it is added to them
+/// instead.
+priv fn examine(own: Range, q: Query, c: Collection, plan: Plan, key: [u8], doc_tail: [u8], raw: [u8], now: u64, mut groups: Groups) -> Option<Hit> fails { Fault } {
     let doc = decode_stored(raw)?
     if doc.is_expired(now) || !is_own(own, doc_tail) { return .None }
     let sort_key: Vec<u8> = []
-    if q.filters.len() > 0 || q.order is .Some(_) {
-        let v = std.json.Value.parse(doc.text) catch { _ => fail storage_fault(.Corrupt) }
+    let v: std.json.Value = .Null
+    let grouped = match q.grouping { .Some(g) => g.reads_fields(), .None => false }
+    if q.filters.len() > 0 || q.order is .Some(_) || grouped {
+        v = std.json.Value.parse(doc.text) catch { _ => fail storage_fault(.Corrupt) }
         if !q.matches(v) || !plan.is_first_entry(c, v, key) { return .None }
         if q.order is .Some(o) { sort_key = o.key(v, doc_tail) }
+    }
+    if q.grouping is .Some(g) {
+        groups.add(g, v)
+        return .None
     }
     .Some(Hit { text: with_etag(doc.text, doc.etag), sort_key })
 }
 
 /// Reads from `from` and stops after `room` hits or a fixed amount of work, so that writers get to the
-/// partition in between.
+/// partition in between. For groups, `room` is their size in bytes.
 pub fn Part.read(mut p: Part, q: Query, c: Collection, plan: Plan, from: [u8], room: u64, now: u64, expected: Range = Range {}) -> Step.Page
     needs { std.sys.Fs } fails { Fault }
 {
@@ -439,6 +448,7 @@ pub fn Part.read(mut p: Part, q: Query, c: Collection, plan: Plan, from: [u8], r
     let own = expected
     let page = Step.Page {}
     if !(std.bytes.cmp(from, plan.to) is .Less) || p.dropped.contains(c.id) { return page }
+    let groups = Groups.new(p.hash_key)
     if plan.index is .None {
         let bytes: u64 = 0
         let broken: Option<Fault> = .None
@@ -446,7 +456,7 @@ pub fn Part.read(mut p: Part, q: Query, c: Collection, plan: Plan, from: [u8], r
             let _ = p.db.scan_each_while(.Some(from), .Some(plan.to.view_of())) { key, raw =>
                 page.keys_read += 1
                 page.docs_read += 1
-                match (try examine(own, q, c, plan, key, key[5..], raw, now)) {
+                match (try examine(own, q, c, plan, key, key[5..], raw, now, mut groups)) {
                     .Ok(.Some(hit)) => {
                         bytes += hit.text.len()
                         page.hits.push(hit.clone())
@@ -454,12 +464,13 @@ pub fn Part.read(mut p: Part, q: Query, c: Collection, plan: Plan, from: [u8], r
                     .Ok(.None) => {}
                     .Err(fault) => broken = .Some(fault.clone())
                 }
-                let full = page.hits.len() >= room || bytes >= PAGE_BYTES || page.docs_read >= STEP_DOCS || broken is .Some(_)
+                let full = std.num.max(page.hits.len(), groups.bytes()) >= room || bytes >= PAGE_BYTES || page.docs_read >= STEP_DOCS || broken is .Some(_)
                 if full { page.next = .Some(after_key(key)) }
                 !full
             }?
         } catch { e => fail storage_fault(e) }
         if broken is .Some(fault) { fail fault.clone() }
+        page.groups = Groups.into_list(move groups)
         return page
     }
 
@@ -484,15 +495,16 @@ pub fn Part.read(mut p: Part, q: Query, c: Collection, plan: Plan, from: [u8], r
         let found = p.db.get_into(doc_at, mut raw) catch { e => fail storage_fault(e) }
         if !found { fail storage_fault(.Corrupt) }
         page.docs_read += 1
-        if examine(own, q, c, plan, key, doc_at.view_of()[5..], raw.view_of(), now)? is .Some(hit) {
+        if examine(own, q, c, plan, key, doc_at.view_of()[5..], raw.view_of(), now, mut groups)? is .Some(hit) {
             bytes += hit.text.len()
             page.hits.push(hit.clone())
         }
-        if page.hits.len() >= room || bytes >= PAGE_BYTES {
+        if std.num.max(page.hits.len(), groups.bytes()) >= room || bytes >= PAGE_BYTES {
             page.next = .Some(after_key(key))
             break
         }
     }
+    page.groups = Groups.into_list(move groups)
     page
 }
 

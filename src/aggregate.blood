@@ -1,0 +1,419 @@
+/// Aggregates: groups of documents with counts, sums, averages and extremes.
+///
+/// Every partition computes partial groups, and the asking server merges them. How the work is cut into
+/// pieces depends on time and on splits, so merging must give the same result for every cut. Otherwise
+/// a group could change its place between two pages. That is why sums are kept exactly.
+namespace bloodbank
+
+pub const MAX_GROUP_PATHS: u64 = 8
+pub const MAX_AGGREGATES: u64 = 16
+priv const MAX_AGGREGATE_NAME_BYTES: u64 = 128
+/// Longer group keys are shortened for sorting and in continuations, which would get too large otherwise.
+priv const PLACE_BYTES: u64 = 4096
+/// About what a group and each of its aggregates need in memory, besides texts.
+priv const GROUP_BYTES: u64 = 128
+priv const TALLY_BYTES: u64 = 72
+/// 2^53. Whole numbers up to here are exact.
+priv const MAX_WHOLE: f64 = 9007199254740992.0
+/// 2^900, about 8e270. Below, no number of values can overflow while adding.
+priv const HUGE_BITS: u64 = 0x7830_0000_0000_0000
+
+@derive(Copy, Eq, Show)
+pub enum Measure { Count, Sum, Avg, Min, Max }
+
+pub struct Aggregate {
+    pub name: str
+    pub measure: Measure
+    /// Only `count` works without one and then counts documents.
+    pub path: Option<Path>
+}
+
+/// What groups are sorted by. Equal ones are always sorted by their key.
+@derive(Copy, Eq, Show)
+pub enum GroupOrder {
+    Key
+    /// Position in `group_by`.
+    Field(u64)
+    /// Position in `aggregate`.
+    Value(u64)
+}
+
+pub struct Grouping {
+    pub by: Vec<Path>
+    pub aggregates: Vec<Aggregate>
+    pub order: GroupOrder
+    pub descending: bool
+}
+
+/// The state of one aggregate in one group. Which fields are in use depends on the [[Measure]].
+@derive(Eq, Show)
+pub struct Tally {
+    /// Documents, values or numbers seen.
+    pub count: u64 = 0
+    /// Their exact sum, as numbers that do not overlap, from small to large.
+    pub parts: Vec<f64> = []
+    /// A number was too large to add up.
+    pub huge: bool = false
+    /// The smallest or largest value as a key. Empty if there is none yet.
+    pub best: Vec<u8> = []
+}
+
+/// A group, complete or as far as one partition knows it.
+@derive(Eq, Show)
+pub struct Group {
+    /// The values of the `group_by` fields one after the other, `00` for a missing one.
+    pub key: Vec<u8>
+    pub tallies: Vec<Tally>
+}
+
+pub struct Groups {
+    priv index: std.SecureMap<Vec<u8>, u64>
+    priv list: Vec<Group> = []
+    priv bytes: u64 = 0
+}
+
+// Parsing
+
+priv fn parse_measure(text: str) -> Measure fails { Fault } {
+    if text == "count" { return .Count }
+    if text == "sum" { return .Sum }
+    if text == "avg" { return .Avg }
+    if text == "min" { return .Min }
+    if text == "max" { return .Max }
+    fail bad_request("There is no aggregate \"$text\". Use count, sum, avg, min or max.")
+}
+
+priv fn parse_aggregate(v: std.json.Value) -> Aggregate fails { Fault } {
+    check_fields(v, "An aggregate", ["name", "op", "path"])?
+    let .Some(name) = text_field(v, "name")? else { fail bad_request("An aggregate has no \"name\".") }
+    if name.is_empty() || name.len() > MAX_AGGREGATE_NAME_BYTES {
+        fail bad_request("The name of an aggregate must have 1 to $MAX_AGGREGATE_NAME_BYTES characters.")
+    }
+    let .Some(op) = text_field(v, "op")? else { fail bad_request("The aggregate \"$name\" has no \"op\".") }
+    let measure = parse_measure(op)?
+    let path: Option<Path> = .None
+    if text_field(v, "path")? is .Some(text) { path = .Some(Path.parse(text)?) }
+    if path is .None && measure != .Count { fail bad_request("The aggregate \"$name\" needs a \"path\".") }
+    Aggregate { name, measure, path }
+}
+
+/// An empty list is more likely a mistake than a wish, and it would change the form of the response.
+priv fn list_field(v: std.json.Value, key: str, max: u64) -> Option<view std.json.Value> fails { Fault } {
+    let .Some(list) = v.get_view(key) else { return .None }
+    if list.is_null() { return .None }
+    if !list.is_array() || list.len() == 0 || list.len() > max { fail bad_request("\"$key\" must be a list with 1 to $max entries.") }
+    .Some(list)
+}
+
+/// `.None` if the query asks for documents and not for groups.
+pub fn Grouping.parse(v: std.json.Value) -> Option<Grouping> fails { Fault } {
+    let g = Grouping { by: [], aggregates: [], order: .Key, descending: false }
+    if list_field(v, "group_by", MAX_GROUP_PATHS)? is .Some(list) {
+        for i in 0..list.len() {
+            let .Some(item) = list.at_view(i) else { continue }
+            let .Some(text) = item.as_str() else { fail bad_request("\"group_by\" must be a list of paths.") }
+            let path = Path.parse(text)?
+            if path.has_items() { fail bad_request("Grouping by values inside an array is not possible.") }
+            for other in g.by { if other.text == path.text { fail bad_request("\"group_by\" contains \"$text\" more than once.") } }
+            g.by.push(path)
+        }
+    }
+    if list_field(v, "aggregate", MAX_AGGREGATES)? is .Some(list) {
+        for i in 0..list.len() {
+            let .Some(item) = list.at_view(i) else { continue }
+            let a = parse_aggregate(item)?
+            for other in g.aggregates { if other.name == a.name { fail bad_request("There is more than one aggregate \"${a.name}\".") } }
+            // "order_by" could mean either of them.
+            for path in g.by { if path.text == a.name { fail bad_request("The aggregate \"${a.name}\" has the same name as a field in \"group_by\".") } }
+            g.aggregates.push(a)
+        }
+    }
+    if g.by.is_empty() && g.aggregates.is_empty() { return .None }
+    if v.get_view("order_by") is .Some(o) {
+        if !o.is_null() {
+            let (name, descending) = order_fields(o)?
+            g.order = g.find_order(name)?
+            g.descending = descending
+        }
+    }
+    .Some(g)
+}
+
+priv fn Grouping.find_order(g: Grouping, name: str) -> GroupOrder fails { Fault } {
+    for i in 0..g.aggregates.len() { if g.aggregates[i].name == name { return .Value(i) } }
+    for i in 0..g.by.len() { if g.by[i].text == name { return .Field(i) } }
+    fail bad_request("Groups can only be sorted by the name of an aggregate or a path in \"group_by\", not by \"$name\".")
+}
+
+/// Whether the content of a document matters, or only that it exists.
+pub fn Grouping.reads_fields(g: Grouping) -> bool {
+    for a in g.aggregates { if a.path is .Some(_) { return true } }
+    g.by.len() > 0
+}
+
+// Computing
+
+/// Adds `x` without losing anything (Shewchuk's method): what does not fit into one number stays behind
+/// in another one.
+priv fn add_exactly(mut parts: Vec<f64>, x: f64) {
+    let carry = x
+    let kept: u64 = 0
+    for i in 0..parts.len() {
+        let part = parts[i]
+        let sum = carry + part
+        let back = sum - carry
+        let rest = (carry - (sum - back)) + (part - back)
+        if rest != 0.0 {
+            parts[kept] = rest
+            kept += 1
+        }
+        carry = sum
+    }
+    parts.truncate(kept)
+    if carry != 0.0 { parts.push(carry) }
+}
+
+/// The number closest to the exact sum.
+priv fn rounded(parts: [f64]) -> f64 {
+    let left = parts.len()
+    if left == 0 { return 0.0 }
+    left -= 1
+    let sum = parts[left]
+    let rest: f64 = 0.0
+    while left > 0 && rest == 0.0 {
+        left -= 1
+        let before = sum
+        sum = before + parts[left]
+        rest = parts[left] - (sum - before)
+    }
+    // Exactly between two numbers, the parts below decide.
+    if left > 0 && ((rest < 0.0 && parts[left - 1] < 0.0) || (rest > 0.0 && parts[left - 1] > 0.0)) {
+        let twice = rest * 2.0
+        let next = sum + twice
+        if twice == next - sum { sum = next }
+    }
+    sum
+}
+
+priv fn Tally.size(t: Tally) -> u64 { t.parts.len() * 8 + t.best.len() }
+
+priv fn Tally.offer(mut t: Tally, measure: Measure, key: [u8]) {
+    if key.is_empty() { return }
+    let order = std.bytes.cmp(key, t.best)
+    let better = t.best.is_empty() || (if measure == .Min { order is .Less } else { order is .Greater })
+    if better { t.best = key.to_vec() }
+}
+
+priv fn Tally.add(mut t: Tally, measure: Measure, value: Scalar) {
+    match measure {
+        .Count => t.count = t.count.wrapping_add(1)
+        .Sum | .Avg => if value is .Num(x) {
+            t.count = t.count.wrapping_add(1)
+            let limit = std.f64.from_bits(HUGE_BITS)
+            if x >= limit || x <= -limit { t.huge = true } else { add_exactly(mut t.parts, x) }
+        }
+        .Min | .Max => if value != .Null {
+            let key = std.bytes.Bytes.new()
+            push_scalar_key(mut key, value, std.u64.MAX)
+            t.offer(measure, key.view_of())
+        }
+    }
+}
+
+priv fn Tally.merge(mut t: Tally, measure: Measure, other: Tally) {
+    t.count = t.count.wrapping_add(other.count)
+    t.huge = t.huge || other.huge
+    for part in other.parts { add_exactly(mut t.parts, part) }
+    t.offer(measure, other.best)
+}
+
+pub fn Groups.new(key: std.crypto.SipKey) -> Groups { Groups { index: std.SecureMap.with_key(key) } }
+
+/// About how much memory the groups need.
+pub fn Groups.bytes(g: Groups) -> u64 { g.bytes }
+pub fn Groups.into_list(move g: Groups) -> Vec<Group> {
+    let Groups { list, .. } = move g
+    list
+}
+
+/// The position of the group with this key, which is created if necessary.
+priv fn Groups.place(mut g: Groups, key: [u8], aggregates: u64) -> u64 {
+    if g.index.index_of_slice_opt(key) is .Some(at) { return at }
+    // The key is also in the index.
+    g.bytes += GROUP_BYTES + 2 * key.len() + aggregates * TALLY_BYTES
+    g.index.insert(key.to_vec(), g.list.len())
+    g.list.push(Group { key: key.to_vec(), tallies: [Tally {} for _ in 0..aggregates] })
+    g.list.len() - 1
+}
+
+/// Without `group_by` there is always exactly one group, even if nothing matches.
+pub fn Groups.ensure_total(mut g: Groups, q: Grouping) { if q.by.is_empty() { let _ = g.place(b"", q.aggregates.len()) } }
+
+pub fn Groups.add(mut g: Groups, q: Grouping, doc: std.json.Value) {
+    let key = std.bytes.Bytes.new()
+    let values: Vec<Scalar> = []
+    for path in q.by {
+        values.clear()
+        resolve(doc, path.steps, 0, mut values)
+        if values.len() > 0 { push_scalar_key(mut key, values[0], std.u64.MAX) } else { key.push_byte(0) }
+    }
+    let at = g.place(key.view_of(), q.aggregates.len())
+    for i in 0..q.aggregates.len() {
+        let before = g.list[at].tallies[i].size()
+        let measure = q.aggregates[i].measure
+        match q.aggregates[i].path {
+            .Some(path) => {
+                values.clear()
+                resolve(doc, path.steps, 0, mut values)
+                for v in values { g.list[at].tallies[i].add(measure, v) }
+            }
+            .None => g.list[at].tallies[i].add(measure, .Null)
+        }
+        g.bytes = g.bytes + g.list[at].tallies[i].size() - before
+    }
+}
+
+/// Adds partial groups that somebody else has computed for other documents.
+pub fn Groups.merge(mut g: Groups, q: Grouping, others: Vec<Group>) fails { Fault } {
+    for other in others {
+        if other.tallies.len() != q.aggregates.len() { fail storage_fault(.Corrupt) }
+        let at = g.place(other.key, q.aggregates.len())
+        for i in 0..q.aggregates.len() {
+            let before = g.list[at].tallies[i].size()
+            g.list[at].tallies[i].merge(q.aggregates[i].measure, other.tallies[i])
+            g.bytes = g.bytes + g.list[at].tallies[i].size() - before
+        }
+    }
+}
+
+// Results
+
+priv fn Aggregate.value(a: Aggregate, t: Tally) -> Scalar {
+    match a.measure {
+        .Count => .Num(t.count.to_f64())
+        .Sum => if t.huge { .Null } else { .Num(rounded(t.parts)) }
+        .Avg => if t.huge || t.count == 0 { .Null } else { .Num(rounded(t.parts) / t.count.to_f64()) }
+        .Min | .Max => match read_scalar_key(t.best, 0) { .Some(found) => found.0.clone(), .None => .Null }
+    }
+}
+
+/// The values of the `group_by` fields. `.None` for a missing one.
+priv fn Grouping.fields(q: Grouping, key: [u8]) -> Vec<Option<Scalar>> {
+    let out: Vec<Option<Scalar>> = []
+    let at: u64 = 0
+    for _ in q.by {
+        match read_scalar_key(key, at) {
+            .Some(found) => {
+                out.push(.Some(found.0.clone()))
+                at = found.1
+            }
+            .None => {
+                out.push(.None)
+                at += 1
+            }
+        }
+    }
+    out
+}
+
+/// What a group is sorted by. No two groups have the same.
+priv fn Grouping.rank(q: Grouping, g: Group) -> Vec<u8> {
+    let k = std.bytes.Bytes.new()
+    match q.order {
+        .Key => {}
+        .Field(i) => match q.fields(g.key)[i] { .Some(v) => push_scalar_key(mut k, v, SORT_TEXT_BYTES), .None => k.push_byte(0) }
+        .Value(i) => push_scalar_key(mut k, q.aggregates[i].value(g.tallies[i]), SORT_TEXT_BYTES)
+    }
+    if g.key.len() <= PLACE_BYTES { k.push_bytes(g.key) } else {
+        k.push_bytes(g.key.view_of()[..PLACE_BYTES])
+        k.push_bytes(std.crypto.sha256(g.key))
+    }
+    k.into_vec()
+}
+
+priv fn Grouping.cmp(q: Grouping, a: [u8], b: [u8]) -> Ordering { if q.descending { std.bytes.cmp(b, a) } else { std.bytes.cmp(a, b) } }
+
+/// The first `keep` groups after `after`: what each is sorted by, and its number for [[Groups.text]].
+pub fn Groups.first(g: Groups, q: Grouping, after: Option<Vec<u8>>, keep: u64) -> Vec<(Vec<u8>, u64)> {
+    let best: Vec<(Vec<u8>, u64)> = []
+    for i in 0..g.list.len() {
+        let rank = q.rank(g.list[i])
+        if after is .Some(last) { if !(q.cmp(last, rank) is .Less) { continue } }
+        best.push((rank, i))
+        if best.len() >= keep * 2 {
+            best.sort_by { a, b => q.cmp(a.0, b.0) }
+            best.truncate(keep)
+        }
+    }
+    best.sort_by { a, b => q.cmp(a.0, b.0) }
+    best.truncate(std.num.min(best.len(), keep))
+    best
+}
+
+/// A finished group as JSON.
+pub fn Groups.text(g: Groups, q: Grouping, number: u64) -> str { q.render(g.list[number]) }
+
+/// Whole numbers come out as whole numbers as long as they are exact.
+priv fn put_scalar(mut w: std.json.Writer, v: Scalar) {
+    match v {
+        .Null => w.null()
+        .Bool(b) => w.bool(b)
+        .Text(t) => w.str(t)
+        .Num(x) => if x >= -MAX_WHOLE && x <= MAX_WHOLE && x.to_i64().to_f64() == x { w.i64(x.to_i64()) } else { w.f64(x) }
+    }
+}
+
+priv fn Grouping.render(q: Grouping, g: Group) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("group")
+    w.begin_object()
+    let fields = q.fields(g.key)
+    for i in 0..q.by.len() {
+        if fields[i] is .Some(v) {
+            w.key(q.by[i].text)
+            put_scalar(mut w, v)
+        }
+    }
+    w.end_object()
+    w.key("values")
+    w.begin_object()
+    for i in 0..q.aggregates.len() {
+        w.key(q.aggregates[i].name)
+        put_scalar(mut w, q.aggregates[i].value(g.tallies[i]))
+    }
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+// Between servers
+
+pub fn put_group(mut b: std.bytes.Bytes, g: Group) {
+    put_bytes(mut b, g.key)
+    b.push_u32_be(g.tallies.len().to_u32())
+    for t in g.tallies {
+        b.push_u64_be(t.count)
+        put_bool(mut b, t.huge)
+        b.push_u32_be(t.parts.len().to_u32())
+        for part in t.parts { b.push_u64_be(part.to_bits()) }
+        put_bytes(mut b, t.best)
+    }
+}
+
+pub fn read_group(mut r: Reader) -> Group fails { std.Malformed } {
+    let key = r.bytes()?
+    let tallies: Vec<Tally> = []
+    for _ in 0..r.count(MAX_AGGREGATES)? {
+        let t = Tally { count: r.u64()?, huge: r.bool()? }
+        // Parts do not overlap, so there cannot be more than about 40.
+        for _ in 0..r.count(64)? {
+            let part = std.f64.from_bits(r.u64()?)
+            if !part.is_finite() { fail std.Malformed { at: 0 } }
+            t.parts.push(part)
+        }
+        t.best = r.bytes()?
+        tallies.push(t)
+    }
+    Group { key, tallies }
+}

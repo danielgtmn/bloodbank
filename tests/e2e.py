@@ -5,6 +5,7 @@
 import atexit
 import http.client
 import json
+import math
 import os
 import signal
 import socket
@@ -74,15 +75,71 @@ def want(label, got, expected):
         raise SystemExit(f"ERROR {label}: {got!r} instead of {expected!r}")
 
 
-def query_all(port, coll, **q):
+def query_all(port, coll, kind="documents", **q):
     docs, token = [], None
     while True:
         status, data, _ = call(port, "POST", f"/collections/{coll}/query", {**q, "continuation": token})
         want("query", status, 200)
-        docs += data["documents"]
+        docs += data[kind]
         token = data["continuation"]
         if token is None:
             return docs
+
+
+def aggregates():
+    """Groups over many documents, compared with the same computation here."""
+    s = Server(tempfile.mkdtemp(prefix="bbank-groups-"), "--partitions", "3", "--durability", "async")
+    p = s.port
+    path = "/collections/orders/query"
+    call(p, "POST", "/collections", {"name": "orders", "partition_key": "customer"})
+    orders = []
+    for k in range(12):
+        ops = [{"id": f"{i}", "customer": f"c{k}", "address": {"city": f"city{(i + k) % 5}"}, "total": (i * 37 + k) % 100, "price": i / 10, "tags": ["a", "b"][:i % 3]} for i in range(500)]
+        want("fill", call(p, "POST", "/collections/orders/batch", {"partition_key": f"c{k}", "operations": [{"op": "create", "document": d} for d in ops]})[0], 200)
+        orders += ops
+
+    status, data, _ = call(p, "POST", path, {"aggregate": [{"name": "orders", "op": "count"}, {"name": "revenue", "op": "sum", "path": "total"}, {"name": "tags", "op": "count", "path": "tags[]"}]})
+    want("total", (status, data["groups"], data["continuation"]), (200, [{"group": {}, "values": {"orders": 6000, "revenue": sum(d["total"] for d in orders), "tags": sum(len(d["tags"]) for d in orders)}}], None))
+    want("everything read", (data["stats"]["documents_read"], "documents" in data), (6000, False))
+
+    # Top customers by revenue, page by page.
+    expected = {}
+    for d in orders:
+        if d["total"] >= 20:
+            expected.setdefault((d["customer"], d["address"]["city"]), []).append(d)
+    rows = [{"group": {"customer": c, "address.city": a}, "values": {"n": len(g), "revenue": sum(d["total"] for d in g), "mean": sum(d["total"] for d in g) / len(g), "low": min(d["price"] for d in g), "price": math.fsum(d["price"] for d in g)}}
+            for (c, a), g in expected.items()]
+    rows.sort(key=lambda r: (r["values"]["revenue"], r["group"]["customer"], r["group"]["address.city"]), reverse=True)
+    got = query_all(p, "orders", "groups", filter=[{"path": "total", "op": ">=", "value": 20}], group_by=["customer", "address.city"], limit=7, order_by={"path": "revenue", "direction": "desc"},
+                    aggregate=[{"name": "n", "op": "count"}, {"name": "revenue", "op": "sum", "path": "total"}, {"name": "mean", "op": "avg", "path": "total"}, {"name": "low", "op": "min", "path": "price"}, {"name": "price", "op": "sum", "path": "price"}])
+    want("top customers", got, rows)
+    want("distinct", query_all(p, "orders", "groups", group_by=["address.city"], limit=2), [{"group": {"address.city": f"city{i}"}, "values": {}} for i in range(5)])
+    status, data, _ = call(p, "POST", path, {"partition_key": "c3", "filter": [{"path": "total", "op": "=", "value": 7}], "aggregate": [{"name": "n", "op": "count"}]})
+    want("with an index", (data["stats"]["index"], data["groups"][0]["values"]["n"]), ("total", 5))
+    conn = http.client.HTTPConnection("127.0.0.1", p)
+    conn.request("POST", path, json.dumps({"aggregate": [{"name": "s", "op": "sum", "path": "total"}]}), {"Content-Type": "application/json"})
+    want("whole numbers", f'"s":{sum(d["total"] for d in orders)}}}'.encode() in conn.getresponse().read(), True)
+    conn.close()
+    for bad in [{"group_by": []}, {"group_by": ["tags[]"]}, {"aggregate": [{"name": "x", "op": "sum"}]}, {"aggregate": [{"name": "x", "op": "count"}] * 2}, {"group_by": ["a"], "order_by": {"path": "b"}}]:
+        want(f"{bad}", call(p, "POST", path, bad)[0], 400)
+
+    # More different values than fit into memory.
+    call(p, "POST", "/collections", {"name": "wide", "partition_key": "pk", "exclude": ["t"]})
+    for i in range(45):
+        want("wide", call(p, "POST", "/collections/wide/docs", {"id": f"{i}", "pk": f"p{i}", "t": f"{i}" + "x" * 1_000_000})[0], 201)
+    status, data, _ = call(p, "POST", "/collections/wide/query", {"group_by": ["t"]})
+    want("too many groups", (status, "too much memory" in data["error"]["message"]), (400, True))
+    want("longest text", len(call(p, "POST", "/collections/wide/query", {"aggregate": [{"name": "m", "op": "max", "path": "t"}]})[1]["groups"][0]["values"]["m"]), 1_000_001)
+
+    # A page ends early if its groups are large, here because of the name of the field.
+    field = "f" * 900_000
+    call(p, "POST", "/collections", {"name": "names", "partition_key": "pk"})
+    for i in range(15):
+        want("names", call(p, "POST", "/collections/names/docs", {"id": f"{i}", "pk": f"p{i}", field: i})[0], 201)
+    status, data, _ = call(p, "POST", "/collections/names/query", {"group_by": [field], "limit": 1000})
+    want("large page", (status, len(data["groups"]), data["continuation"] is None), (200, 10, False))
+    want("large groups", [g["group"][field] for g in query_all(p, "names", "groups", group_by=[field])], list(range(15)))
+    want("clean exit", s.stop(), 0)
 
 
 def functions():
@@ -318,7 +375,7 @@ if __name__ == "__main__":
             failed.append(name)
             print(name, "FAILED:", repr(e), flush=True)
 
-    jobs = [("features", functions), ("backup", backup), ("crash stable", lambda: crash("stable")), ("crash ordered", lambda: crash("ordered"))]
+    jobs = [("features", functions), ("aggregates", aggregates), ("backup", backup), ("crash stable", lambda: crash("stable")), ("crash ordered", lambda: crash("ordered"))]
     threads = [threading.Thread(target=guarded, args=j) for j in jobs]
     for t in threads:
         t.start()
