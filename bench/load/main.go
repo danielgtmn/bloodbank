@@ -21,6 +21,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
+	"go.mongodb.org/mongo-driver/v2/mongo/readconcern"
 	"go.mongodb.org/mongo-driver/v2/mongo/writeconcern"
 )
 
@@ -191,7 +192,7 @@ func fatal(err error) {
 }
 
 func main() {
-	target := flag.String("target", "blood", "blood, mongo, mongo-wildcard, blood-cluster or mongo-cluster")
+	target := flag.String("target", "blood", "blood, mongo, mongo-wildcard, blood-cluster, mongo-cluster or mongo-cluster-strict")
 	addr := flag.String("addr", "", "address of the database")
 	seconds := flag.Float64("seconds", 2, "duration of each measurement")
 	only := flag.String("only", "", "only these workloads, separated by commas")
@@ -202,7 +203,7 @@ func main() {
 	debug.SetMemoryLimit(3 << 30)
 
 	var s store
-	cluster := strings.HasSuffix(*target, "-cluster")
+	cluster := strings.Contains(*target, "-cluster")
 	if strings.HasPrefix(*target, "blood") {
 		var urls []string
 		for _, a := range strings.Split(*addr, ",") {
@@ -217,7 +218,13 @@ func main() {
 		}
 		client, err := mongo.Connect(options.Client().ApplyURI("mongodb://" + *addr).SetWriteConcern(wc).SetMaxPoolSize(256))
 		fatal(err)
-		s = mongodb{client.Database("bench").Collection("orders"), *target != "mongo"}
+		opts := options.Collection()
+		if strings.HasSuffix(*target, "-strict") {
+			// Like a strong read in Bloodbank: a majority confirms that the primary is still in charge. MongoDB
+			// only guarantees the result for reads of a single document.
+			opts.SetReadConcern(readconcern.Linearizable())
+		}
+		s = mongodb{client.Database("bench").Collection("orders", opts), *target != "mongo"}
 	}
 	var err error
 	for range 100 {

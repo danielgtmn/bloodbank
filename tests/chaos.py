@@ -18,11 +18,10 @@ import signal
 import socket
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 
-from e2e import free_port, request
+from e2e import free_port, new_folder, request, tidy
 
 BINARY = os.path.abspath(sys.argv[1])
 SECONDS = float(sys.argv[2]) if len(sys.argv) > 2 else 30
@@ -76,7 +75,7 @@ class Network:
 
 class Cluster:
     def __init__(self, partitions=4, size=3, read_only=0, later=0):
-        self.folder = tempfile.mkdtemp(prefix="bbank-chaos-")
+        self.folder = new_folder("bbank-chaos-")
         self.ports = [free_port() for _ in range(size + later)]
         self.network = Network(size + later)
         self.peers = ",".join(f"127.0.0.1:{p}" + ("/read" if i >= size - read_only else "") for i, p in enumerate(self.network.ports[:size]))
@@ -760,4 +759,5 @@ if __name__ == "__main__":
     # Two at a time: together they would start 19 servers at once, and the first start is hard on the disk.
     with concurrent.futures.ThreadPoolExecutor(2) as pool:
         list(pool.map(lambda j: guarded(*j), jobs))
+    tidy(failed)
     sys.exit(1 if failed else 0)
