@@ -3,7 +3,7 @@
 #   tests/image.sh IMAGE
 set -euo pipefail
 image=$1 name=bbank-image-test-$$ files=$(mktemp -d)
-clean() { docker rm -f "$name" >/dev/null 2>&1 || true; docker volume rm "$name" >/dev/null 2>&1 || true; rm -rf "$files"; }
+clean() { docker rm -f -v "$name" >/dev/null 2>&1 || true; docker volume rm "$name" >/dev/null 2>&1 || true; rm -rf "$files"; }
 trap clean EXIT
 fail() { echo "ERROR: $1" >&2; docker logs --tail 20 "$name" >&2 || true; exit 1; }
 
