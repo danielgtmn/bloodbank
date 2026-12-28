@@ -3,6 +3,7 @@
     python3 tests/mutants.py [part of a name]
 """
 import concurrent.futures
+import os
 import pathlib
 import shutil
 import subprocess
@@ -89,6 +90,11 @@ MUTANTS = [
 ]
 
 
+# The compiler keeps about 100 MB for every copy it has seen. With a cache of its own, that is gone afterwards.
+CACHE = tempfile.TemporaryDirectory(prefix="bbank-mutants-cache-")
+ENV = {**os.environ, "BLOOD_CACHE_DIR": os.path.realpath(CACHE.name)}
+
+
 def check(mutant):
     name, file, old, new, tests = mutant
     with tempfile.TemporaryDirectory(prefix="bbank-mutant-") as folder:
@@ -103,7 +109,7 @@ def check(mutant):
         if old:
             path.write_text(text.replace(old, new))
         # The large models are left out, they would slow down every run.
-        run = subprocess.run(["blood", "test", *(tests or ["src/query_tests.blood", "src/engine_tests.blood"])], cwd=folder, capture_output=True, text=True, timeout=1500)
+        run = subprocess.run(["blood", "test", *(tests or ["src/query_tests.blood", "src/engine_tests.blood"])], cwd=folder, env=ENV, capture_output=True, text=True, timeout=1500)
         out = run.stdout + run.stderr
         if "refused=0" not in out:
             return name, "INVALID: does not build\n" + out[-1500:]
@@ -111,6 +117,7 @@ def check(mutant):
 
 
 if __name__ == "__main__":
+    subprocess.run(["blood", "pkg", "fetch"], cwd=ROOT, env=ENV, check=True, capture_output=True)
     chosen = [m for m in MUTANTS if len(sys.argv) < 2 or sys.argv[1] in m[0]]
     # If the tests already fail without a bug, "found" means nothing.
     plain = {tuple(m[4]): ("without a bug: " + " ".join(m[4] or ["engine"]), RAFT, "", "", m[4]) for m in chosen}

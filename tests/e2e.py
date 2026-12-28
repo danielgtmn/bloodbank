@@ -8,6 +8,7 @@ import json
 import math
 import os
 import random
+import shutil
 import signal
 import socket
 import subprocess
@@ -18,6 +19,23 @@ import time
 from urllib.parse import quote
 
 BINARY = sys.argv[1]
+
+
+folders = []
+
+
+def new_folder(prefix):
+    folders.append(tempfile.mkdtemp(prefix=prefix))
+    return folders[-1]
+
+
+def tidy(failed):
+    """The folders quickly add up to many gigabytes. Only those of a failed run are worth keeping."""
+    if failed:
+        print("The data is still in", " ".join(folders))
+        return
+    for folder in folders:
+        shutil.rmtree(folder, ignore_errors=True)
 
 
 given_out = set()
@@ -101,7 +119,7 @@ def query_all(port, coll, kind="documents", **q):
 
 def aggregates():
     """Groups over many documents, compared with the same computation here."""
-    s = Server(tempfile.mkdtemp(prefix="bbank-groups-"), "--partitions", "3", "--durability", "async")
+    s = Server(new_folder("bbank-groups-"), "--partitions", "3", "--durability", "async")
     p = s.port
     path = "/collections/orders/query"
     call(p, "POST", "/collections", {"name": "orders", "partition_key": "customer"})
@@ -156,7 +174,7 @@ def aggregates():
 
 
 def functions():
-    folder = tempfile.mkdtemp(prefix="bbank-e2e-")
+    folder = new_folder("bbank-e2e-")
     s = Server(folder, "--partitions", "4", "--durability", "async")
     p = s.port
     c = lambda *a, **kw: call(p, *a, **kw)
@@ -240,7 +258,7 @@ def functions():
 
 def many_readers():
     """Reads while others write. Nobody may see an older version than one that was confirmed before."""
-    folder, auth = tempfile.mkdtemp(prefix="bbank-readers-"), {"Authorization": "Bearer secret"}
+    folder, auth = new_folder("bbank-readers-"), {"Authorization": "Bearer secret"}
     s = Server(folder, "--durability", "async", key="secret")
     want("collection", call(s.port, "POST", "/collections", {"name": "c", "partition_key": "pk"}, auth)[0], 201)
     path = "/collections/c/docs/{0}?pk=p{0}"
@@ -292,7 +310,7 @@ def many_readers():
 
 def crash(durability):
     """Kills the server in the middle of writing. Everything confirmed must be there afterwards, with a matching index."""
-    data = tempfile.mkdtemp(prefix="bbank-crash-")
+    data = new_folder("bbank-crash-")
     known, unsure, lock = {}, {}, threading.Lock()
     for round_no in range(3):
         s = Server(data, "--durability", durability)
@@ -360,7 +378,7 @@ def tool(port, *args, key=None):
 
 def backup():
     """Saves a database while clients write to it and loads the file into another one."""
-    folder = tempfile.mkdtemp(prefix="bbank-backup-")
+    folder = new_folder("bbank-backup-")
     file = f"{folder}/db.backup"
     s = Server(f"{folder}/a", "--partitions", "8", "--durability", "async")
     p = s.port
@@ -451,4 +469,5 @@ if __name__ == "__main__":
         t.start()
     for t in threads:
         t.join()
+    tidy(failed)
     sys.exit(1 if failed else 0)
