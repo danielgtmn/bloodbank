@@ -28,6 +28,9 @@ drives it: collect events, decide, store, send, apply.
 - Store first, then send. The one exception is new entries of a leader, which followers may store at the same time.[^architecture]
 - All partitions of a server share one log file and its syncs (`src/ledger.blood`). Whoever waits for a sync is woken directly;
   queueing for a lock to learn the result would mean sitting through the syncs of others.
+- Commands from other servers go straight to the group, which answers them itself. No thread waits for them.
+- The group must not wait for its partition while that moves data into tables (`Lane.is_storing`). Otherwise it stops
+  sending heartbeats, and the others elect somebody else.
 - A server that cannot store stops instead of confirming something it might forget.
 - Show a new term before sending anything in it, above all a vote. Strong reads rely on that, see `src/confirm.blood`.
   `Engine.send_raft` keeps back everything else.

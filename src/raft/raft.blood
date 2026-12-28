@@ -409,6 +409,8 @@ priv fn Raft.cut(mut r: Raft, index: u64, term: u64) {
 
 /// The members as of entry `index`.
 pub fn Raft.config_before(r: Raft, index: u64) -> Config {
+    // Members rarely change, so the log hardly ever has to be searched.
+    if index >= r.config_at { return r.config }
     let c = r.base_config
     for i in 0..std.num.min(index - r.base, r.log.len()) { if r.log[i].config is .Some(next) { c = next } }
     c

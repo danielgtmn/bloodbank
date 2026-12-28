@@ -2,12 +2,14 @@
 /// because the bytes come from the network.
 namespace bloodbank
 
+/// Borrows what it reads.
+@derive(Copy)
 pub struct Reader {
-    priv data: Vec<u8>
+    priv data: [u8]
     priv at: u64 = 0
 }
 
-pub fn Reader.new(data: [u8]) -> Reader { Reader { data: data.to_vec() } }
+pub fn Reader.new(data: [u8]) -> Reader { Reader { data } }
 
 priv fn Reader.take(mut r: Reader, n: u64) -> u64 fails { std.Malformed } {
     if n > r.data.len() - r.at { fail std.Malformed { at: r.at } }
@@ -25,21 +27,25 @@ pub fn Reader.bool(mut r: Reader) -> bool fails { std.Malformed } { r.u8()? != 0
 
 pub fn Reader.u32(mut r: Reader) -> u32 fails { std.Malformed } {
     let at = r.take(4)?
-    u32_of(r.data.view_of()[at..at + 4])
+    u32_of(r.data[at..at + 4])
 }
 
 pub fn Reader.u64(mut r: Reader) -> u64 fails { std.Malformed } {
     let at = r.take(8)?
-    u64_of(r.data.view_of()[at..at + 8])
+    u64_of(r.data[at..at + 8])
 }
 
 pub fn Reader.bytes(mut r: Reader) -> Vec<u8> fails { std.Malformed } {
     let n = r.u32()?.to_u64()
     let at = r.take(n)?
-    r.data.view_of()[at..at + n].to_vec()
+    r.data[at..at + n].to_vec()
 }
 
-pub fn Reader.text(mut r: Reader) -> str fails { std.Malformed } { std.bytes.to_str(r.bytes()?)? }
+pub fn Reader.text(mut r: Reader) -> str fails { std.Malformed } {
+    let n = r.u32()?.to_u64()
+    let at = r.take(n)?
+    std.bytes.to_str(r.data[at..at + n])?
+}
 
 /// A count. More than `max` would not be valid content and would only waste memory.
 pub fn Reader.count(mut r: Reader, max: u64) -> u64 fails { std.Malformed } {

@@ -66,9 +66,10 @@ pub fn Waiters.open(w: Waiters) -> Option<Ticket> {
 
 pub fn Waiters.answer(w: Waiters, t: Ticket, move reply: Reply) {
     if t.slot >= WAITER_SLOTS { return }
+    let given: Option<Reply> = .Some(reply)
     let taken = w.slots[t.slot].seat.with { mut s =>
         if s.stamp != t.stamp || s.reply is .Some(_) { false } else {
-            s.reply = .Some(reply.clone())
+            s.reply = std.mem.take(mut given)
             true
         }
     }

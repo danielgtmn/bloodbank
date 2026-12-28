@@ -27,7 +27,7 @@ test "a vote only leaves the server after it shows the new term" {
         // What `send_raft` keeps back shows that the order in `store_and_send` was wrong.
         e.lanes[1].set_term(4)
         let vote = raft.Message { from: 0, to: 1, term: 5, body: .VoteReply { granted: true } }
-        e.send_raft(1, vote)
+        e.send_raft(1, vote.clone())
         assert sent(e, 1)?.is_empty()
 
         // For somebody else.

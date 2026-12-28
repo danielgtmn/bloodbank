@@ -117,6 +117,7 @@ priv fn serve(args: Cli, e: Engine, cluster: Cluster, key: str) needs { std.sys.
     let problem: str = scope {
         let cleaning = fork { maintain_loop(e, stop) }
         let supplying = fork { e.tend_log(stop) }
+        let storing = fork { e.tend_memory(stop) }
         // Without a cluster this call returns immediately.
         let joined = fork { if clustered { e.run_cluster(listener) } }
         let running = Vec.new_linear<std.tasks.Task<str, std.tasks.NoError>>()
@@ -140,6 +141,7 @@ priv fn serve(args: Cli, e: Engine, cluster: Cluster, key: str) needs { std.sys.
         }
         cleaning.join_ok()
         supplying.join_ok()
+        storing.join_ok()
         // Only now: the last requests still needed the cluster.
         std.tasks.Task.cancel(move joined)
         ended

@@ -264,7 +264,7 @@ priv fn Link.wait_writable(l: Link) -> bool needs { std.sys.Poll } fails { std.s
 }
 
 /// Accepts connections from other servers and hands every frame to `handle`.
-pub fn Peers.run_listener(p: Peers, listener: std.os.Fd, handle: (u64, Frame) -> ()) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+pub fn Peers.run_listener(p: Peers, listener: std.os.Fd, handle: (u64, move Frame) -> ()) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
     // A `fork` cannot take over the socket directly, hence a queue and fixed readers. Every other server
     // needs one, and two for a short time after a broken connection.
     let arrivals = std.sync.Channel.new<std.os.Fd>(16)
@@ -304,7 +304,7 @@ priv fn drop_unsent(move e: std.sync.SendError<std.os.Fd>) needs { std.sys.Net }
     match move e { .Full { item } => std.sys.Net.close_quiet(move item), .Closed { item } => std.sys.Net.close_quiet(move item) }
 }
 
-priv fn Peers.read_connections(p: Peers, arrivals: std.sync.Channel<std.os.Fd>, handle: (u64, Frame) -> ()) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn Peers.read_connections(p: Peers, arrivals: std.sync.Channel<std.os.Fd>, handle: (u64, move Frame) -> ()) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     while !std.tasks.scope_cancelled() {
         if move arrivals.recv_timeout(POLL_MS * 1_000_000) is .Ok(fd) {
             // If it breaks, the other side dials again.
@@ -314,7 +314,7 @@ priv fn Peers.read_connections(p: Peers, arrivals: std.sync.Channel<std.os.Fd>, 
     }
 }
 
-priv fn Peers.read_frames(p: Peers, fd: std.os.Fd, handle: (u64, Frame) -> ()) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+priv fn Peers.read_frames(p: Peers, fd: std.os.Fd, handle: (u64, move Frame) -> ()) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
     let rx = std.bytes.Bytes.new()
     // Opening one for every wait would cost several system calls per message.
     let poller = std.sys.Poll.open()?

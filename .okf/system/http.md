@@ -22,7 +22,8 @@ single server on Linux has up to four reactors that share the port.[^architectur
 # Rules
 
 - A reactor never waits, because it serves many connections. Whatever it does itself may only try locks that are held
-  during a disk access, and must run under `std.sys.Fs.Empty`, which refuses every access to files.
+  during a disk access, must run under `std.sys.Fs.Empty`, which refuses every access to files, and only read what
+  `Part.is_in_memory` vouches for, because mapped tables need no such access.
 - If the reactor cannot answer, it hands the request over unchanged. Both ways check host and key first and give the same
   answers.
 - The port is opened once without sharing before the reactors share it. Otherwise a second server would go unnoticed.
