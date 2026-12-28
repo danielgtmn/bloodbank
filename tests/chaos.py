@@ -5,6 +5,7 @@
 Every key has exactly one writer with increasing numbers. For every strong read this determines the lowest
 and highest value it may see, no matter which server answers.
 """
+import atexit
 import base64
 import http.client
 import http.server
@@ -81,6 +82,8 @@ class Cluster:
         self.partitions = partitions
         self.running = [None] * (size + later)
         self.log = open(os.path.join(self.folder, "log"), "a")
+        # A failed test must not leave its servers behind.
+        atexit.register(lambda: [p.kill() for p in self.running if p and p.poll() is None])
         for i in range(size):
             self.start(i)
 
