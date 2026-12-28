@@ -496,9 +496,9 @@ pub fn Part.read(mut p: Part, q: Query, c: Collection, plan: Plan, from: [u8], r
         let found = p.db.get_into(doc_at, mut raw) catch { e => fail storage_fault(e) }
         if !found { fail storage_fault(.Corrupt) }
         page.docs_read += 1
-        if examine(own, q, c, plan, key, doc_at.view_of()[5..], raw.view_of(), now, mut groups)? is .Some(hit) {
+        if move examine(own, q, c, plan, key, doc_at.view_of()[5..], raw.view_of(), now, mut groups)? is .Some(hit) {
             bytes += hit.text.len()
-            page.hits.push(hit.clone())
+            page.hits.push(move hit)
         }
         if std.num.max(page.hits.len(), groups.bytes()) >= room || bytes >= PAGE_BYTES {
             page.next = .Some(after_key(key))

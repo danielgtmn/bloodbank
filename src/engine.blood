@@ -1033,9 +1033,9 @@ pub fn Engine.query(e: Engine, c: Collection, q: Query, f: Freshness = .Strong) 
     let bytes: u64 = 0
     loop {
         let (page, more) = e.read_next(c, q, plan, mut cur, q.limit - out.documents.len(), f, mut early, mut out)?
-        for hit in page.hits {
+        for hit in move page.hits {
             bytes += hit.text.len()
-            out.documents.push(hit.text.clone())
+            out.documents.push(hit.text)
         }
         if !more { break }
         if out.documents.len() >= q.limit || bytes >= PAGE_BYTES {
