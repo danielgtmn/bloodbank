@@ -368,7 +368,7 @@ priv struct Known { docs: Map<str, u64> = Map.new(), unsure: Option<(str, u64)> 
 /// Compares the database with what is known and then writes until the power fails. With `fault`, the disk
 /// refuses to write at some point before that.
 priv fn until_power_loss(mut d: Dice, mut known: Known, fault: bool) needs { std.sim.Disk, std.sys.Random, std.sys.Clock, std.test.Asserts }
-    fails { Fault, OpenFault, std.sys.IoError, std.NotFound }
+    fails { Fault, OpenFault, std.sys.IoError }
 {
     provide { std.sys.SimFs } {
         let e = Engine.open("/db", EngineOptions { partitions: .Some(3), segment_bytes: 3000 }) catch {

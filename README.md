@@ -357,7 +357,7 @@ That is what most of the work went into:
 - Random queries are compared with a full scan.
 - **67 bugs are planted on purpose** to prove that the tests notice them.
 
-None of this covers power loss, failing disks or months of operation. [Details](docs/architecture.md#tests).
+Power loss is only simulated, and nothing covers failing disks or months of operation. [Details](docs/architecture.md#tests).
 
 ## Development
 
