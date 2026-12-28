@@ -7,6 +7,7 @@ and highest value it may see, no matter which server answers.
 """
 import atexit
 import base64
+import concurrent.futures
 import http.client
 import http.server
 import json
@@ -90,7 +91,7 @@ class Cluster:
     def start(self, i):
         self.running[i] = subprocess.Popen(
             [BINARY, "--data", f"{self.folder}/d{i}", "--port", str(self.ports[i]), "--peers", self.peers, "--id", str(i), "--peer-port", str(self.network.real[i]), "--partitions", str(self.partitions)],
-            stderr=self.log, env={**os.environ, "BLOODBANK_KEY": "secret"})
+            stdout=subprocess.DEVNULL, stderr=self.log, env={**os.environ, "BLOODBANK_KEY": "secret"})
 
     def status(self, i):
         return self.call(i, "GET", "/status")[1]
@@ -148,7 +149,7 @@ def everything(cluster, i, level, coll="c"):
 def failures():
     """Kill, freeze and cut off servers in turn, never two at once."""
     c = Cluster()
-    c.until("Start", lambda: c.call(0, "POST", "/collections", {"name": "c", "partition_key": "pk"})[0] in (201, 409))
+    c.until("start", lambda: c.call(0, "POST", "/collections", {"name": "c", "partition_key": "pk"})[0] in (201, 409), seconds=120)
     stop = time.time() + SECONDS
     lock = threading.Lock()
     acked, tried, problems = {}, {}, []
@@ -263,7 +264,7 @@ def failures():
 def left_behind():
     """A server is missing for so long that the log has been compacted. It needs all the data."""
     c = Cluster(partitions=2)
-    c.until("Start", lambda: c.call(0, "POST", "/collections", {"name": "c", "partition_key": "pk"})[0] in (201, 409))
+    c.until("start", lambda: c.call(0, "POST", "/collections", {"name": "c", "partition_key": "pk"})[0] in (201, 409), seconds=120)
     c.call(0, "PUT", "/collections/c/docs/old?pk=p", {"id": "old", "pk": "p"})
     c.until("all have the beginning", lambda: ("p", "old") in everything(c, 2, "eventual"))
     c.signal(2, signal.SIGKILL)
@@ -292,7 +293,7 @@ def left_behind():
 def sessions_and_minority():
     """Read levels, and no confirmation without a majority."""
     c = Cluster(partitions=3)
-    c.until("Start", lambda: c.call(1, "POST", "/collections", {"name": "c", "partition_key": "pk"})[0] in (201, 409))
+    c.until("start", lambda: c.call(1, "POST", "/collections", {"name": "c", "partition_key": "pk"})[0] in (201, 409), seconds=120)
     token = ""
     for n in range(300):
         i = n % 3
@@ -333,7 +334,7 @@ def sessions_and_minority():
 def many_servers():
     """Five servers with a vote, each partition on three of them, plus a read-only copy of everything."""
     c = Cluster(partitions=5, size=6, read_only=1)
-    c.until("start", lambda: c.call(5, "POST", "/collections", {"name": "c", "partition_key": "pk"})[0] in (201, 409))
+    c.until("start", lambda: c.call(5, "POST", "/collections", {"name": "c", "partition_key": "pk"})[0] in (201, 409), seconds=120)
     for n in range(120):
         status = c.call(n % 6, "PUT", f"/collections/c/docs/{n}?pk=p{n % 40}", {"id": str(n), "pk": f"p{n % 40}", "n": n})[0]
         if status != 201:
@@ -369,7 +370,7 @@ def is_settled(status):
 def growing_and_shrinking():
     """Starts with one server, then servers join and leave and partitions split and move, all under load."""
     c = Cluster(partitions=2, size=1, later=4)
-    c.until("start", lambda: c.call(0, "POST", "/collections", {"name": "c", "partition_key": "pk"})[0] in (201, 409))
+    c.until("start", lambda: c.call(0, "POST", "/collections", {"name": "c", "partition_key": "pk"})[0] in (201, 409), seconds=120)
     c.call(0, "POST", "/collections", {"name": "fixed", "partition_key": "pk"})
     total = 400
     for n in range(total):
@@ -558,7 +559,7 @@ def growing_and_shrinking():
 def backups():
     """Saves and restores while servers are killed, partitions split and clients write."""
     c = Cluster(partitions=5)
-    c.until("start", lambda: c.call(0, "POST", "/collections", {"name": "c", "partition_key": "pk"})[0] in (201, 409))
+    c.until("start", lambda: c.call(0, "POST", "/collections", {"name": "c", "partition_key": "pk"})[0] in (201, 409), seconds=120)
     c.until("second collection", lambda: c.call(0, "POST", "/collections", {"name": "fixed", "partition_key": "pk", "exclude": ["fill"]})[0] in (201, 409))
     fill, total = "x" * 300_000, 120
     for n in range(total):
@@ -684,7 +685,7 @@ def backups():
 
     # Into another cluster that has failures as well.
     other = Cluster(partitions=3)
-    other.until("start", lambda: other.call(0, "GET", "/collections")[0] == 200)
+    other.until("start", lambda: other.call(0, "GET", "/collections")[0] == 200, seconds=120)
     stop = threading.Event()
     k = threading.Thread(target=killer, args=(other, stop), daemon=True)
     k.start()
@@ -716,9 +717,7 @@ if __name__ == "__main__":
     jobs = [("failures", failures), ("straggler", left_behind), ("sessions and majority", sessions_and_minority), ("many servers", many_servers), ("growing and shrinking", growing_and_shrinking), ("backups", backups)]
     if len(sys.argv) > 3:
         jobs = [j for j in jobs if j[0] == sys.argv[3]]
-    threads = [threading.Thread(target=guarded, args=j) for j in jobs]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
+    # Two at a time: together they would start 19 servers at once, and the first start is hard on the disk.
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        list(pool.map(lambda j: guarded(*j), jobs))
     sys.exit(1 if failed else 0)
