@@ -47,10 +47,25 @@ pub enum Scalar {
 
 /// Appends `raw` so that its order is preserved: `00` becomes `00 FF`, the end is `00 01`.
 pub fn push_text_key(mut k: std.bytes.Bytes, raw: [u8]) {
-    for b in raw {
-        k.push_byte(b)
-        if b == 0 { k.push_byte(0xff) }
+    push_text(mut k, raw)
+    push_text_end(mut k)
+}
+
+/// The same without the end, for a text that is put together from several parts.
+pub fn push_text(mut k: std.bytes.Bytes, raw: [u8]) {
+    let at: u64 = 0
+    while at < raw.len() {
+        let zero = std.bytes.find_byte(raw, at, raw.len(), 0)
+        k.push_bytes(raw[at..zero])
+        if zero < raw.len() {
+            k.push_byte(0)
+            k.push_byte(0xff)
+        }
+        at = zero + 1
     }
+}
+
+pub fn push_text_end(mut k: std.bytes.Bytes) {
     k.push_byte(0)
     k.push_byte(1)
 }
@@ -86,11 +101,7 @@ pub fn push_scalar_key(mut k: std.bytes.Bytes, s: Scalar, max_text: u64) {
             k.push_byte(KIND_NUMBER)
             k.push_u64_be(sortable_bits(x))
         }
-        .Text(t) => {
-            k.push_byte(KIND_TEXT)
-            let raw = std.bytes.of_str(t)
-            push_text_key(mut k, raw.view_of()[0..std.num.min(raw.len(), max_text)])
-        }
+        .Text(t) => push_scalar_text(mut k, t, max_text)
     }
 }
 
@@ -109,6 +120,11 @@ pub fn read_scalar_key(k: [u8], at: u64) -> Option<(Scalar, u64)> {
         KIND_TEXT => if read_text_key(k, at + 1) is .Some(t) { .Some((.Text(t.clone()), end)) } else { .None }
         _ => .None
     }
+}
+
+pub fn push_scalar_text(mut k: std.bytes.Bytes, t: [u8], max_text: u64) {
+    k.push_byte(KIND_TEXT)
+    push_text_key(mut k, t[0..std.num.min(t.len(), max_text)])
 }
 
 priv fn skip_scalar_key(k: [u8], at: u64) -> Option<u64> {

@@ -460,3 +460,19 @@ test "the reactor only answers from memory and never waits for a partition" {
         assert e.get_at_once("customers", "x", "1")? is .None && e.get_at_once("customers", "x", "2")? is .None
     }
 }
+
+test "the index keys of a request are those of the stored document" {
+    let c = Collection.new(7, CollectionInfo { name: "c", partition_key: "a.pk", exclude: ["skip", "a.no"] })?
+    let texts = [
+        r#"{"a":{"pk":"p","no":1,"nob":2,"_etag":"x"},"_etag":"9","skip":{"x":1},"skipped":true}"#
+        r#"{"a":{"pk":"p\u0000q"},"id":"i","s":"\u0000\u0001x\u0000","n\u0000m":[null,1,1,[2,{"x":-0}]],"x.y":1,"":2,"z[]":3}"#
+        "{\"a\":{\"pk\":\"p\"},\"id\":\"i\",\"long\":\"${std.text.repeat("ä", 200)}\",\"${std.text.repeat("k", 600)}\":1,\"n\":[1e400,12345678901234567890,0.1,\"\\ud83d\\ude00\\\"\\n\"]}"
+        "{${std.text.join(["\"f$i\":{\"g\":$i,\"g2\":\"$i\"}" for i in 0..40], ",")},\"a\":{\"pk\":\"p\"}}"
+    ]
+    for text in texts {
+        let doc = prepare(parse_json(std.bytes.of_str(text))?, c, if text.contains("\"id\"") { .None } else { .Some("given") })?
+        assert doc.entries == index_entries(doc.text, c, doc.pk, doc.id)
+        assert doc.entries.len() > 1
+        for i in 1..doc.entries.len() { assert std.bytes.cmp(doc.entries[i - 1], doc.entries[i]) is .Less }
+    }
+}

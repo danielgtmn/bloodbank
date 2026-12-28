@@ -27,7 +27,9 @@ pub struct Path {
 
 /// Fields with other names cannot be reached by a path and are not indexed.
 priv fn addressable(name: str) -> bool {
-    !(name.is_empty() || name.contains(".") || name.contains("[") || name.contains("]"))
+    let raw: [u8] = name
+    for b in raw { if b == '.' || b == '[' || b == ']' { return false } }
+    raw.len() > 0
 }
 
 /// Reads `a.b`, `tags[]`, `items[].name`.
@@ -75,13 +77,10 @@ pub fn resolve(v: std.json.Value, steps: [Step], at: u64, mut out: Vec<Scalar>) 
 }
 
 /// Whether `path` or something above it is excluded from the index.
-pub fn is_excluded(path: str, exclude: [str]) -> bool {
+pub fn is_excluded(path: [u8], exclude: [str]) -> bool {
     for ex in exclude {
-        if path == ex { return true }
-        if path.starts_with(ex) {
-            let next = path.byte(ex.len())
-            if next == '.' || next == '[' { return true }
-        }
+        if !std.bytes.starts_with(path, ex) { continue }
+        if path.len() == ex.len() || path[ex.len()] == '.' || path[ex.len()] == '[' { return true }
     }
     false
 }
@@ -116,16 +115,26 @@ pub fn check_id(id: str) fails { Fault } {
 }
 pub fn check_pk(pk: str) fails { Fault } { check_text("The partition key", pk, MAX_PK_BYTES)? }
 
+priv fn repeated_name(name: str) -> Fault { bad_request("The field \"$name\" appears more than once in an object.") }
+
 /// Rejects objects that contain the same field name twice: readers would disagree about which value
 /// counts, and the index would contain both.
 priv fn check_names(v: std.json.Value) fails { Fault } {
     match v {
         .Object { keys, values } => {
+            // Comparing each with each is much cheaper than sorting copies, as long as there are few.
+            if keys.len() <= 16 {
+                for i in 1..keys.len() {
+                    for j in 0..i { if keys.get(i) == keys.get(j) { fail repeated_name(keys.get(i)) } }
+                }
+                for i in 0..values.len() { check_names(values.get(i))? }
+                return
+            }
             let names: Vec<str> = Vec.with_capacity(keys.len())
             for i in 0..keys.len() { names.push(keys.get(i).clone()) }
             names.sort()
             for i in 1..names.len() {
-                if names[i - 1] == names[i] { fail bad_request("The field \"${names[i]}\" appears more than once in an object.") }
+                if names[i - 1] == names[i] { fail repeated_name(names[i]) }
             }
             for i in 0..values.len() { check_names(values.get(i))? }
         }
@@ -189,7 +198,7 @@ pub fn prepare(v: std.json.Value, c: Collection, id: Option<str>) -> Document fa
     if text.len() > MAX_DOC_BYTES {
         fail Fault { status: 413, code: "document_too_large", message: "A document must be at most $MAX_DOC_BYTES bytes." }
     }
-    let entries = index_entries(text, c, pk, doc_id)
+    let entries = entries_of(v, c, pk, doc_id)
     if entries.len() > MAX_INDEX_ENTRIES {
         fail bad_request("The document has more than $MAX_INDEX_ENTRIES indexed values. Exclude large fields from the index.")
     }
@@ -210,41 +219,82 @@ priv fn ttl_of(v: std.json.Value, c: Collection) -> u64 fails { Fault } {
 
 /// The index keys for a stored document, sorted and without duplicates.
 pub fn index_entries(text: str, c: Collection, pk: str, id: str) -> Vec<Vec<u8>> {
-    let found: Vec<Vec<u8>> = []
-    let v = std.json.Value.parse(text) ?? std.json.Value.Null
-    let tail = std.bytes.Bytes.new()
-    push_text_key(mut tail, pk)
-    push_text_key(mut tail, id)
-    collect_entries(v, "", c, tail.view_of(), mut found)
-    found.sort_by { a, b => std.bytes.cmp(a, b) }
-    let out: Vec<Vec<u8>> = Vec.with_capacity(found.len())
-    for k in move found {
-        if out.len() > 0 && out[out.len() - 1] == k { continue }
-        out.push(k)
-    }
-    out
+    entries_of(std.json.Value.parse(text) ?? std.json.Value.Null, c, pk, id)
 }
 
-priv fn collect_entries(v: std.json.Value, path: str, c: Collection, tail: [u8], mut out: Vec<Vec<u8>>) {
-    if path.len() > MAX_INDEX_PATH_BYTES || is_excluded(path, c.exclude) { return }
+/// The same for a document as it was sent. Differs from what is stored only in the fields `id` and `_etag`.
+priv fn entries_of(v: std.json.Value, c: Collection, pk: str, id: str) -> Vec<Vec<u8>> {
+    let tail = std.bytes.Bytes.with_capacity(pk.len() + id.len() + 4)
+    push_text_key(mut tail, pk)
+    push_text_key(mut tail, id)
+    let w = Walk { path: std.bytes.Bytes.with_capacity(64), key: collection_prefix(TAG_INDEX, c.id), found: Vec.with_capacity(16) }
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() { if keys.get(i) != "_etag" { w.field(keys.get(i), values.get(i), c, tail.view_of()) } }
+        if v.get_view("id") is .None { w.field("id", std.json.Value.Str { value: id.clone() }, c, tail.view_of()) }
+    }
+    let Walk { found, .. } = move w
+    found.sort_by { a, b => std.bytes.cmp(a, b) }
+    found.dedup()
+    found
+}
+
+/// Where [[Walk.collect]] is in a document, and what it has found so far.
+priv struct Walk {
+    path: std.bytes.Bytes
+    /// The beginning of an index key for `path`. Only the end of the path is still missing.
+    key: std.bytes.Bytes
+    found: Vec<Vec<u8>>
+}
+
+priv fn Walk.field(mut w: Walk, name: str, v: std.json.Value, c: Collection, tail: [u8]) {
+    if !addressable(name) { return }
+    let path_end = w.path.len()
+    let key_end = w.key.len()
+    if path_end > 0 {
+        w.path.push_byte('.')
+        w.key.push_byte('.')
+    }
+    w.path.push_str(name)
+    push_text(mut w.key, name)
+    w.collect(v, c, tail)
+    w.path.truncate(path_end)
+    w.key.truncate(key_end)
+}
+
+priv fn Walk.collect(mut w: Walk, v: std.json.Value, c: Collection, tail: [u8]) {
+    if w.path.len() > MAX_INDEX_PATH_BYTES || is_excluded(w.path.view_of(), c.exclude) { return }
     match v {
-        .Object { keys, values } => for i in 0..keys.len() {
-            let name = keys.get(i)
-            if !addressable(name) { continue }
-            let inner = if path.is_empty() { name.clone() } else { "$path.$name" }
-            collect_entries(values.get(i), inner, c, tail, mut out)
-        }
+        .Object { keys, values } => for i in 0..keys.len() { w.field(keys.get(i), values.get(i), c, tail) }
         .List { items } => {
-            let inner = "$path[]"
-            for i in 0..items.len() { collect_entries(items.get(i), inner, c, tail, mut out) }
+            let path_end = w.path.len()
+            let key_end = w.key.len()
+            w.path.push_str("[]")
+            w.key.push_str("[]")
+            for i in 0..items.len() { w.collect(items.get(i), c, tail) }
+            w.path.truncate(path_end)
+            w.key.truncate(key_end)
+        }
+        .Str { value } => {
+            let k = w.start_key(std.num.min(value.len(), INDEX_TEXT_BYTES) + tail.len())
+            push_scalar_text(mut k, value, INDEX_TEXT_BYTES)
+            k.push_bytes(tail)
+            w.found.push(k.into_vec())
         }
         _ => if scalar_of(v) is .Some(s) {
-            let k = index_path_prefix(c.id, path)
+            let k = w.start_key(tail.len())
             push_scalar_key(mut k, s, INDEX_TEXT_BYTES)
             k.push_bytes(tail)
-            out.push(k.into_vec())
+            w.found.push(k.into_vec())
         }
     }
+}
+
+/// A key up to the value, with room for `more` bytes.
+priv fn Walk.start_key(w: Walk, more: u64) -> std.bytes.Bytes {
+    let k = std.bytes.Bytes.with_capacity(w.key.len() + more + 12)
+    k.push_bytes(w.key.view_of())
+    push_text_end(mut k)
+    k
 }
 
 /// The stored document with its current `_etag`, the way readers get it.
