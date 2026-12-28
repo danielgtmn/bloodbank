@@ -476,3 +476,31 @@ test "the index keys of a request are those of the stored document" {
         for i in 1..doc.entries.len() { assert std.bytes.cmp(doc.entries[i - 1], doc.entries[i]) is .Less }
     }
 }
+
+priv fn fill_text(i: u64, round: u64) -> str {
+    "{\"id\":\"$i\",\"pk\":\"p\",\"round\":$round,\"fill\":\"${if i % 2 == 0 { std.text.repeat("x", 900_000) } else { "small" }}\"}"
+}
+
+test "documents stay readable and changeable while kv moves them into tables" {
+    provide { std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
+        // Three times what `kv` keeps in memory, small documents next to ones with a file of their own.
+        {
+            let e = Engine.open("/db", EngineOptions { partitions: .Some(1) })?
+            defer Engine.close(move e)
+            e.create_collection(info("c", "pk"))?
+            for round in 0..3 {
+                for i in 0..40 { assert change(e, "c", .Upsert, fill_text(i, round))?.created == (round == 0) }
+                assert all_ids(e, "c", "\"filter\":[{\"path\":\"round\",\"op\":\"=\",\"value\":$round}],", 7)?.len() == 40
+                for i in 0..40 { assert e.get("c", "p", "$i")?.0.text == fill_text(i, round) }
+            }
+            e.lanes[0].part.with { mut p => { assert p.mapped_to > 0 && p.mapped_to == p.db.stats().flushed_seq } }
+            let stop = std.sync.WaitFlag.new()
+            defer std.sync.WaitFlag.close(move stop)
+            e.maintain(stop, 1)?
+            for i in 0..40 { assert e.get("c", "p", "$i")?.0.text == fill_text(i, 2) }
+        }
+        let e = Engine.open("/db")?
+        defer Engine.close(move e)
+        for i in 0..40 { assert e.get("c", "p", "$i")?.0.text == fill_text(i, 2) }
+    }
+}

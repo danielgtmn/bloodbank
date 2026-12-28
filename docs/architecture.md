@@ -34,14 +34,17 @@ How Bloodbank works, why it is built this way, and what it does not do. For usag
 ## Threads
 
 Reactors accept HTTP requests and worker pools answer them. All of them share one `Engine`. In a cluster every
-Raft group has a thread of its own, plus threads for connections and for requests from other servers.
+Raft group has a thread of its own, plus threads for connections and for requests from other servers. A write from
+another server goes straight to the thread of its group, which also sends the answer. Only reads and data transfers
+occupy one of the 32 threads for requests.
 
 **Reads from memory skip the workers.** On a single server, the reactor answers a read of one document itself, because
 handing it over and back costs several times as much as the read. A reactor serves many connections, so it must never
 wait. It only tries the lock of the partition, and it reads through a file system that refuses everything
 (`std.sys.Fs.Empty`). If the partition is in use or the document is not in memory, a worker takes over as usual. In
 memory means in the write buffer of `kv`, 16 MiB per partition including the index, so this helps with recently
-written data. A partition where such reads keep failing only tries one in 64 until one succeeds.
+written data. A table mapped into memory does not count: a page of it that is not there stops the thread, and nothing
+says so beforehand. That is why a partition remembers what it has written since the last table. A partition where such reads keep failing only tries one in 64 until one succeeds.
 
 **On Linux, a single server has up to four reactors**, half as many as CPUs. Each has a socket of its own on the same port
 (`SO_REUSEPORT`) and its share of the workers. Such sockets would not notice a second server on that port, so the
@@ -70,6 +73,9 @@ collections and, in a cluster, the cluster map.
 - **The counter is the ETag.** It only grows, even across deleting and recreating a document, and it orders the change
   feed. Every partition counts for itself.
 - Collection ids are never reused, so leftovers of a dropped collection cannot reappear.
+- Tables on disk are mapped into memory. `kv` only does that when it opens a folder and reads tables written later with
+  several system calls per lookup, so a partition asks for it after every flush. A disk that fails to deliver a mapped
+  page ends the process, instead of returning an error to one request.
 
 ## Index and queries
 
@@ -244,7 +250,7 @@ documents have been overwritten. The partition pauses during that last step; up 
   before it began. The last one is restored into another cluster, also with failures, and compared.
 - **`tests/e2e.py`**: the HTTP interface, backups including damaged files, and `kill -9` in the middle of writing.
 - **`tests/image.sh`**: the container image: start, restart, clean stop, backup and restore.
-- **`tests/mutants.py`**: plants 79 bugs and demands that the tests find every one.
+- **`tests/mutants.py`**: plants 81 bugs and demands that the tests find every one.
 
 GitHub runs all of this except the planted bugs for every pull request on Linux x86-64 and arm64, and without the chaos
 tests on macOS.
