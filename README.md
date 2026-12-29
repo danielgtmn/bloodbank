@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/logo.svg" width="160" alt="The Bloodbank logo: a drop of blood made of three layers"></p>
+
 # Bloodbank
 
 A distributed document database written in [Blood](https://github.com/anomalyco/blood), modelled after Azure Cosmos DB.
