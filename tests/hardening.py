@@ -490,37 +490,67 @@ def transfer_to_full_disk():
 
 
 def split_on_full_disk():
-    """Splitting needs room for half a partition."""
+    """Splitting needs room for half a partition. Without it, servers wait at the split and go on once there is room."""
     out = []
-    for size in (1, 3):
+    for name, size, short in (("alone", 1, [0]), ("one of three", 3, [2]), ("all three", 3, [0, 1, 2])):
         volumes = [f"/v{i}" for i in range(size)]
         s = Servers(volumes, cluster=True, args=["--partitions", "1"])
         load = prepare(s)
         load.run(lambda: len(load.inserted) >= 200)
         fill_documents(s, 0, 120)
         expected = s.everything(0, "big", limit=100)
-        for v in volumes:
-            fill(v, 30 * MB)
-        if s.call(0, "POST", "/cluster/partitions/0/split")[0] != 202:
-            fail("splitting refused")
+        for i in range(size):
+            s.until("everybody has everything", lambda: s.everything(i, "big", "eventual", limit=100) == expected, 60)
+        for i in short:
+            fill(volumes[i], 30 * MB)
+        s.until("split accepted", lambda: s.call(0, "POST", "/cluster/partitions/0/split")[0] == 202)
+        s.until("a word about it", lambda: all("cannot be split yet" in s.log(i) for i in short), 60)
+
+        def is_split(i):
+            placed = s.call(i, "GET", "/status")[1]["partitions"]
+            return len(placed) == 2 and not any(p["splitting"] for p in placed)
+        enough = [i for i in range(size) if i not in short]
         start = time.time()
-        while time.time() < start + 10 and any(s.alive(i) for i in range(size)):
-            time.sleep(0.1)
-        out.append(f"{size}: {sum(s.alive(i) for i in range(size))} still running after {time.time() - start:.0f} s")
+        if len(enough) >= 2:
+            s.until("split without the one", lambda: is_split(enough[0]), 60)
+            waited = f"the others split within {time.time() - start:.0f} s, "
+            before = len(load.inserted)
+            load.run(lambda: len(load.inserted) >= before + 500, targets=enough)
+            load.verify(enough[0])
+        else:
+            # Nobody can say what becomes of a change, so nobody accepts one. What was there can still be read.
+            status, data, _ = s.call(0, "PUT", "/collections/c/docs/none?pk=u0", {"id": "none", "pk": "u0", "n": -1}, timeout=20)
+            if status != 503 or "Nothing has happened" not in data["error"]["message"]:
+                fail(f"{name}: a change returns {status} {data}")
+            if s.everything(0, "big", "eventual", limit=100) != expected:
+                fail(f"{name}: eventual reads are wrong")
+            time.sleep(8)
+            waited = ""
+        for i in range(size):
+            if not s.alive(i):
+                fail(f"{name}: server {i} has stopped: {s.log(i)[-400:]}")
+        busiest = max(s.cpu(i, 2) for i in range(size))
         for v in volumes:
             make_room(v)
-        s.start_all()
-        s.until("split", lambda: (lambda d: len(d["partitions"]) == 2 and not any(p["splitting"] for p in d["partitions"]))(s.call(0, "GET", "/status")[1]), 90)
-        if s.everything(0, "big", limit=100) != expected:
-            fail("documents differ after the split")
-        load.verify(0)
+        start = time.time()
+        s.until("split everywhere", lambda: all(is_split(i) for i in range(size)), 120)
+        for i in range(size):
+            s.until(f"server {i} complete", lambda: s.everything(i, "big", "eventual", limit=100) == expected, 120)
+        took = time.time() - start
         before = len(load.inserted)
         load.run(lambda: len(load.inserted) >= before + 100)
         load.verify(size - 1)
+        s.stop_all(signal.SIGKILL)
+        s.start_all()
+        for i in range(size):
+            s.ready(i, 60)
+            load.verify(i)
         s.stop_all()
         for v in volumes:
+            make_room(v)
             subprocess.run(["rm", "-rf", f"{v}/data"], check=True)
-    return ", ".join(out)
+        out.append(f"{name}: all keep running, {waited}complete {took:.0f} s after making room, at most {busiest:.0%} of a core")
+    return "; ".join(out)
 
 
 def tool(s, i, *args):

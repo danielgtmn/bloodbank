@@ -86,6 +86,7 @@ MUTANTS = [
     ("query: long texts count as exact", "query.blood", "|| !exact(f.value) || f.op is", "|| f.op is", []),
     ("query: filters on other fields go unnoticed", "query.blood", "f.path.text != path.text || !exact", "!exact", []),
     ("split: copy of replaced data is used", "group.blood", "    if applied == b.applied { return .Some(state) }", "    if true { return .Some(state) }", SPLIT),
+    ("split: a copy without room leaves its remains", "group.blood", "        // Others need the room.\n        std.sys.Fs.remove_tree(path) ?? ()\n", "", SPLIT),
     ("split: leftovers stay visible", "partition.blood", "match read_text_key(doc_tail, 0) { .Some(pk) => own.contains(pk_hash(pk)), .None => false }", "true", SPLIT),
     ("split: outdated map goes unnoticed", "partition.blood", "    if !p.range.covers(expected) { fail moved() }\n    let own", "    let own", SPLIT),
     ("split: leftovers count while expiring", "partition.blood", "if is_own(own, key[13..]) { keys.push(key.to_vec()) }", "keys.push(key.to_vec())", SPLIT),

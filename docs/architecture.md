@@ -201,6 +201,13 @@ wait was about 0.6 seconds with little data and 1.1 to 1.4 seconds with 25,000 d
 are not affected. So split early, while partitions are small. Preparing the copy in advance would shorten this, but is not
 built.
 
+**Without room for the copy, a server waits at the split.** What follows in the log builds on it, so there is no going on
+without the copy, and all servers must split at the same place. But the group can stop there: it stores, votes and shows
+signs of life, and only applies nothing. The remains of the copy are deleted, and it is tried again after 5 to 60 seconds.
+Meanwhile a leader accepts neither changes nor strong reads and offers the lead to one server after the other, so one with
+room takes over. If all of them lack the room, only eventual reads work in this partition; the others are not affected.
+Since nothing can leave the log during that time, a server stops once more than twice the allowed size has piled up.
+
 A thread of its own makes the copy (`Engine.run_builder`), so the group keeps showing signs of life. All servers copy at the
 same time. Whoever leads the old partition campaigns for the new one at once, because nobody else would for a while.
 
@@ -325,7 +332,7 @@ limit, it decides about sizes:
   before it began. The last one is restored into another cluster, also with failures, and compared.
 - **`tests/e2e.py`**: the HTTP interface, backups including damaged files, and `kill -9` in the middle of writing.
 - **`tests/image.sh`**: the container image: start, restart, clean stop, backup and restore.
-- **`tests/mutants.py`**: plants 94 bugs and demands that the tests find every one. A bug that keeps a
+- **`tests/mutants.py`**: plants 102 bugs and demands that the tests find every one. A bug that keeps a
   test from ending counts as found.
 - **`src/fault_tests.blood`**: lets every single write to a simulated disk fail once and damages tables at many places. Every
   answer must have been true, and no server may reject what the others accept.
@@ -350,7 +357,7 @@ numbers are from GitHub runners with arm64 and x86-64, one server per container 
 | `cluster-one-full` | The server with the full disk stops, the other two carry on. With room again, it catches up |
 | `cluster-all-full` | No majority, no confirmation; the last server still answers eventual reads. Ready 1 s after making room and starting again |
 | `transfer` | A server without room for a copy keeps running, and gets the copy within 15 s once there is room. Before failed transfers were paused, it was sent 953 MB per second in vain, now 5 to 8 |
-| `split` | Without room for half a partition, servers stop. The split finishes once there is room |
+| `split` | Without room for half a partition, servers wait at the split and keep running. If only one lacks it, the others split at once. Complete 1 to 17 s after making room, without a restart |
 | `backup` | A backup to a full disk leaves no file. A restore without room says so, and works once there is room |
 | `file-size` | Writing fails although there is room (a limit on the size of files) |
 | `damaged` | Tables are cut off while a server runs. It says why it ends, and why it does not start again |
@@ -499,8 +506,8 @@ them, because syncs in the Docker VM sometimes stall:
 - After an error while writing its log, a single server accepts no changes until a restart. If it was the data of a
   partition, that applies to the partition. Reads go on.
 - A full disk also prevents deleting. Room has to be made outside the database.
-- A split needs room for half the partition on every server that holds it. Blood cannot tell how much is free, so the
-  server cannot refuse in time. If all servers lack the room, all of them stop until there is some.
+- A split needs room for half the partition on every server that holds it. While the copy is tried, the disk is completely full
+  for a moment. If another partition or the log needs room right then, the server stops after all.
 - If the disk does not deliver a part of a table, the process ends with `SIGBUS` and says why. The same request will do that
   again after a restart.
 - Up to 64 MiB of overwritten large documents per partition stay on disk until they are cleaned up.

@@ -382,7 +382,7 @@ That is what most of the work went into:
   It also grows a cluster from one server to five, splits and moves partitions and removes the first server, all under
   load.
 - Random queries are compared with a full scan.
-- **94 bugs are planted on purpose** to prove that the tests notice them.
+- **102 bugs are planted on purpose** to prove that the tests notice them.
 - **Full disks, damaged tables and little memory** are tested in containers. Nothing confirmed was lost, and a cluster
   carries on when the disk of one server is full.
 
