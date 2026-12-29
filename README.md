@@ -23,11 +23,6 @@ A distributed document database written in [Blood](https://github.com/anomalyco/
 
 ## Quick start
 
-> [!NOTE]
-> The image and the downloads exist only once the first version has been released. Until then, run
-> `docker build -t ghcr.io/danielgtmn/bloodbank .` in a clone of this repository first, or
-> [build from source](#building-from-source).
-
 ```sh
 docker run -d --name bloodbank -p 127.0.0.1:7070:7070 -v bloodbank:/data \
   -e BLOODBANK_KEY=choose-a-key ghcr.io/danielgtmn/bloodbank
