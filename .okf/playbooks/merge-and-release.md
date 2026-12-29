@@ -17,6 +17,9 @@ sources:
   - id: rules
     resource: https://github.com/danielgtmn/bloodbank/rules
     title: Rules of the repository
+  - id: stacks
+    resource: https://docs.github.com/en/pull-requests/reference/stacked-pull-requests
+    title: Stacked pull requests
 ---
 
 # Merge
@@ -27,8 +30,10 @@ CI workflow must pass.[^ci] Checks from outside apps are not required, because a
 - Squash is the only way to merge. The title and description of the pull request become the commit, so keep them current.
 - `gh pr merge --squash --auto` merges as soon as the required checks are green.
 - The branch does not have to be up to date with `main`. If `main` changed in the same place, update the branch first.
-- The branch is deleted after the merge. GitHub then points pull requests stacked on it to its base. Remove the commits that
-  were already squashed: `git rebase --onto origin/main <old base commit> <branch>`, then `git push --force-with-lease`.
+- The branch is deleted after the merge. In a stack, GitHub then rebases the next pull request onto `main`, and its checks run
+  again. Every layer of a stack has to meet the rules for `main`.[^stacks]
+- A pull request that is based on another branch without being in a stack only gets a new base. Remove the commits that were
+  already squashed: `git rebase --onto origin/main <old base commit> <branch>`, then `git push --force-with-lease`.
 - The names of the jobs in `ci.yml` are part of the rule. To rename, add or remove one, change the rule `main` at the same
   time, or pull requests wait forever for a check that never comes.
 - Actions must be pinned by full commit. GitHub refuses to run others. Dependabot suggests updates once a month.
@@ -50,3 +55,4 @@ the rules without being asked.
 [^ci]: CI workflow
 [^release]: Release workflow
 [^rules]: Rules of the repository
+[^stacks]: Stacked pull requests
