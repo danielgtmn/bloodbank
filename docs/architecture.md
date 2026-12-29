@@ -353,7 +353,7 @@ numbers are from GitHub runners with arm64 and x86-64, one server per container 
 
 | Job | What happens |
 |---|---|
-| `full-disk` | A single server fills its disk six times. Nothing confirmed was lost and nothing refused was stored, 31,000 to 41,000 inserts per run. Reads go on, and without requests it uses at most 1 % of a core |
+| `full-disk` | A single server fills its disk six times. Nothing confirmed was lost and nothing refused was stored, 20,000 to 41,000 inserts per run. Reads go on, and without requests it uses at most 1 % of a core |
 | `cluster-one-full` | The server with the full disk stops, the other two carry on. With room again, it catches up |
 | `cluster-all-full` | No majority, no confirmation; the last server still answers eventual reads. Ready 1 s after making room and starting again |
 | `transfer` | A server without room for a copy keeps running, and gets the copy within 15 s once there is room. Before failed transfers were paused, it was sent 953 MB per second in vain, now 5 to 8 |
@@ -362,7 +362,7 @@ numbers are from GitHub runners with arm64 and x86-64, one server per container 
 | `file-size` | Writing fails although there is room (a limit on the size of files) |
 | `damaged` | Tables are cut off while a server runs. It says why it ends, and why it does not start again |
 | `open-files` | At most 256 open files until a server asks for more. 500 MB were 30 files on one server and 149 in a cluster |
-| `burst` | 512 MB of memory and 64 scans, 64 sorted queries or 32 batches of 7 MB at once. About 50 of the sorted queries and 20 of the batches got a 503; at most 321 MB were used |
+| `burst` | 512 MB of memory and 64 scans, 64 sorted queries or 32 batches of 7 MB at once. About 50 of the sorted queries and 20 of the batches got a 503; at most 380 MB were used |
 | `large`, `large-cluster` | More documents than memory, see below |
 | `soak` | Everything at once with restarts, compared with what the clients know |
 
@@ -374,7 +374,7 @@ Servers with 512 MB of memory and no swap, documents of 0.3, 2 and 30 KB:
 | Reading everything in pages | 10 to 15 s, 158 MB | 6 to 8 s, 217 MB |
 | Reading the change feed | 11 to 15 s, 160 MB | 6 to 7 s, 220 MB |
 | Ready after a restart or `kill -9` | 0.4 to 1.1 s | 0.4 to 1.2 s |
-| Splitting a partition of 250 MB | | 6 to 7 s |
+| Splitting a partition of 250 MB | | 5 to 9 s |
 | Backup, server | 28 s, 71 MB | 12 to 15 s, 219 MB |
 
 **Soak test.** 50 minutes of reads, writes, queries, deletes, expiry and dropped collections, with a restart every 90
@@ -383,10 +383,10 @@ feed and the copies on all servers were right. Averages of the cluster server th
 
 | | Memory in MB |
 |---|---|
-| arm64, `--memory 512` | 156 178 190 204 208 210 213 218 217 220 |
-| x86-64, `--memory 512` | 168 187 189 195 196 199 206 206 206 204 |
-| arm64, 16 GB | 202 238 268 280 301 326 363 370 372 372 |
-| x86-64, 16 GB | 222 270 298 320 338 344 350 364 375 401 |
+| arm64, `--memory 512` | 157 178 182 186 202 206 206 211 214 214 |
+| x86-64, `--memory 512` | 162 184 191 206 206 207 209 209 209 213 |
+| arm64, 16 GB | 184 231 257 279 301 316 352 354 354 360 |
+| x86-64, 16 GB | 176 224 287 310 326 374 387 389 408 408 |
 
 With 16 GB, memory still rises after 50 minutes. The same load stays level with `--memory 512`, so this is buffers and
 pools that may grow larger, and not a leak. Disk use, the log (100 to 200 MB), open files (150) and latency did not grow.

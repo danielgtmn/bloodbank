@@ -44,7 +44,7 @@ MUTANTS = [
     ("raft: contradiction stays", RAFT, "r.log.truncate(at - r.base - 1)", "continue", SIM),
     ("raft: previous entry unchecked", RAFT, "|| (prev_index > r.base && r.term_at(prev_index) != prev_term)", "", SIM),
     ("raft: more committed than checked", RAFT, "std.num.min(commit, end)", "std.num.min(commit, r.last_index())", RULES),
-    ("raft: read without a majority", RAFT, "for read in r.reads { if read.id <= seen {", "for read in r.reads { if true {", SIM),
+    ("raft: read without a majority", RAFT, "for read in r.reads { if read.id <= seen {", "for read in r.reads { if true {", RULES),
     ("raft: read before the first own entry", RAFT, "    if r.role != .Leader || r.term_at(r.commit) != r.term { return .None }", "    if r.role != .Leader { return .None }", SIM),
     ("raft: agreement of a minority is enough", "raft/lead.blood", "Config { voters: l.voters }.quorum()", "Config { voters: l.voters }.quorum() - 1", SIM),
     ("raft: answers before the first own entry", "raft/lead.blood", " && r.term_at(r.commit) == r.term", "", SIM),

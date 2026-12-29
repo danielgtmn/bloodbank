@@ -241,3 +241,25 @@ test "signs of life say what a heartbeat says, and only a leader gives them" {
     r.heartbeat()
     assert signs.len() == 2 && signs == r.outbox
 }
+
+priv fn answered(r: Raft, from: u64, read: u64) -> Message { Message { from, to: 0, term: r.term, body: .AppendReply { ok: true, index: r.last_index(), prev: r.last_index(), read, stay: 0 } } }
+
+test "a read waits until a majority has answered after it began" {
+    let r = Raft.new(0, 5, blank(0b11111))
+    r.campaign()
+    for i in [1u64, 2] { r.receive(Message { from: i, to: 0, term: r.term, body: .VoteReply { granted: true } }) }
+    for i in [1u64, 2, 3] { r.receive(stored(i, r.last_index())) }
+    let id = r.read() ?? 0
+    assert id > 0 && r.ready_reads.is_empty()
+    // Somebody else may lead by now. An answer to an earlier message does not rule that out, and one is not enough.
+    let late = [answered(r, i, id - 1) for i in 1..4]
+    let first = answered(r, 1, id)
+    let second = answered(r, 2, id)
+    for m in late { r.receive(m) }
+    assert r.ready_reads.is_empty()
+    r.receive(first)
+    r.receive(first)
+    assert r.ready_reads.is_empty()
+    r.receive(second)
+    assert r.ready_reads.len() == 1 && r.ready_reads[0].id == id
+}
