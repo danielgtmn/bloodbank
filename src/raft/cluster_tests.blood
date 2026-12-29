@@ -17,6 +17,8 @@ priv enum Event {
     Install(u64, u64)
     /// The first server, if it leads, adds the second as a voter or removes it.
     Change(u64, u64)
+    /// The first server, if it leads, lets the second lead instead.
+    HandOver(u64, u64)
     /// Wipes a server that is no longer a member. It only keeps its term and vote.
     Retire(u64)
 }
@@ -46,6 +48,7 @@ priv struct Cluster {
     reads: u8 = 0
     snapshots: u8 = 0
     changes: u8 = 0
+    hand_overs: u8 = 0
     broken: str = ""
 }
 
@@ -109,6 +112,13 @@ priv fn Cluster.apply(mut c: Cluster, e: Event) {
             c.nodes[i] = Raft.new(i, old.slots, Saved { term: old.term, voted_for: old.voted_for })
             c.nodes[i].max_batch = old.max_batch
             c.started.retain { s => s.node != i }
+            i
+        }
+        .HandOver(i, to) => {
+            c.hand_overs += 1
+            // It campaigns without a timeout of its own.
+            if to < 3 { c.runners = std.num.max(c.runners, to + 1) }
+            let _ = c.nodes[i].hand_over(to)
             i
         }
         .Change(i, who) => {
@@ -203,7 +213,7 @@ priv fn Cluster.logs_match(c: Cluster) -> bool {
 // Exhaustive check of small cases
 
 @derive(Copy)
-priv struct Limits { size: u64 = 3, voters: u64 = 3, timeouts: u8 = 0, beats: u8 = 0, proposals: u8 = 0, crashes: u8 = 0, reads: u8 = 0, snapshots: u8 = 0, changes: u8 = 0, retires: bool = false }
+priv struct Limits { size: u64 = 3, voters: u64 = 3, timeouts: u8 = 0, beats: u8 = 0, proposals: u8 = 0, crashes: u8 = 0, reads: u8 = 0, snapshots: u8 = 0, changes: u8 = 0, hand_overs: u8 = 0, retires: bool = false }
 
 impl verify.Model<Cluster, Event> for Limits {
     fn init(m: Self, mut out: Vec<Cluster>) { out.push(Cluster.new(m.size, m.voters)) }
@@ -218,6 +228,7 @@ impl verify.Model<Cluster, Event> for Limits {
             if s.proposed < m.proposals && leads { out.push(.Propose(i)) }
             if s.reads < m.reads && leads { out.push(.Read(i)) }
             if s.changes < m.changes && leads { for who in 0..m.size { out.push(.Change(i, who)) } }
+            if s.hand_overs < m.hand_overs && leads { for to in 0..m.size { if to != i { out.push(.HandOver(i, to)) } } }
             if m.retires && s.is_out(i) { out.push(.Retire(i)) }
             if s.crashes < m.crashes && s.nodes[i].term > 0 { out.push(.Crash(i)) }
         }
@@ -259,6 +270,7 @@ impl verify.Named<Event> for Limits {
             .Compact(_) => "compact"
             .Install(_, _) => "install"
             .Change(_, _) => "change"
+            .HandOver(_, _) => "hand over"
             .Retire(_) => "retire"
         }
     }
@@ -288,6 +300,12 @@ test "model: two elections while a voter leaves" { explore("t2m1", Limits { time
 test "model: two elections while a voter leaves and is wiped" { explore("t2m1w", Limits { timeouts: 2, changes: 1, retires: true }) }
 @timeout(ms: 300000)
 test "model: two elections while a voter joins two others" { explore("t2j1", Limits { size: 3, voters: 2, timeouts: 2, changes: 1, snapshots: 1 }) }
+@timeout(ms: 300000)
+test "model: a leader hands over during a change" { explore("t1h1p1", Limits { timeouts: 1, hand_overs: 1, proposals: 1 }) }
+@timeout(ms: 300000)
+test "model: a leader hands over during a read" { explore("t1h1r1", Limits { timeouts: 1, hand_overs: 1, reads: 1 }) }
+@timeout(ms: 300000)
+test "model: a leader hands over while a voter leaves" { explore("t1h1m1", Limits { timeouts: 1, hand_overs: 1, changes: 1 }) }
 
 // Long random runs
 
@@ -344,6 +362,7 @@ test "simulation: loss, duplication, partitions and crashes break nothing, and i
     let changes: u64 = 0
     let retired: u64 = 0
     let answered: u64 = 0
+    let handed_over: u64 = 0
     for round in 0..30 {
         let size: u64 = 5
         let c = Cluster.new(size, if round % 2 == 0 { 3 } else { 5 })
@@ -398,6 +417,10 @@ test "simulation: loss, duplication, partitions and crashes break nothing, and i
                     if d.roll(2) == 0 { c.apply(.Compact(i)) }
                     for to in 0..size { if c.nodes[i].needs_snapshot[to] && !separated(cut, i, to) { snapshots += 1; c.apply(.Install(i, to)) } }
                 }
+                19 => for i in 0..size {
+                    if c.nodes[i].role == .Leader && c.nodes[i].hand_over(d.roll(size)) { handed_over += 1 }
+                    c.settle(i)
+                }
                 _ => c.shuffle(mut d, cut)
             }
             // In the model the counters bound the state space; here they would overflow.
@@ -407,6 +430,7 @@ test "simulation: loss, duplication, partitions and crashes break nothing, and i
             c.reads = 0
             c.snapshots = 0
             c.changes = 0
+            c.hand_overs = 0
             if c.broken.len() > 0 { std.test.assert_eq("round $round", c.broken, "") }
         }
         assert c.logs_match()
@@ -439,7 +463,7 @@ test "simulation: loss, duplication, partitions and crashes break nothing, and i
         for n in c.nodes { if c.nodes[leader].config.has(n.id) { assert n.commit == index && n.last_index() == index } }
     }
     // Otherwise the run would not have tested anything. On average at least one election per round.
-    assert elections > 30 && progress > 300 && reads > 30 && snapshots > 30 && changes > 50 && retired > 10 && answered > 100
+    assert elections > 30 && progress > 300 && reads > 30 && snapshots > 30 && changes > 50 && retired > 10 && answered > 100 && handed_over > 20
 }
 
 /// Delivers what is in flight from `from` to `to`. Replies to it stay on the network.

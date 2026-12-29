@@ -22,6 +22,7 @@ priv fn samples() -> Vec<Frame> fails { Fault } {
     out.push(raft_frame(.Vote { last_index: 3, last_term: 2 }))
     out.push(raft_frame(.VoteReply { granted: true }))
     out.push(raft_frame(.Append { prev_index: 1, prev_term: 2, entries: [raft.Entry { term: 4, data: write.encode() }, raft.Entry { term: 5, data: [], config: .Some(raft.Config { voters: 7, learners: 8 }) }], commit: 3, read: 4, stay: 5 }))
+    out.push(raft_frame(.TakeOver))
     out.push(raft_frame(.AppendReply { ok: false, index: 1, prev: 2, read: 3, stay: 4 }))
     out.push(.Request { ticket: t, request: .Run { partition: 4, command: write.encode() } })
     out.push(.Request { ticket: t, request: .Read { partition: 4, ask: .Doc { collection: 1, pk: "p", id: "i" }, vouch: 3 } })

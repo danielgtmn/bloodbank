@@ -124,3 +124,17 @@ test "a token from before a split also counts for the new partitions" {
     fresh.inherit(t.partitions)
     assert fresh.floor(2) == 0 && fresh.floor(3) == 0
 }
+
+test "a copy made while the data was replaced is thrown away" {
+    provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Test } {
+        let cluster = Cluster { servers: [PeerAddress { host: "a", port: 1 }], me: 0 }
+        let e = Engine.open("/db", EngineOptions { partitions: .Some(1), durability: .Async, cluster })?
+        defer Engine.close(move e)
+        let now = e.lanes[0].part.with { mut p => p.applied().index }
+        let b = Build { parent: 0, child: 1, at: 1 << 63, applied: now, config: raft.Config { voters: 1 } }
+        let folders = std.sys.Fs.list("/db/p1")?.len()
+        assert e.copy_child(b)? is .Some(_) && std.sys.Fs.list("/db/p1")?.len() == folders + 1
+        // Something was applied or installed since the copy was requested.
+        assert e.copy_child(Build { applied: now + 1, ..b })? is .None && std.sys.Fs.list("/db/p1")?.len() == folders + 1
+    }
+}

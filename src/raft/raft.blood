@@ -6,7 +6,8 @@
 /// (see [[Raft.unsaved_from]]); otherwise a server could vote twice after a crash or forget a confirmed
 /// entry.
 ///
-/// Members change one voter at a time (see [[Raft.change]]). Not included: pre-vote.
+/// Members change one voter at a time (see [[Raft.change]]), and a leader can choose its successor (see
+/// [[Raft.hand_over]]). Not included: pre-vote.
 namespace bloodbank.raft
 
 /// The usual value for [[Raft.max_batch]].
@@ -51,6 +52,8 @@ pub enum Body {
     /// With `ok`, the log matches up to `index`; otherwise the leader should try again from there.
     /// `prev` is the `prev_index` this replies to, `stay` comes from the same message.
     AppendReply { ok: bool, index: u64, prev: u64, read: u64, stay: u64 }
+    /// From a leader that steps aside: the receiver has everything and should campaign at once.
+    TakeOver
 }
 
 @derive(Eq, Ord, Hash, Show)
@@ -120,7 +123,13 @@ pub struct Raft {
     priv read_id: u64 = 0
     priv read_acks: Vec<u64>
     priv reads: Vec<Read> = []
+    /// Who is about to take over, and for how many more heartbeats this leader waits for that.
+    priv heir: Option<u64> = .None
+    priv patience: u64 = 0
 }
+
+/// So many heartbeats a leader waits for its successor before it carries on itself.
+priv const PATIENCE: u64 = 4
 
 /// Starts a server with what it stored before a crash. Without any of it, the server is a blank copy:
 /// it waits for somebody to send it data and never campaigns.
@@ -182,6 +191,7 @@ priv fn Raft.follow(mut r: Raft, term: u64, leader: Option<u64>) {
     r.leader = leader
     // Only the new leader can say now whether these reads would be up to date.
     r.reads.clear()
+    r.heir = .None
 }
 
 /// The time to wait for a leader is over: start an election.
@@ -221,7 +231,7 @@ priv fn Raft.count_votes(mut r: Raft) {
 /// Accepts entries and returns the number of the first one, or `.None` if this server is not the leader.
 /// An entry is only final once `commit` reaches its number and it still has the same term.
 pub fn Raft.propose(mut r: Raft, move data: Vec<Vec<u8>>) -> Option<u64> {
-    if r.role != .Leader || data.is_empty() { return .None }
+    if r.role != .Leader || r.heir is .Some(_) || data.is_empty() { return .None }
     let first = r.last_index() + 1
     for d in move data { r.append(Entry { term: r.term, data: d }) }
     r.matched[r.id] = r.last_index()
@@ -241,7 +251,7 @@ priv fn Raft.send_new(mut r: Raft) {
 /// At most one voter may come or go at a time: then any majority of the old members and any majority of
 /// the new ones share a server, and two leaders in one term remain impossible.
 pub fn Raft.change(mut r: Raft, to: Config) -> Option<u64> {
-    if r.role != .Leader || r.config_at > r.commit || r.term_at(r.commit) != r.term { return .None }
+    if r.role != .Leader || r.heir is .Some(_) || r.config_at > r.commit || r.term_at(r.commit) != r.term { return .None }
     if to == r.config || to.voters == 0 || count_bits(to.voters ^ r.config.voters) > 1 { return .None }
     for i in 0..r.slots {
         if to.has(i) && !r.config.has(i) {
@@ -254,9 +264,13 @@ pub fn Raft.change(mut r: Raft, to: Config) -> Option<u64> {
             r.needs_snapshot[i] = false
         }
     }
+    let gone = (r.config.voters | r.config.learners) & ~(to.voters | to.learners)
     r.append(Entry { term: r.term, data: [], config: .Some(to) })
     r.matched[r.id] = r.last_index()
     r.broadcast()
+    // Whoever is removed learns it from this one message, and then no longer campaigns. Otherwise its term would
+    // grow and grow, and if it came back soon, the leader would have to go. Nothing depends on it.
+    for i in 0..r.slots { if gone >> i & 1 == 1 && i != r.id { r.send_append(i) } }
     r.advance_commit()
     .Some(r.last_index())
 }
@@ -264,11 +278,35 @@ pub fn Raft.change(mut r: Raft, to: Config) -> Option<u64> {
 /// Whether `id` has almost everything, so that making it a voter does not hold up commits.
 pub fn Raft.is_caught_up(r: Raft, id: u64) -> bool { r.role == .Leader && r.matched[id] + 64 >= r.last_index() && r.matched[id] > 0 }
 
+/// Lets `to` lead instead, without the usual wait for a timeout. As soon as it has the whole log, it is told to
+/// campaign. Until then nothing new is accepted, otherwise it might never get there. If it does not take over,
+/// this server carries on after a few heartbeats. `false` if `to` is not suited.
+///
+/// This is an ordinary election that merely starts earlier, so it cannot do any harm at any time.
+pub fn Raft.hand_over(mut r: Raft, to: u64) -> bool {
+    if to == r.id || r.heir is .Some(_) || !r.config.is_voter(to) || !r.is_caught_up(to) { return false }
+    r.heir = .Some(to)
+    r.patience = PATIENCE
+    r.call_heir(to)
+    true
+}
+
+priv fn Raft.call_heir(mut r: Raft, to: u64) {
+    if r.heir == .Some(to) && r.matched[to] == r.last_index() { r.send(to, .TakeOver) }
+}
+
 /// Whether the current members are final.
 pub fn Raft.is_settled(r: Raft) -> bool { r.config_at <= r.commit }
 
 /// Contacts all others so that no election starts and lost messages are made up for.
-pub fn Raft.heartbeat(mut r: Raft) { if r.role == .Leader { r.broadcast() } }
+pub fn Raft.heartbeat(mut r: Raft) {
+    if r.role != .Leader { return }
+    if r.heir is .Some(_) {
+        r.patience -= 1
+        if r.patience == 0 { r.heir = .None }
+    }
+    r.broadcast()
+}
 
 /// Starts a read that sees everything that was final before. It only appears in `ready_reads` once a
 /// majority confirms that this server is still the leader. `.None` if it is not the leader or nothing
@@ -326,8 +364,10 @@ pub fn Raft.receive(mut r: Raft, m: Message) {
         // A blank server may have been wiped after it was removed. It no longer knows what it once
         // confirmed, so its vote could put somebody in charge who does not know it either.
         if r.last_index() == 0 { return }
-        // A removed server hears nothing any more and would disturb the others with elections forever.
-        if !r.config.is_voter(m.from) { return }
+        // A removed server that has not heard about it would disturb a working leader with elections forever.
+        // Without a leader, this server may be the one that is behind: then the candidate was added in the
+        // meantime and perhaps needs this very vote.
+        if r.leader is .Some(_) && !r.config.is_voter(m.from) { return }
     }
     if m.term > r.term { r.follow(m.term, .None) }
     let old = m.term < r.term
@@ -359,7 +399,10 @@ pub fn Raft.receive(mut r: Raft, m: Message) {
             r.read_acks[m.from] = std.num.max(r.read_acks[m.from], read)
             r.confirm_reads()
             r.replied(m.from, ok, index, prev)
+            if r.role == .Leader { r.call_heir(m.from) }
         }
+        // Only from the leader this server follows. Anything else is late.
+        .TakeOver => if !old && r.leader == .Some(m.from) { r.campaign() }
     }
 }
 

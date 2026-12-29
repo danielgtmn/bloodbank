@@ -1,5 +1,8 @@
 # Update Log
 
+## 2026-12-29
+* **Update**: [Raft group](/system/raft-group.md) and [cluster map](/system/cluster-map.md) after handing over leadership and copying in a thread of its own.
+
 ## 2026-12-28
 * **Creation**: [HTTP interface](/system/http.md), with reads answered on the reactor and several reactors on Linux.
 * **Update**: [Raft group](/system/raft-group.md) and [queries](/system/queries.md) after strong reads with one round trip and exact index ranges.

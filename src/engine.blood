@@ -88,6 +88,8 @@ pub struct Lane {
     misses: std.sync.Atomic<u64>
     /// The partition is moving data into tables and is of no use to anybody until that is done.
     storing: std.sync.Atomic<bool>
+    /// The other half of a split is being copied, see [[Engine.run_builder]].
+    building: std.sync.Atomic<bool>
 }
 
 priv struct Inbound { from: u64, ticket: Ticket, request: Request }
@@ -108,6 +110,7 @@ pub struct Engine {
     priv shipments: std.sync.Channel<Shipment>
     /// Changes to the map that partition leaders ask for.
     priv chores: std.sync.Channel<MapChange>
+    priv builds: std.sync.Channel<Build>
     /// States pinned for backups.
     priv exports: std.sync.Mutex<Vec<Export>>
     priv ledger: Ledger
@@ -187,7 +190,7 @@ priv fn current_state(dir: str, partition: u64, ledger: Ledger) -> u64 needs { s
 
 priv fn close_lanes(move lanes: Vec<Lane>) needs { std.sys.Fs } {
     Vec.drain_with<Lane>(move lanes) { move lane =>
-        let Lane { part, queue, solo, events, leader: _, term: _, lead, active: _, wanted: _, trim, incoming, misses: _, storing: _ } = move lane
+        let Lane { part, queue, solo, events, leader: _, term: _, lead, active: _, wanted: _, trim, incoming, misses: _, storing: _, building: _ } = move lane
         let _ = std.sync.Mutex.into_inner<Option<Vec<u8>>>(move trim)
         let _ = std.sync.Mutex.into_inner<Queue>(move queue)
         let _ = std.sync.Mutex.into_inner<Solo>(move solo)
@@ -213,15 +216,26 @@ pub fn Engine.open(dir: str, options: EngineOptions = EngineOptions {}) -> Engin
     let map = Topology.initial(options.cluster.servers, layout.partitions, meta)
     let lanes = Vec.new_linear<Lane>()
     errdefer close_lanes(move lanes)
+    let template = false
     for i in 0..=meta {
         let what = if i == meta { "the list of collections" } else { "partition $i" }
         let has_log = false
         let solo = Solo {}
         let part = try {
             let state = current_state(dir, i, ledger)?
-            if clustered && !ledger.has_log(i) && !starts_with(map, i, options.cluster.me) { make_blank(dir, state_dir(dir, i, state))? }
+            let path = state_dir(dir, i, state)
+            let blank = clustered && !ledger.has_log(i) && !starts_with(map, i, options.cluster.me)
+            if blank && !std.sys.Fs.exists(std.path.join(path, "CURRENT"))? { make_blank(dir, path, mut template)? }
             // The log is durable, and the data can be rebuilt from it.
-            let part = Part.open(state_dir(dir, i, state), .Async, hash_key)?
+            let part = match move (try Part.open(path, .Async, hash_key)) {
+                .Ok(open) => open
+                .Err(e) => {
+                    if !blank { fail e }
+                    // A crash may have left it incomplete, and there is nothing in it.
+                    make_blank(dir, path, mut template)?
+                    Part.open(path, .Async, hash_key)?
+                }
+            }
             let ready = try prepare_part(mut part, ledger, map, i, options.cluster, mut solo)
             match move ready {
                 .Ok(found) => has_log = found
@@ -247,14 +261,14 @@ pub fn Engine.open(dir: str, options: EngineOptions = EngineOptions {}) -> Engin
             wanted: std.sync.Atomic.new<bool>(has_log)
             trim: std.sync.Mutex.new<Option<Vec<u8>>>(.None)
             incoming: std.sync.Mutex.new<Incoming>(Incoming.none())
-            misses: std.sync.Atomic.new<u64>(0), storing: std.sync.Atomic.new<bool>(false)
+            misses: std.sync.Atomic.new<u64>(0), storing: std.sync.Atomic.new<bool>(false), building: std.sync.Atomic.new<bool>(false)
         })
     }
     let e = Engine {
         dir: dir.clone(), lanes: move lanes, map: std.sync.Mutex.new<Topology>(map)
         catalog: std.sync.Mutex.new<std.SecureMap<str, Collection>>(std.SecureMap.with_key(hash_key))
         cluster: options.cluster.clone(), peers: Peers.new(options.cluster), waiters: Waiters.new()
-        inbound: std.sync.Channel.new<Inbound>(4096), shipments: std.sync.Channel.new<Shipment>(256), chores: std.sync.Channel.new<MapChange>(256)
+        inbound: std.sync.Channel.new<Inbound>(4096), shipments: std.sync.Channel.new<Shipment>(256), chores: std.sync.Channel.new<MapChange>(256), builds: std.sync.Channel.new<Build>(MAX_CLUSTER_PARTITIONS)
         exports: std.sync.Mutex.new<Vec<Export>>(Vec.new_linear<Export>()), ledger: move ledger, hash_key, broken: std.sync.Mutex.new<Option<str>>(.None), durability: options.durability
     }
     e.reload_catalog()
@@ -269,24 +283,53 @@ priv fn starts_with(map: Topology, id: u64, me: u64) -> bool {
 }
 
 /// Prepares the folder of a partition that this server does not hold. Every partition that may come one
-/// day has one, and creating them properly takes several syncs each. So all but the first are copies.
-/// Nothing depends on them: whoever gets a partition gets a new folder with it.
-priv fn make_blank(dir: str, path: str) needs { std.sys.Fs } fails { std.sys.IoError, kv.Error } {
-    // Opening an empty folder would already create everything, so look first.
-    if std.sys.Fs.exists(std.path.join(path, "CURRENT"))? {
-        let usable = (try kv.KvDb.open_with(path, Part.config(.Async)))
-        if move usable is .Ok(db) {
-            kv.KvDb.close_quiet(move db)
-            return
-        }
+/// day has one, and creating them properly takes several syncs each. So all of them are copies of one, and
+/// not even synced: nothing depends on them, because whoever gets a partition gets a new folder with it.
+/// `template` says whether the original has been made since the start.
+priv fn make_blank(dir: str, path: str, mut template: bool) needs { std.sys.Fs } fails { std.sys.IoError, kv.Error } {
+    if !template {
+        make_template(dir)?
+        template = true
     }
+    copy_template(dir, path)?
+}
+
+priv fn make_template(dir: str) needs { std.sys.Fs } fails { std.sys.IoError, kv.Error } {
+    let original = std.path.join(dir, "blank")
+    std.sys.Fs.remove_tree(original)?
+    std.sys.Fs.make_dir_all(original)?
+    kv.KvDb.close(kv.KvDb.open_with(original, Part.config(.Async))?)?
+}
+
+priv fn copy_template(dir: str, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let original = std.path.join(dir, "blank")
     std.sys.Fs.remove_tree(path)?
     std.sys.Fs.make_dir_all(path)?
-    let template = std.path.join(dir, "blank")
-    std.sys.Fs.make_dir_all(template)?
-    kv.KvDb.close(kv.KvDb.open_with(template, Part.config(.Async))?)?
-    for f in std.sys.Fs.list(template)? {
-        if f.name != "LOCK" { std.sys.Fs.write(std.path.join(path, f.name), std.sys.Fs.read(std.path.join(template, f.name))?)? }
+    for f in std.sys.Fs.list(original)? {
+        let content = std.sys.Fs.read(std.path.join(original, f.name))?
+        let fd = std.sys.Fs.open(std.path.join(path, f.name), std.sys.OpenHow.Truncate)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, content)?
+    }
+}
+
+/// Prepares those folders before the very first start of a cluster server, several at the same time. On a busy
+/// disk every single file takes a while. [[Engine.open]] makes up for whatever is missing.
+pub fn prepare_blanks(dir: str, options: EngineOptions) needs { std.sys.Fs, std.tasks.Tasks } {
+    let count = options.cluster.servers.len()
+    if count == 0 || (std.sys.Fs.exists(std.path.join(dir, "layout.json")) ?? true) { return }
+    let partitions = options.partitions ?? DEFAULT_PARTITIONS
+    // [[Engine.open]] will reject it.
+    if partitions == 0 || partitions > MAX_CLUSTER_PARTITIONS { return }
+    let map = Topology.initial(options.cluster.servers, partitions, MAX_CLUSTER_PARTITIONS)
+    // If this fails, the engine fails as well, and says why.
+    let made: Option<()> = try {
+        std.sys.Fs.make_dir_all(dir)?
+        make_template(dir)?
+    }
+    if made is .None { return }
+    std.tasks.for_n_unordered(MAX_CLUSTER_PARTITIONS, 16) { i =>
+        if !starts_with(map, i, options.cluster.me) { copy_template(dir, state_dir(dir, i, 0)) ?? () }
     }
 }
 
@@ -317,9 +360,10 @@ priv fn prepare_part(mut part: Part, ledger: Ledger, map: Topology, id: u64, clu
 pub fn Engine.close(move e: Engine) needs { std.sys.Net, std.sys.Fs } {
     e.release_exports { _ => true }
     if !e.clustered() { for i in 0..e.lanes.len_linear() { e.let_go(i) ?? () } }
-    let Engine { exports, lanes, catalog, peers, waiters, inbound, shipments, chores, broken, ledger, map, .. } = move e
+    let Engine { exports, lanes, catalog, peers, waiters, inbound, shipments, chores, builds, broken, ledger, map, .. } = move e
     let _ = std.sync.Mutex.into_inner<Topology>(move map)
     std.sync.Channel.release<MapChange>(move chores)
+    std.sync.Channel.release<Build>(move builds)
     // Empty by now.
     Vec.drain_with<Export>(std.sync.Mutex.into_inner<Vec<Export>>(move exports)) { move one => wait_for_close(Export.into_snapshot(move one)) }
     let _ = std.sync.Mutex.into_inner<std.SecureMap<str, Collection>>(move catalog)
@@ -348,6 +392,11 @@ pub fn Engine.find(e: Engine, hash: u64) -> (u64, Range) {
 
 /// Whether this server has a copy of the partition.
 pub fn Engine.hosts(e: Engine, partition: u64) -> bool { !e.clustered() || e.lanes[partition].is_active() }
+
+/// Whether this server is supposed to have a copy of the partition for good, as far as known here.
+priv fn Engine.keeps(e: Engine, partition: u64) -> bool {
+    e.map.with { mut t => match t.placement(partition) { .Some(p) => t.wanted(p).has(e.cluster.me), .None => true } }
+}
 
 /// Whether this server decides for `partition`.
 pub fn Engine.leads(e: Engine, partition: u64) -> bool { !e.clustered() || e.lanes[partition].leader_now() == e.cluster.me }
@@ -404,6 +453,8 @@ pub fn Engine.store(e: Engine, partition: u64) -> bool needs { std.sys.Fs } {
     if e.clustered() { let _ = e.lanes[partition].events.try_send(.Stored) }
     done
 }
+pub fn Lane.is_building(lane: Lane) -> bool { lane.building.load(.Acquire) }
+pub fn Lane.set_building(lane: Lane, on: bool) { lane.building.store(on, .Release) }
 pub fn Lane.is_storing(lane: Lane) -> bool { lane.storing.load(.Acquire) }
 priv fn Lane.set_storing(lane: Lane, on: bool) { lane.storing.store(on, .Release) }
 
@@ -577,17 +628,23 @@ priv fn Engine.route(e: Engine, partition: u64, q: Request) -> Reply needs { std
     let writes = q is .Run { .. }
     let hint: Option<u64> = .None
     let turn: u64 = 0
+    let member = e.hosts(partition) && e.keeps(partition)
+    let asked: Option<u64> = .None
     while now_ms() < end {
         let known = e.lanes[partition].leader_now()
-        let to = if hint is .Some(h) { h } else if known != NO_LEADER { known } else if e.hosts(partition) {
+        // Whoever is not a member any more only knows who led when it was removed. That is worth one attempt.
+        let outdated = !member && asked == .Some(known)
+        let to = if hint is .Some(h) { h } else if known != NO_LEADER && !outdated { known } else if member {
             std.sys.Clock.sleep(std.time.millis(20))
             continue
         } else {
-            // A server without this partition asks around.
+            // A server without this partition asks around. So does one that was removed from it: it does not hear
+            // from the group any more, not even that it was removed.
             if others.is_empty() { fail no_leader() }
             turn += 1
             others[turn % others.len()]
         }
+        asked = .Some(to)
         let reply: Option<Reply> = if to == e.cluster.me { .Some(e.serve(q, to)) } else if !e.peers.is_reachable(to) { .Some(.NotLeader(.None)) } else {
             // Once a new leader appears, the old one will not answer any more. What counts is a change
             // since the start: `to` may come from a server that knows more than this one.

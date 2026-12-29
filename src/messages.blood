@@ -88,6 +88,7 @@ priv fn put_raft(mut b: std.bytes.Bytes, m: raft.Message) {
             put_bool(mut b, ok)
             for n in [index, prev, read, stay] { b.push_u64_be(n) }
         }
+        .TakeOver => b.push_byte(4)
     }
 }
 
@@ -111,6 +112,7 @@ priv fn read_raft(mut r: Reader) -> raft.Message fails { std.Malformed } {
             .Append { prev_index, prev_term, entries, commit, read, stay }
         }
         3 => .AppendReply { ok: r.bool()?, index: number(mut r)?, prev: number(mut r)?, read: number(mut r)?, stay: number(mut r)? }
+        4 => .TakeOver
         _ => fail malformed()
     }
     if term >= NUMBER_LIMIT { fail malformed() }
