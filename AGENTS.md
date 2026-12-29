@@ -14,7 +14,8 @@ A document database in Blood, modelled after Cosmos DB. An experiment, not for p
 - To compare the speed with an earlier version and MongoDB on quiet machines, push to a branch named `bench/…`.
 - After changes to storage, memory or the log, push to a branch named `harden/…`: full disks, little memory, a soak test and
   the planted bugs, about an hour on GitHub. Locally: `python3 tests/hardening.py` with the name of a job.
-- The Blood version for the image and the GitHub workflows is set in `tools/install-blood.sh`, with its checksums.
+- The Blood version is set in two places that have to match: `toolchain` in `package.blood`, and `tools/install-blood.sh` with the
+  checksums, for the image and the GitHub workflows. If they differ, the build fails.
 - `main` only changes through pull requests: five green CI jobs, squash only, title and description become the commit. When you
   rename a job in `ci.yml`, the rule for `main` has to change too. Details: `.okf/playbooks/merge-and-release.md`.
 - To release, set the version in `package.blood` and push the tag `v<version>`. The tag cannot be moved or deleted afterwards.

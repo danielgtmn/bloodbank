@@ -1,7 +1,7 @@
 #!/bin/sh
 # Downloads the Blood compiler this project is built with, checks it and unpacks it into a folder.
 # Used by the Dockerfile and the GitHub workflows. To change the version, change it here, with the
-# checksums from SHA256SUMS.txt of the release.
+# checksums from SHA256SUMS.txt of the release, and in package.blood (toolchain).
 #   tools/install-blood.sh FOLDER
 set -eu
 version=0.0.23
