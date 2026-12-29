@@ -12,6 +12,10 @@ A distributed document database written in [Blood](https://github.com/anomalyco/
 
 *A real run on one laptop, in real time. [How it was recorded](docs/demo/record.py), [as a video](docs/demo/bloodbank-demo.mp4).*
 
+<a href="https://www.youtube.com/watch?v=TSAC3fu2NHE"><img src="https://i.ytimg.com/vi/TSAC3fu2NHE/maxresdefault.jpg" width="400" alt="Video: I built a database in Blood. Then I killed a server."></a>
+
+*[The story in ten minutes](https://www.youtube.com/watch?v=TSAC3fu2NHE): how it works, what broke along the way, and how it does against MongoDB.*
+
 - **JSON documents** with a mandatory partition key and atomic batches within one key
 - **Automatic index** on every field, including nested ones and array elements
 - **Queries** with filters, sorting, paging and aggregates
