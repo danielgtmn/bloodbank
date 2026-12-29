@@ -393,8 +393,9 @@ def cluster_all_full():
     """The disks of all servers fill up at about the same time."""
     s = Servers(["/v0", "/v1", "/v2"], cluster=True, args=["--partitions", "4"])
     load = prepare(s)
-    rounds, longest = 3, 0
+    rounds, longest, late = 3, 0, 0
     for n in range(rounds):
+        seen = [len(s.log(i)) for i in range(3)]
         for i in range(3):
             fill(f"/v{i}", random.randrange(5 * MB, 15 * MB))
         end = time.time() + 90
@@ -405,18 +406,36 @@ def cluster_all_full():
             if not s.alive(i):
                 continue
             # The last one has no majority. It must not confirm anything, but can still read.
-            status = s.call(i, "PUT", "/collections/c/docs/none?pk=u0", {"id": "none", "pk": "u0", "n": -1}, timeout=20)[0]
-            if status not in (500, 503, 504):
-                fail(f"write without a majority returns {status}")
             load.tried["u0", "none"] = [-1]
-            if s.call(i, "POST", "/collections/c/query", {}, headers={"Consistency": "eventual"})[0] != 200:
-                fail("no eventual reads without a majority")
+            try:
+                status = s.call(i, "PUT", "/collections/c/docs/none?pk=u0", {"id": "none", "pk": "u0", "n": -1}, timeout=20)[0]
+                if status not in (500, 503, 504):
+                    fail(f"write without a majority returns {status}")
+                if s.call(i, "POST", "/collections/c/query", {}, headers={"Consistency": "eventual"})[0] != 200:
+                    fail("no eventual reads without a majority")
+            except (OSError, http.client.HTTPException) as e:
+                # Its disk is full as well, so it may stop at any moment. Nothing else excuses a missing answer.
+                try:
+                    s.running[i].wait(10)
+                except subprocess.TimeoutExpired:
+                    fail(f"server {i} runs but does not answer ({e!r}): {s.log(i)[-500:]}")
+                late += 1
         for i in range(3):
             make_room(f"/v{i}")
         start = time.time()
-        s.start_all()
+
+        def back(i):
+            # A server may have been about to stop when there was room again, so this looks again and again.
+            for k in range(3):
+                if not s.alive(k):
+                    if s.running[k].returncode != 2 or "The disk may be full" not in s.log(k)[seen[k]:]:
+                        fail(f"server {k} ends with {s.running[k].returncode}: {s.log(k)[seen[k]:][-500:]}")
+                    seen[k] = len(s.log(k))
+                    s.start(k)
+            return isinstance(s.everything(i, "c"), dict)
+
         for i in range(3):
-            s.ready(i, 60)
+            s.until(f"server {i} ready", lambda: back(i), 60)
         longest = max(longest, time.time() - start)
         # An older request may still take effect after an election.
         load.verify(0)
@@ -425,7 +444,7 @@ def cluster_all_full():
         load.verify(1)
     check_errors(load)
     s.stop_all()
-    return f"{rounds} times, {len(load.inserted)} inserts, ready {longest:.1f} s after making room, {show(load)}"
+    return f"{rounds} times, {len(load.inserted)} inserts, ready {longest:.1f} s after making room, {late} stopped while being asked, {show(load)}"
 
 
 def fill_documents(s, i, megabytes, coll="big", size=20_000, start=0, keys=500):
