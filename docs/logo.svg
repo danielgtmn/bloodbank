@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 320" role="img" aria-label="Bloodbank">
+  <!-- A drop of blood that is also a database: three layers, like the three copies of all data. -->
+  <clipPath id="drop"><path d="M160 8C144 58 95.9 124 73.4 163A100 100 0 1 0 246.6 163C224.1 124 176 58 160 8Z"/></clipPath>
+  <g clip-path="url(#drop)">
+    <path fill="#f0464e" d="M48 0H272V179A112 20 0 0 1 48 179Z"/>
+    <path fill="#b3262e" d="M48 187.5A112 20 0 0 0 272 187.5V241A112 20 0 0 1 48 241Z"/>
+    <path fill="#7a1218" d="M48 249.5A112 20 0 0 0 272 249.5V320H48Z"/>
+  </g>
+</svg>
