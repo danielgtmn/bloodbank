@@ -213,15 +213,26 @@ pub fn Engine.open(dir: str, options: EngineOptions = EngineOptions {}) -> Engin
     let map = Topology.initial(options.cluster.servers, layout.partitions, meta)
     let lanes = Vec.new_linear<Lane>()
     errdefer close_lanes(move lanes)
+    let template = false
     for i in 0..=meta {
         let what = if i == meta { "the list of collections" } else { "partition $i" }
         let has_log = false
         let solo = Solo {}
         let part = try {
             let state = current_state(dir, i, ledger)?
-            if clustered && !ledger.has_log(i) && !starts_with(map, i, options.cluster.me) { make_blank(dir, state_dir(dir, i, state))? }
+            let path = state_dir(dir, i, state)
+            let blank = clustered && !ledger.has_log(i) && !starts_with(map, i, options.cluster.me)
+            if blank && !std.sys.Fs.exists(std.path.join(path, "CURRENT"))? { make_blank(dir, path, mut template)? }
             // The log is durable, and the data can be rebuilt from it.
-            let part = Part.open(state_dir(dir, i, state), .Async, hash_key)?
+            let part = match move (try Part.open(path, .Async, hash_key)) {
+                .Ok(open) => open
+                .Err(e) => {
+                    if !blank { fail e }
+                    // A crash may have left it incomplete, and there is nothing in it.
+                    make_blank(dir, path, mut template)?
+                    Part.open(path, .Async, hash_key)?
+                }
+            }
             let ready = try prepare_part(mut part, ledger, map, i, options.cluster, mut solo)
             match move ready {
                 .Ok(found) => has_log = found
@@ -269,24 +280,53 @@ priv fn starts_with(map: Topology, id: u64, me: u64) -> bool {
 }
 
 /// Prepares the folder of a partition that this server does not hold. Every partition that may come one
-/// day has one, and creating them properly takes several syncs each. So all but the first are copies.
-/// Nothing depends on them: whoever gets a partition gets a new folder with it.
-priv fn make_blank(dir: str, path: str) needs { std.sys.Fs } fails { std.sys.IoError, kv.Error } {
-    // Opening an empty folder would already create everything, so look first.
-    if std.sys.Fs.exists(std.path.join(path, "CURRENT"))? {
-        let usable = (try kv.KvDb.open_with(path, Part.config(.Async)))
-        if move usable is .Ok(db) {
-            kv.KvDb.close_quiet(move db)
-            return
-        }
+/// day has one, and creating them properly takes several syncs each. So all of them are copies of one, and
+/// not even synced: nothing depends on them, because whoever gets a partition gets a new folder with it.
+/// `template` says whether the original has been made since the start.
+priv fn make_blank(dir: str, path: str, mut template: bool) needs { std.sys.Fs } fails { std.sys.IoError, kv.Error } {
+    if !template {
+        make_template(dir)?
+        template = true
     }
+    copy_template(dir, path)?
+}
+
+priv fn make_template(dir: str) needs { std.sys.Fs } fails { std.sys.IoError, kv.Error } {
+    let original = std.path.join(dir, "blank")
+    std.sys.Fs.remove_tree(original)?
+    std.sys.Fs.make_dir_all(original)?
+    kv.KvDb.close(kv.KvDb.open_with(original, Part.config(.Async))?)?
+}
+
+priv fn copy_template(dir: str, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let original = std.path.join(dir, "blank")
     std.sys.Fs.remove_tree(path)?
     std.sys.Fs.make_dir_all(path)?
-    let template = std.path.join(dir, "blank")
-    std.sys.Fs.make_dir_all(template)?
-    kv.KvDb.close(kv.KvDb.open_with(template, Part.config(.Async))?)?
-    for f in std.sys.Fs.list(template)? {
-        if f.name != "LOCK" { std.sys.Fs.write(std.path.join(path, f.name), std.sys.Fs.read(std.path.join(template, f.name))?)? }
+    for f in std.sys.Fs.list(original)? {
+        let content = std.sys.Fs.read(std.path.join(original, f.name))?
+        let fd = std.sys.Fs.open(std.path.join(path, f.name), std.sys.OpenHow.Truncate)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, content)?
+    }
+}
+
+/// Prepares those folders before the very first start of a cluster server, several at the same time. On a busy
+/// disk every single file takes a while. [[Engine.open]] makes up for whatever is missing.
+pub fn prepare_blanks(dir: str, options: EngineOptions) needs { std.sys.Fs, std.tasks.Tasks } {
+    let count = options.cluster.servers.len()
+    if count == 0 || (std.sys.Fs.exists(std.path.join(dir, "layout.json")) ?? true) { return }
+    let partitions = options.partitions ?? DEFAULT_PARTITIONS
+    // [[Engine.open]] will reject it.
+    if partitions == 0 || partitions > MAX_CLUSTER_PARTITIONS { return }
+    let map = Topology.initial(options.cluster.servers, partitions, MAX_CLUSTER_PARTITIONS)
+    // If this fails, the engine fails as well, and says why.
+    let made: Option<()> = try {
+        std.sys.Fs.make_dir_all(dir)?
+        make_template(dir)?
+    }
+    if made is .None { return }
+    std.tasks.for_n_unordered(MAX_CLUSTER_PARTITIONS, 16) { i =>
+        if !starts_with(map, i, options.cluster.me) { copy_template(dir, state_dir(dir, i, 0)) ?? () }
     }
 }
 
