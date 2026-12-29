@@ -1,0 +1,27 @@
+# Looks for secrets, unpinned dependencies, new native code and unsafe workflows. Reads the files and runs none of them.
+# Not required for merging: the rules of the scanner change often, and an outage there must not stop us.
+name: Blood scan
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: hashgraph-online/blood-scanner@c8a0fa22097b54a73588b04d37bb7eecf6e104bb # action-v0.15.2
+        with:
+          plugin_dir: .
+          min_score: 0
+          fail_on_severity: high
+          # Would download and run a second program, which the score does not need.
+          agent_check: "off"

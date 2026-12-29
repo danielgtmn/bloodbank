@@ -2,6 +2,7 @@
 
 ## 2026-12-29
 * **Creation**: [Merge and release](/playbooks/merge-and-release.md), after `main` and the release tags were protected.
+* **Update**: [Merge and release](/playbooks/merge-and-release.md) with the Blood scanner, which is not required for merging.
 * **Update**: [Raft group](/system/raft-group.md) and [cluster map](/system/cluster-map.md) after handing over leadership and copying in a thread of its own.
 * **Update**: [Partition](/system/partition.md), [Raft group](/system/raft-group.md) and [Run the checks](/playbooks/run-the-checks.md) after full disks and little memory were tested.
 
