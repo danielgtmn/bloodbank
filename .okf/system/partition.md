@@ -35,6 +35,8 @@ in `src/keys.blood`.[^keys]
   too low, never too high.
 - A mapped table can make a thread wait for the disk without any error. Whoever must not wait asks
   `Part.is_in_memory` first.
+- An error of the own disk is never the result of a command. A single server takes what it cannot apply out of its log again.
+- Buffers are shares of the memory of the server (`src/memory.blood`), so more partitions do not need more memory.
 - Commands must be deterministic, see [replicated commands](/decisions/replicate-commands.md).
 
 # Related

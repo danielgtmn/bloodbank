@@ -191,6 +191,7 @@ docker run --rm --network container:bloodbank --user "$(id -u)" -v "$PWD:/backup
 | `POST /cluster/partitions/{id}/move` | Choose its servers: `{servers: [1, 2, 3]}` |
 
 Errors look like `{"error":{"code":"document_exists","message":"…"}}`. The code is stable, the message is for people.
+If changing documents returns 500, 503 or 507, nothing has changed. After a 504 that is unclear; check before repeating it.
 
 ### Queries
 
@@ -300,8 +301,15 @@ it along next time to only get what is new. Each document appears with its lates
 | `--partitions` | `16` | Only when the data folder is created. A cluster can split them later, a single server cannot |
 | `--durability` | `stable` | Without a cluster: `stable` syncs before confirming, `ordered` syncs less strictly, `async` does not wait |
 | `--workers` | up to 64 | Requests handled at the same time |
+| `--memory` | all there is | Megabytes this server may use, see below |
 | `--public` | off | Accept connections from other machines; needs `BLOODBANK_KEY` |
 | `--peers`, `--id`, `--peer-port` | | Cluster, see above |
+
+**You rarely need `--memory`.** The server finds out how much its container or machine has and sizes its buffers
+accordingly. Set it if the server shares a machine with others, for example with several servers of a cluster or another
+database: each of them would otherwise plan with all of it. It is a guideline for the buffers, not a strict limit. 512
+is enough for a few gigabytes of documents, but then the server refuses some large requests with a 503 when many arrive
+at once, and pages end after 2 MB instead of 8.
 
 If `BLOODBANK_KEY` is set, every request except `/health` needs `Authorization: Bearer <key>`.
 
@@ -374,7 +382,9 @@ That is what most of the work went into:
   It also grows a cluster from one server to five, splits and moves partitions and removes the first server, all under
   load.
 - Random queries are compared with a full scan.
-- **92 bugs are planted on purpose** to prove that the tests notice them.
+- **102 bugs are planted on purpose** to prove that the tests notice them.
+- **Full disks, damaged tables and little memory** are tested in containers. Nothing confirmed was lost, and a cluster
+  carries on when the disk of one server is full.
 
 Power loss is only simulated, and nothing covers failing disks or months of operation. [Details](docs/architecture.md#tests).
 
@@ -385,6 +395,7 @@ blood test                          # unit tests, model checking, simulation
 python3 tests/e2e.py ./bbank        # HTTP from start to finish, with kill -9
 python3 tests/chaos.py ./bbank      # cluster and backups under failures
 tests/image.sh IMAGE                # the container image, needs Docker
+python3 tests/hardening.py          # full disks, little memory, long runs; needs Docker
 python3 tests/mutants.py            # plants bugs, the tests must find them
 bench/run.sh                        # comparison with MongoDB, needs Docker and Go
 ```

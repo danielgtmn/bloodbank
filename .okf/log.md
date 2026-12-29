@@ -2,6 +2,7 @@
 
 ## 2026-12-29
 * **Update**: [Raft group](/system/raft-group.md) and [cluster map](/system/cluster-map.md) after handing over leadership and copying in a thread of its own.
+* **Update**: [Partition](/system/partition.md), [Raft group](/system/raft-group.md) and [Run the checks](/playbooks/run-the-checks.md) after full disks and little memory were tested.
 
 ## 2026-12-28
 * **Creation**: [HTTP interface](/system/http.md), with reads answered on the reactor and several reactors on Linux.

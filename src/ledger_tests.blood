@@ -172,3 +172,26 @@ test "a vote survives although its segment is long gone" {
         assert l.head(2) == Head { term: 9, vote: 3 }
     }
 }
+
+test "a full disk is not filled up any further by preparing the next segment" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        std.sys.Fs.make_dir_all("/log")?
+        let l = Ledger.open("/log", 1, 4000)?
+        defer Ledger.close(move l)
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 6000 })
+        for _ in 0..3 {
+            assert (try l.prepare({ => true })) is .Err(_)
+            for f in std.sys.Fs.list("/log")? { assert f.name == "wal-1" }
+        }
+        // Whoever needs a new segment is refused, and that costs nothing most of the time.
+        let refused: u64 = 0
+        for n in 1..=100 { if (try log(l, 0, n)) is .Err(e) { assert e == .Exhausted; refused += 1; break } }
+        assert refused == 1 && std.sys.Fs.list("/log")?.len() == 1
+        // As soon as there is room, it goes on at once.
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+        l.prepare({ => true })?
+        let head = l.head(0)
+        l.write(Change.Log { partition: 0, head, first: 1, last: 1, entries: [encode_entry(entry(1))] })?
+        assert l.take_entries(0).is_empty()
+    }
+}

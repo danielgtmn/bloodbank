@@ -20,6 +20,8 @@ LOG = ["src/ledger_tests.blood", "src/journal_tests.blood", "src/engine_tests.bl
 RULES = ["src/raft/raft_tests.blood"]
 CONFIRM = ["src/confirm_tests.blood"]
 GROUPS = ["src/aggregate_tests.blood", "src/query_tests.blood"]
+ENGINE = ["src/engine_tests.blood", "-k", "every answer is true"]
+FAULTS = ["src/fault_tests.blood"]
 # name, file, old, new, tests
 MUTANTS = [
     ("raft: majority too small", RAFT, "count_bits(c.voters) / 2 + 1", "count_bits(c.voters) / 2", SIM),
@@ -42,7 +44,7 @@ MUTANTS = [
     ("raft: contradiction stays", RAFT, "r.log.truncate(at - r.base - 1)", "continue", SIM),
     ("raft: previous entry unchecked", RAFT, "|| (prev_index > r.base && r.term_at(prev_index) != prev_term)", "", SIM),
     ("raft: more committed than checked", RAFT, "std.num.min(commit, end)", "std.num.min(commit, r.last_index())", RULES),
-    ("raft: read without a majority", RAFT, "for read in r.reads { if read.id <= seen {", "for read in r.reads { if true {", SIM),
+    ("raft: read without a majority", RAFT, "for read in r.reads { if read.id <= seen {", "for read in r.reads { if true {", RULES),
     ("raft: read before the first own entry", RAFT, "    if r.role != .Leader || r.term_at(r.commit) != r.term { return .None }", "    if r.role != .Leader { return .None }", SIM),
     ("raft: agreement of a minority is enough", "raft/lead.blood", "Config { voters: l.voters }.quorum()", "Config { voters: l.voters }.quorum() - 1", SIM),
     ("raft: answers before the first own entry", "raft/lead.blood", " && r.term_at(r.commit) == r.term", "", SIM),
@@ -60,6 +62,7 @@ MUTANTS = [
     ("raft: wrong position after compaction", RAFT, "if i >= drop { kept.push(e) }", "if i > drop { kept.push(e) }", SIM),
     ("raft: missing data goes unnoticed", RAFT, "r.needs_snapshot[from] = r.next[from] <= r.base", "", SIM),
     ("raft: gap in the stream goes unnoticed", RAFT, "r.next[from] = std.num.max(r.matched[from] + 1, std.num.min(prev, index + 1))", "", SIM),
+    ("raft: entries for a server that needs all the data", RAFT, "while !r.needs_snapshot[to] && at <", "while at <", RULES),
     ("raft: no random waiting time", "raft/pace.blood", "ELECTION_TICKS + roll % ELECTION_TICKS", "ELECTION_TICKS", SIM),
     ("query: duplicate matches from arrays", "query.blood", "if in_range && std.bytes.cmp(other, key) is .Less { return false }", "", []),
     ("query: cut-off length of texts", "query.blood", "t.len() < INDEX_TEXT_BYTES", "t.len() <= INDEX_TEXT_BYTES", []),
@@ -83,6 +86,7 @@ MUTANTS = [
     ("query: long texts count as exact", "query.blood", "|| !exact(f.value) || f.op is", "|| f.op is", []),
     ("query: filters on other fields go unnoticed", "query.blood", "f.path.text != path.text || !exact", "!exact", []),
     ("split: copy of replaced data is used", "group.blood", "    if applied == b.applied { return .Some(state) }", "    if true { return .Some(state) }", SPLIT),
+    ("split: a copy without room leaves its remains", "group.blood", "        // Others need the room.\n        std.sys.Fs.remove_tree(path) ?? ()\n", "", SPLIT),
     ("split: leftovers stay visible", "partition.blood", "match read_text_key(doc_tail, 0) { .Some(pk) => own.contains(pk_hash(pk)), .None => false }", "true", SPLIT),
     ("split: outdated map goes unnoticed", "partition.blood", "    if !p.range.covers(expected) { fail moved() }\n    let own", "    let own", SPLIT),
     ("split: leftovers count while expiring", "partition.blood", "if is_own(own, key[13..]) { keys.push(key.to_vec()) }", "keys.push(key.to_vec())", SPLIT),
@@ -113,6 +117,14 @@ MUTANTS = [
     ("partition: leftovers in the index", "partition.blood", ".Less => { batch.delete(old[i]); i += 1 }", ".Less => { i += 1 }", []),
     ("partition: other partition keys", "partition.blood", "if std.bytes.starts_with(key[tail..], plan.tail)", "if true", []),
     ("partition: batch not rolled back", "partition.blood", ".Some(doc) => pending.docs.insert(key, doc)", ".Some(_) => {}", []),
+    ("fault: disk error becomes a result", "partition.blood", "if last is .Some(_) { if out[i] is", "if false { if out[i] is", FAULTS),
+    ("fault: changes stay in the log although nobody could apply them", "engine.blood", ".Err(err) => fail e.withdraw(partition, mut s, err) }", ".Err(_) => { s.stuck = true; fail unknown_outcome() } }", ENGINE),
+    ("fault: withdrawn changes stay in the log", "engine.blood", "first: 0, last: reached, entries: []", "first: 0, last: s.last + 1, entries: []", ENGINE),
+    ("log: unfinished segment stays on a full disk", "ledger.blood", "    if made is .Err(e) {\n        std.sys.Fs.remove(path) ?? ()\n", "    if made is .Err(e) {\n", LOG),
+    ("fault: written changes count as failed", "partition.blood", "while end < commands.len() && shares_sync(commands[end]) { end += 1 }", "end = commands.len()", FAULTS),
+    ("fault: unclear outcome counts as failed", "fault.blood", ".CommitUnknown => Fault { cause: .Some(e), ..unknown_outcome() }", ".CommitUnknown => Fault { cause: .Some(e), ..damaged_data() }", FAULTS),
+    ("partition: a restart forgets what to clean up", "partition.blood", "dead_bytes: dead, dead_stored: dead", "dead_bytes: 0, dead_stored: 0", FAULTS),
+    ("raft: busy leader without a sign of life", RAFT, "    if r.role != .Leader { return out }", "    return out", RULES),
     ("partition: group does not see itself", "partition.blood", "pending.docs.insert(key, next)", "", []),
 ]
 
@@ -182,6 +194,8 @@ if __name__ == "__main__":
     signal.signal(signal.SIGINT, stop_all)
     subprocess.run(["blood", "pkg", "fetch"], cwd=ROOT, env=ENV, check=True, capture_output=True)
     chosen = [m for m in MUTANTS if len(sys.argv) < 2 or sys.argv[1] in m[0]]
+    if not chosen:
+        sys.exit(f"No bug has \"{sys.argv[1]}\" in its name.")
     # If the tests already fail without a bug, "found" means nothing.
     plain = {tuple(m[4]): ("without a bug: " + " ".join(m[4] or ["engine"]), RAFT, "", "", m[4]) for m in chosen}
     with concurrent.futures.ThreadPoolExecutor(8) as pool:

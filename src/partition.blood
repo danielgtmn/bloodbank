@@ -3,6 +3,8 @@ namespace bloodbank
 
 /// From this size on, `kv` keeps values in separate files, which [[Part.reclaim]] cleans up.
 priv const BLOB_BYTES: u64 = 1024
+/// The number of overwritten bytes is stored again after this many more.
+priv const DEAD_STEP: u64 = 4_194_304
 /// A step reads at most this many keys before it releases the partition again.
 priv const STEP_KEYS: u64 = 256
 priv const STEP_DOCS: u64 = 1000
@@ -11,7 +13,7 @@ priv const EXPORT_KEYS: u64 = 5000
 priv const EXPORT_BYTES: u64 = 2_097_152
 /// A cleanup command removes at most this many keys or documents.
 priv const CLEAN_STEP: u64 = 1000
-/// A page ends as soon as its documents are this large.
+/// A page ends as soon as its documents are this large, or earlier with little memory, see [[page_share]].
 pub const PAGE_BYTES: u64 = 8_388_608
 
 @derive(Copy, Eq, Show)
@@ -74,7 +76,11 @@ pub linear struct Part {
     priv config: raft.Config
     /// Dropped collections. Writers that still knew them are turned away.
     priv dropped: Vec<u32>
+    /// Overwritten and deleted large values that still occupy the disk, and how much of that is stored.
     priv dead_bytes: u64
+    priv dead_stored: u64
+    /// How much `kv` may collect in memory.
+    priv buffer: u64
     /// Up to where `kv` had moved changes into tables when [[Part.map_tables]] last looked.
     priv mapped_to: u64
     /// The last log entry whose effects are in tables, as far as known. Tables are synced when they are made, so
@@ -100,17 +106,19 @@ priv fn encode_stored(d: Stored) -> std.bytes.Bytes {
 }
 
 priv fn decode_stored(raw: [u8]) -> Stored fails { Fault } {
-    if raw.len() < 16 { fail storage_fault(.Corrupt) }
-    let text = std.bytes.to_str(raw[16..]) catch { _ => fail storage_fault(.Corrupt) }
+    if raw.len() < 16 { fail damaged_data() }
+    let text = std.bytes.to_str(raw[16..]) catch { _ => fail damaged_data() }
     Stored { etag: u64_of(raw), expires: u64_of(raw[8..]), text }
 }
 
-pub fn Part.config(durability: kv.Durability) -> kv.Config { kv.Config { durability, blob_threshold: BLOB_BYTES } }
+pub fn Part.config(durability: kv.Durability, buffer: u64 = kv.DEFAULT_MEMTABLE_BYTES) -> kv.Config {
+    kv.Config { durability, blob_threshold: BLOB_BYTES, memtable_bytes: buffer }
+}
 
-pub fn Part.open(dir: str, durability: kv.Durability, hash_key: std.crypto.SipKey) -> Part
+pub fn Part.open(dir: str, durability: kv.Durability, hash_key: std.crypto.SipKey, buffer: u64 = kv.DEFAULT_MEMTABLE_BYTES) -> Part
     needs { std.sys.Fs } fails { kv.Error }
 {
-    let db = kv.KvDb.open_mapped(dir, Part.config(durability))?
+    let db = kv.KvDb.open_mapped(dir, Part.config(durability, buffer))?
     errdefer kv.KvDb.close_quiet(move db)
     let counter = match db.get(COUNTER_KEY)? { .Some(raw) => u64_of(raw), .None => 0 }
     let applied = match db.get(APPLIED_KEY)? {
@@ -118,8 +126,9 @@ pub fn Part.open(dir: str, durability: kv.Durability, hash_key: std.crypto.SipKe
         .None => Mark {}
     }
     let range = match db.get(RANGE_KEY)? { .Some(raw) => Range { first: u64_of(raw), last: u64_of(raw.view_of()[8..]) }, .None => Range {} }
+    let dead = match db.get(DEAD_KEY)? { .Some(raw) => u64_of(raw), .None => 0 }
     let dropped = [u32_of(entry.key.view_of()[1..]) for entry in db.scan_prefix([TAG_DROPPED])?]
-    Part { db: move db, durability, counter, applied, range, config: raft.Config {}, dropped, dead_bytes: 0, mapped_to: db.stats().flushed_seq, stored: 0, fresh: Set.new(), hash_key }
+    Part { db: move db, durability, counter, applied, range, config: raft.Config {}, dropped, dead_bytes: dead, dead_stored: dead, buffer, mapped_to: db.stats().flushed_seq, stored: 0, fresh: Set.new(), hash_key }
 }
 
 pub fn Part.close(move p: Part) needs { std.sys.Fs } {
@@ -127,6 +136,8 @@ pub fn Part.close(move p: Part) needs { std.sys.Fs } {
     kv.KvDb.close_quiet(move db)
 }
 
+/// Whether changes are still possible. After most write errors `kv` refuses them until it is opened again.
+pub fn Part.is_usable(p: Part) -> bool { !p.db.is_poisoned() }
 pub fn Part.applied(p: Part) -> Mark { p.applied }
 pub fn Part.stored(p: Part) -> u64 { p.stored }
 pub fn Part.counter(p: Part) -> u64 { p.counter }
@@ -157,7 +168,7 @@ pub fn moved() -> Fault { Fault { status: 503, code: "partition_moved", message:
 /// The cluster map. Only in the partition that manages it.
 pub fn Part.map(mut p: Part) -> Option<Topology> needs { std.sys.Fs } fails { Fault } {
     let .Some(raw) = (p.db.get(MAP_KEY) catch { e => fail storage_fault(e) }) else { return .None }
-    let t = try { std.json.decode<Topology>(std.bytes.to_str(raw)?)? } catch { _ => fail storage_fault(.Corrupt) }
+    let t = try { std.json.decode<Topology>(std.bytes.to_str(raw)?)? } catch { _ => fail damaged_data() }
     .Some(t)
 }
 
@@ -178,7 +189,9 @@ priv fn Part.load(mut p: Part, key: [u8]) -> Option<Stored> needs { std.sys.Fs }
 /// Runs commands in order and writes them with a single sync if possible. A rejected command does not
 /// affect the others. If writing itself fails, it is unclear how much of it took effect.
 ///
-/// In a cluster, `last` is the log entry of the last command; the first one is earlier accordingly.
+/// `last` is the log entry of the last command; the first one is earlier accordingly. If there is one, an error
+/// of the own disk must never become the result of a command: other servers, or this one when it repeats the log
+/// after a crash, would get a different result. Then all commands fail that are not part of `applied` yet.
 pub fn Part.execute(mut p: Part, commands: [Option<Command>], last: Option<Mark>) -> Vec<Result<Outcome, Fault>>
     needs { std.sys.Fs } fails { kv.Error }
 {
@@ -207,10 +220,35 @@ pub fn Part.execute(mut p: Part, commands: [Option<Command>], last: Option<Mark>
                 before = p.counter
             }
         }
+        if last is .Some(_) { if out[i] is .Err(Fault { cause: .Some(e), .. }) {
+            p.counter = before
+            fail e
+        } }
     }
     p.flush_group(mut pending, last, before)?
     out
 }
+
+/// Runs commands without a log. If writing fails, only those commands fail that were not written yet:
+/// a client that is told "nothing has changed" has to be able to rely on that.
+pub fn Part.execute_alone(mut p: Part, commands: [Option<Command>]) -> Vec<Result<Outcome, Fault>> needs { std.sys.Fs } {
+    let out: Vec<Result<Outcome, Fault>> = Vec.with_capacity(commands.len())
+    let at: u64 = 0
+    while at < commands.len() {
+        // Documents share a sync. Everything else is written on its own anyway.
+        let end = at
+        while end < commands.len() && shares_sync(commands[end]) { end += 1 }
+        if end == at { end = at + 1 }
+        match move (try p.execute(commands[at..end], .None)) {
+            .Ok(all) => for r in all { out.push(r.clone()) }
+            .Err(e) => for _ in at..end { out.push(.Err(storage_fault(e))) }
+        }
+        at = end
+    }
+    out
+}
+
+priv fn shares_sync(c: Option<Command>) -> bool { c is .None | .Some(.Write(_)) | .Some(.Restore(_)) }
 
 priv fn Part.flush_group(mut p: Part, mut pending: Pending, mark: Option<Mark>, before: u64) needs { std.sys.Fs } fails { kv.Error } {
     let batch = std.mem.replace(mut pending.batch, kv.WriteBatch.new())
@@ -225,11 +263,16 @@ priv fn Part.write(mut p: Part, mut batch: kv.WriteBatch, mark: Option<Mark>, be
     if mark is .Some(m) {
         batch.put(APPLIED_KEY, pair(m.index, m.term))
     }
+    // Without this, a server that restarts often would never clean up.
+    let dead = p.dead_bytes
+    let note = dead >= p.dead_stored + DEAD_STEP
+    if note { batch.put(DEAD_KEY, u64_bytes(dead)) }
     if batch.is_empty() { return }
     p.commit(batch, p.durability) catch { e => {
         p.counter = before
         fail e
     } }
+    if note { p.dead_stored = dead }
     if mark is .Some(m) { p.applied = m }
 }
 
@@ -256,7 +299,7 @@ priv fn Part.map_tables(mut p: Part, again: bool = false) needs { std.sys.Fs } {
 }
 
 /// How full the memory of `kv` is, in percent. At 100, the next change first has to move it into a table.
-pub fn Part.memory_used(p: Part) -> u64 { p.db.stats().mem_bytes * 100 / kv.DEFAULT_MEMTABLE_BYTES }
+pub fn Part.memory_used(p: Part) -> u64 { p.db.stats().mem_bytes * 100 / p.buffer }
 
 /// Moves what is in memory into a table, before a change has to wait for it.
 pub fn Part.store(mut p: Part) needs { std.sys.Fs } fails { kv.Error } {
@@ -487,7 +530,7 @@ priv fn examine(own: Range, q: Query, c: Collection, plan: Plan, key: [u8], doc_
     let grouped = match q.grouping { .Some(g) => g.reads_fields(), .None => false }
     let unsure = q.filters.len() > 0 && !plan.is_exact
     if unsure || q.order is .Some(_) || grouped {
-        v = std.json.Value.parse(doc.text) catch { _ => fail storage_fault(.Corrupt) }
+        v = std.json.Value.parse(doc.text) catch { _ => fail damaged_data() }
         if unsure && (!q.matches(v) || !plan.is_first_entry(c, v, key)) { return .None }
         if q.order is .Some(o) { sort_key = o.key(v, doc_tail) }
     }
@@ -500,7 +543,7 @@ priv fn examine(own: Range, q: Query, c: Collection, plan: Plan, key: [u8], doc_
 
 /// Reads from `from` and stops after `room` hits or a fixed amount of work, so that writers get to the
 /// partition in between. For groups, `room` is their size in bytes.
-pub fn Part.read(mut p: Part, q: Query, c: Collection, plan: Plan, from: [u8], room: u64, now: u64, expected: Range = Range {}) -> Step.Page
+pub fn Part.read(mut p: Part, q: Query, c: Collection, plan: Plan, from: [u8], room: u64, now: u64, expected: Range = Range {}, most: u64 = PAGE_BYTES) -> Step.Page
     needs { std.sys.Fs } fails { Fault }
 {
     if !p.range.covers(expected) { fail moved() }
@@ -523,7 +566,7 @@ pub fn Part.read(mut p: Part, q: Query, c: Collection, plan: Plan, from: [u8], r
                     .Ok(.None) => {}
                     .Err(fault) => broken = .Some(fault.clone())
                 }
-                let full = std.num.max(page.hits.len(), groups.bytes()) >= room || bytes >= PAGE_BYTES || page.docs_read >= STEP_DOCS || broken is .Some(_)
+                let full = std.num.max(page.hits.len(), groups.bytes()) >= room || bytes >= most || page.docs_read >= STEP_DOCS || broken is .Some(_)
                 if full { page.next = .Some(after_key(key)) }
                 !full
             }?
@@ -549,16 +592,16 @@ pub fn Part.read(mut p: Part, q: Query, c: Collection, plan: Plan, from: [u8], r
     let raw = std.bytes.Bytes.new()
     let bytes: u64 = 0
     for key in keys {
-        let .Some(doc_at) = doc_key_of_index(key) else { fail storage_fault(.Corrupt) }
+        let .Some(doc_at) = doc_key_of_index(key) else { fail damaged_data() }
         raw.clear()
         let found = p.db.get_into(doc_at, mut raw) catch { e => fail storage_fault(e) }
-        if !found { fail storage_fault(.Corrupt) }
+        if !found { fail damaged_data() }
         page.docs_read += 1
         if move examine(own, q, c, plan, key, doc_at.view_of()[5..], raw.view_of(), now, mut groups)? is .Some(hit) {
             bytes += hit.text.len()
             page.hits.push(move hit)
         }
-        if std.num.max(page.hits.len(), groups.bytes()) >= room || bytes >= PAGE_BYTES {
+        if std.num.max(page.hits.len(), groups.bytes()) >= room || bytes >= most {
             page.next = .Some(after_key(key))
             break
         }
@@ -569,7 +612,7 @@ pub fn Part.read(mut p: Part, q: Query, c: Collection, plan: Plan, from: [u8], r
 
 /// Documents whose last change is after `after`, in the order of the changes. `next` is the counter to
 /// continue from.
-pub fn Part.changes(mut p: Part, collection: u32, after: u64, room: u64, now: u64, expected: Range = Range {}) -> Step.Page needs { std.sys.Fs } fails { Fault } {
+pub fn Part.changes(mut p: Part, collection: u32, after: u64, room: u64, now: u64, expected: Range = Range {}, most: u64 = PAGE_BYTES) -> Step.Page needs { std.sys.Fs } fails { Fault } {
     if !p.range.covers(expected) { fail moved() }
     let page = Step.Page {}
     if p.dropped.contains(collection) { return page }
@@ -588,14 +631,14 @@ pub fn Part.changes(mut p: Part, collection: u32, after: u64, room: u64, now: u6
         page.keys_read += 1
         let key = collection_prefix(TAG_DOC, collection)
         key.push_bytes(one.1)
-        let .Some(doc) = p.load(key.view_of())? else { fail storage_fault(.Corrupt) }
+        let .Some(doc) = p.load(key.view_of())? else { fail damaged_data() }
         // The counter also moves past expired documents, otherwise every call would read them again.
         page.next = .Some(u64_bytes(one.0))
         if doc.is_expired(now) || !is_own(expected, one.1) { continue }
         page.docs_read += 1
         bytes += doc.text.len()
         page.hits.push(Hit { text: with_etag(doc.text, doc.etag) })
-        if bytes >= PAGE_BYTES { break }
+        if bytes >= most { break }
     }
     page
 }
@@ -617,7 +660,7 @@ priv fn Part.expire(mut p: Part, c: Collection, now: u64, mut batch: kv.WriteBat
         let tail = key.view_of()[13..]
         let at = collection_prefix(TAG_DOC, c.id)
         at.push_bytes(tail)
-        let .Some(doc) = p.load(at.view_of())? else { fail storage_fault(.Corrupt) }
+        let .Some(doc) = p.load(at.view_of())? else { fail damaged_data() }
         let v = std.json.Value.parse(doc.text) ?? std.json.Value.Null
         let pk = single_text(v, c.pk_path) ?? ""
         let id = text_field(v, "id")? ?? ""
@@ -769,7 +812,7 @@ pub fn Part.read_pinned(mut p: Part, snap: kv.Snapshot, from: [u8], max_entries:
     }?
     let to: Option<[u8]> = match end { .Some(k) => .Some(k.view_of()), .None => .None }
     let out: Vec<(Vec<u8>, Vec<u8>)> = []
-    for e in p.db.scan_at(.Some(from), to, snap)? { out.push((e.key.clone(), e.value.clone())) }
+    for e in p.db.scan_at(.Some(from), to, snap)? { if e.key.view_of() != DEAD_KEY { out.push((e.key.clone(), e.value.clone())) } }
     (out, end)
 }
 
@@ -815,13 +858,18 @@ pub fn Part.read_export(mut p: Part, snap: kv.Snapshot, range: Range, known: u32
     }
 }
 
-/// Cleans up overwritten large documents once at least `min_dead` bytes have accumulated.
-pub fn Part.reclaim(mut p: Part, min_dead: u64) -> u64 needs { std.sys.Fs } fails { kv.Error } {
-    if p.dead_bytes < min_dead { return 0 }
-    // Only after compaction does the storage notice that nobody needs the old values any more.
+/// Cleans up overwritten large documents once at least `min_dead` bytes have accumulated. Returns whether it
+/// did.
+pub fn Part.reclaim(mut p: Part, min_dead: u64) -> bool needs { std.sys.Fs } fails { kv.Error } {
+    if p.dead_bytes < min_dead { return false }
+    // Only compaction notices that nobody needs the old values any more. It also removes them.
     p.db.compact()?
+    let batch = kv.WriteBatch.new()
+    batch.put(DEAD_KEY, u64_bytes(0))
+    // If this gets lost, cleaning up merely happens once too often.
+    p.db.write_batch_with(batch, .Async)?
     p.dead_bytes = 0
-    let freed = p.db.blob_gc(30)?
+    p.dead_stored = 0
     p.map_tables(true)
-    freed
+    true
 }

@@ -61,7 +61,7 @@ priv struct Solo {
     base: u64 = 0
     /// How much has been logged since `base`.
     bytes: u64 = 0
-    /// An entry was logged but could not be applied. A restart catches up on it.
+    /// The partition takes no more changes until a restart: its files or what is in the log are unclear.
     stuck: bool = false
 }
 
@@ -90,6 +90,16 @@ pub struct Lane {
     storing: std.sync.Atomic<bool>
     /// The other half of a split is being copied, see [[Engine.run_builder]].
     building: std.sync.Atomic<bool>
+    /// The last attempt to do so failed, usually for lack of room.
+    unbuilt: std.sync.Atomic<bool>
+    pulse: std.sync.Mutex<Pulse>
+}
+
+/// What shows the others that the leader is still there.
+pub struct Pulse {
+    pub messages: Vec<raft.Message> = []
+    /// When the thread of the group last had time to say so itself.
+    pub at: u64 = 0
 }
 
 priv struct Inbound { from: u64, ticket: Ticket, request: Request }
@@ -106,6 +116,8 @@ pub struct Engine {
     priv cluster: Cluster
     priv peers: Peers
     priv waiters: Waiters
+    /// Log entries from others that have not been looked at yet.
+    waiting: Backlog
     priv inbound: std.sync.Channel<Inbound>
     priv shipments: std.sync.Channel<Shipment>
     /// Changes to the map that partition leaders ask for.
@@ -115,8 +127,15 @@ pub struct Engine {
     priv exports: std.sync.Mutex<Vec<Export>>
     priv ledger: Ledger
     priv hash_key: std.crypto.SipKey
+    /// How much a partition may collect in memory, and how much its log may occupy there.
+    priv buffer: u64
+    priv log_bytes: u64
+    priv page_bytes: u64
+    pub allowance: Allowance
     /// Why this server must not continue.
     priv broken: std.sync.Mutex<Option<str>>
+    /// What whoever runs this server should know, although it goes on.
+    priv notice: std.sync.Mutex<Option<str>>
     priv durability: kv.Durability
 }
 
@@ -127,6 +146,8 @@ pub struct EngineOptions {
     /// Size of the files of the log. They are created at their full size.
     pub segment_bytes: u64 = 1_048_576
     pub cluster: Cluster = Cluster {}
+    /// What the server may use in total. See `memory.blood`.
+    pub memory: u64 = PLENTY
 }
 
 /// Why a data folder cannot be opened.
@@ -142,7 +163,7 @@ pub enum Level {
 }
 
 priv fn open_fault(what: str, e: kv.Error) -> OpenFault {
-    OpenFault { message: if e == .Locked { "$what is in use by another process." } else { "Cannot open $what ($e)." } }
+    OpenFault { message: if e == .Locked { "$what is in use by another process." } else if e == .Io || e == .Exhausted { "Cannot open $what. The disk may be full or damaged ($e)." } else { "Cannot open $what ($e)." } }
 }
 
 /// Reads the layout of the data folder, or fixes it before there are any partitions.
@@ -190,7 +211,8 @@ priv fn current_state(dir: str, partition: u64, ledger: Ledger) -> u64 needs { s
 
 priv fn close_lanes(move lanes: Vec<Lane>) needs { std.sys.Fs } {
     Vec.drain_with<Lane>(move lanes) { move lane =>
-        let Lane { part, queue, solo, events, leader: _, term: _, lead, active: _, wanted: _, trim, incoming, misses: _, storing: _, building: _ } = move lane
+        let Lane { part, queue, solo, events, leader: _, term: _, lead, active: _, wanted: _, trim, incoming, misses: _, storing: _, building: _, unbuilt: _, pulse } = move lane
+        let _ = std.sync.Mutex.into_inner<Pulse>(move pulse)
         let _ = std.sync.Mutex.into_inner<Option<Vec<u8>>>(move trim)
         let _ = std.sync.Mutex.into_inner<Queue>(move queue)
         let _ = std.sync.Mutex.into_inner<Solo>(move solo)
@@ -214,6 +236,14 @@ pub fn Engine.open(dir: str, options: EngineOptions = EngineOptions {}) -> Engin
     let ledger = Ledger.open(log_dir, meta + 1, options.segment_bytes) catch { e => fail open_fault("the log", e) }
     errdefer Ledger.close(move ledger)
     let map = Topology.initial(options.cluster.servers, layout.partitions, meta)
+    let held = layout.partitions
+    if clustered {
+        // After splits there are more than in the beginning.
+        let logs: u64 = 0
+        for i in 0..meta { if ledger.has_log(i) { logs += 1 } }
+        held = std.num.max(held, logs)
+    }
+    let buffer = buffer_share(options.memory, held)
     let lanes = Vec.new_linear<Lane>()
     errdefer close_lanes(move lanes)
     let template = false
@@ -227,13 +257,13 @@ pub fn Engine.open(dir: str, options: EngineOptions = EngineOptions {}) -> Engin
             let blank = clustered && !ledger.has_log(i) && !starts_with(map, i, options.cluster.me)
             if blank && !std.sys.Fs.exists(std.path.join(path, "CURRENT"))? { make_blank(dir, path, mut template)? }
             // The log is durable, and the data can be rebuilt from it.
-            let part = match move (try Part.open(path, .Async, hash_key)) {
+            let part = match move (try Part.open(path, .Async, hash_key, buffer)) {
                 .Ok(open) => open
                 .Err(e) => {
                     if !blank { fail e }
                     // A crash may have left it incomplete, and there is nothing in it.
                     make_blank(dir, path, mut template)?
-                    Part.open(path, .Async, hash_key)?
+                    Part.open(path, .Async, hash_key, buffer)?
                 }
             }
             let ready = try prepare_part(mut part, ledger, map, i, options.cluster, mut solo)
@@ -261,15 +291,16 @@ pub fn Engine.open(dir: str, options: EngineOptions = EngineOptions {}) -> Engin
             wanted: std.sync.Atomic.new<bool>(has_log)
             trim: std.sync.Mutex.new<Option<Vec<u8>>>(.None)
             incoming: std.sync.Mutex.new<Incoming>(Incoming.none())
-            misses: std.sync.Atomic.new<u64>(0), storing: std.sync.Atomic.new<bool>(false), building: std.sync.Atomic.new<bool>(false)
+            misses: std.sync.Atomic.new<u64>(0), storing: std.sync.Atomic.new<bool>(false), building: std.sync.Atomic.new<bool>(false), unbuilt: std.sync.Atomic.new<bool>(false)
+            pulse: std.sync.Mutex.new<Pulse>(Pulse {})
         })
     }
     let e = Engine {
         dir: dir.clone(), lanes: move lanes, map: std.sync.Mutex.new<Topology>(map)
         catalog: std.sync.Mutex.new<std.SecureMap<str, Collection>>(std.SecureMap.with_key(hash_key))
-        cluster: options.cluster.clone(), peers: Peers.new(options.cluster), waiters: Waiters.new()
+        cluster: options.cluster.clone(), peers: Peers.new(options.cluster), waiters: Waiters.new(), waiting: Backlog.new()
         inbound: std.sync.Channel.new<Inbound>(4096), shipments: std.sync.Channel.new<Shipment>(256), chores: std.sync.Channel.new<MapChange>(256), builds: std.sync.Channel.new<Build>(MAX_CLUSTER_PARTITIONS)
-        exports: std.sync.Mutex.new<Vec<Export>>(Vec.new_linear<Export>()), ledger: move ledger, hash_key, broken: std.sync.Mutex.new<Option<str>>(.None), durability: options.durability
+        exports: std.sync.Mutex.new<Vec<Export>>(Vec.new_linear<Export>()), ledger: move ledger, hash_key, buffer, log_bytes: log_share(options.memory, held), page_bytes: page_share(options.memory), allowance: Allowance.new(options.memory), broken: std.sync.Mutex.new<Option<str>>(.None), notice: std.sync.Mutex.new<Option<str>>(.None), durability: options.durability
     }
     e.reload_catalog()
     // A crash may have interrupted the cleanup after a split.
@@ -360,7 +391,7 @@ priv fn prepare_part(mut part: Part, ledger: Ledger, map: Topology, id: u64, clu
 pub fn Engine.close(move e: Engine) needs { std.sys.Net, std.sys.Fs } {
     e.release_exports { _ => true }
     if !e.clustered() { for i in 0..e.lanes.len_linear() { e.let_go(i) ?? () } }
-    let Engine { exports, lanes, catalog, peers, waiters, inbound, shipments, chores, builds, broken, ledger, map, .. } = move e
+    let Engine { exports, lanes, catalog, peers, waiters, inbound, shipments, chores, builds, broken, notice, ledger, map, .. } = move e
     let _ = std.sync.Mutex.into_inner<Topology>(move map)
     std.sync.Channel.release<MapChange>(move chores)
     std.sync.Channel.release<Build>(move builds)
@@ -368,6 +399,7 @@ pub fn Engine.close(move e: Engine) needs { std.sys.Net, std.sys.Fs } {
     Vec.drain_with<Export>(std.sync.Mutex.into_inner<Vec<Export>>(move exports)) { move one => wait_for_close(Export.into_snapshot(move one)) }
     let _ = std.sync.Mutex.into_inner<std.SecureMap<str, Collection>>(move catalog)
     let _ = std.sync.Mutex.into_inner<Option<str>>(move broken)
+    let _ = std.sync.Mutex.into_inner<Option<str>>(move notice)
     std.sync.Channel.release<Inbound>(move inbound)
     std.sync.Channel.release<Shipment>(move shipments)
     Peers.close(move peers)
@@ -412,8 +444,17 @@ pub fn Engine.start_trim(e: Engine, partition: u64) { e.lanes[partition].trim.wi
 
 /// Keeps the log supplied with empty segments until `stop` is set.
 pub fn Engine.tend_log(e: Engine, stop: std.sync.WaitFlag) needs { std.sys.Fs } {
-    // If this fails, whoever needs the segment creates it and reports the error.
-    while !stop.wait_timeout(50_000_000) { if e.ledger.needs_segment() { e.ledger.prepare({ => !stop.wait_timeout(PREPARE_PAUSE_NS) }) ?? () } }
+    // If this fails, whoever needs the segment creates it and reports the error. On a full disk every attempt
+    // first fills what is left, so the pauses grow up to ten seconds.
+    let pause: u64 = 1
+    let left: u64 = 1
+    while !stop.wait_timeout(50_000_000) {
+        left -= 1
+        if left > 0 { continue }
+        let fine = !e.ledger.needs_segment() || (try e.ledger.prepare({ => !stop.wait_timeout(PREPARE_PAUSE_NS) })) is .Ok(_)
+        pause = if fine { 1 } else { std.num.min(pause * 2, 200) }
+        left = pause
+    }
 }
 
 /// Moves the data of partitions into tables until `stop` is set, one after the other. That takes a few syncs and
@@ -454,23 +495,25 @@ pub fn Engine.store(e: Engine, partition: u64) -> bool needs { std.sys.Fs } {
     done
 }
 pub fn Lane.is_building(lane: Lane) -> bool { lane.building.load(.Acquire) }
+/// Whether copying has failed since the last question.
+pub fn Lane.take_unbuilt(lane: Lane) -> bool { lane.unbuilt.swap(false, .AcqRel) }
+pub fn Lane.set_unbuilt(lane: Lane) { lane.unbuilt.store(true, .Release) }
 pub fn Lane.set_building(lane: Lane, on: bool) { lane.building.store(on, .Release) }
 pub fn Lane.is_storing(lane: Lane) -> bool { lane.storing.load(.Acquire) }
 priv fn Lane.set_storing(lane: Lane, on: bool) { lane.storing.store(on, .Release) }
 
 /// Stops the server: continuing could corrupt data.
 pub fn Engine.fail_stop(e: Engine, why: str) { e.broken.with { mut b => if b is .None { b = .Some(why.clone()) } } }
+pub fn Engine.set_notice(e: Engine, what: str) { e.notice.with { mut n => n = .Some(what.clone()) } }
+pub fn Engine.take_notice(e: Engine) -> Option<str> { e.notice.with { mut n => std.mem.take(mut n) } }
 pub fn Engine.broken(e: Engine) -> Option<str> { e.broken.with { mut b => b.clone() } }
 
 // Commands and reads for a partition
 
-priv fn unknown_outcome() -> Fault {
-    Fault { status: 504, code: "outcome_unknown", message: "No confirmation received. The change may still have taken effect; check before you repeat it." }
-}
 priv fn no_leader() -> Fault {
     Fault { status: 503, code: "no_leader", message: "No server is in charge of this data right now. Nothing has happened, try again in a moment." }
 }
-priv fn busy() -> Fault {
+pub fn busy() -> Fault {
     Fault { status: 503, code: "overloaded", message: "Too many requests at once. Nothing has happened, try again in a moment." }
 }
 
@@ -546,7 +589,7 @@ priv fn Engine.log_and_apply(e: Engine, partition: u64, mut s: Solo, commands: V
     needs { std.sys.Fs } fails { Fault }
 {
     if s.stuck { fail storage_fault(.Poisoned) }
-    if e.durability == .Async { return e.lanes[partition].part.with { mut p => p.execute(commands, .None) catch { err => fail storage_fault(err) } } }
+    if e.durability == .Async { return e.lanes[partition].part.with { mut p => p.execute_alone(commands) } }
     let first = s.last + 1
     let last = s.last + commands.len()
     let entries: Vec<Vec<u8>> = []
@@ -564,13 +607,8 @@ priv fn Engine.log_and_apply(e: Engine, partition: u64, mut s: Solo, commands: V
             fail unknown_outcome()
         }
     }
-    let (results, stored) = e.lanes[partition].part.with { mut p =>
-        let out = p.execute(commands, .Some(Mark { index: last, term: 1 })) catch { _ => {
-            s.stuck = true
-            fail unknown_outcome()
-        } }
-        (out, p.stored())
-    }
+    let (applied, stored) = e.lanes[partition].part.with { mut p => (try p.execute(commands, .Some(Mark { index: last, term: 1 })), p.stored()) }
+    let results = match move applied { .Ok(all) => all, .Err(err) => fail e.withdraw(partition, mut s, err) }
     s.last = last
     s.bytes += size
     if stored > s.base {
@@ -578,10 +616,29 @@ priv fn Engine.log_and_apply(e: Engine, partition: u64, mut s: Solo, commands: V
         s.base = stored
         s.bytes = 0
     }
-    if s.bytes >= LOG_BYTES || e.ledger.is_crowded_by(partition) {
-        if (try e.shorten_log(partition, mut s)) is .Err(_) { s.stuck = true }
+    if s.bytes >= e.log_bytes || e.ledger.is_crowded_by(partition) {
+        // If that fails, the log still has everything, and the next change tries again.
+        e.shorten_log(partition, mut s) ?? ()
     }
     results
+}
+
+/// The log already has changes that the data could not follow, usually because the disk is full. Takes them out
+/// of the log again. Otherwise the next start would fail at the same place, even for reading, and nobody could
+/// be told whether the changes count. Returns what to answer.
+priv fn Engine.withdraw(e: Engine, partition: u64, mut s: Solo, err: kv.Error) -> Fault needs { std.sys.Fs } {
+    let (reached, usable) = e.lanes[partition].part.with { mut p => (p.applied().index, p.is_usable()) }
+    let head = Head { term: 1, base: s.base, base_term: 1 }
+    // In doubt the data may have them after all.
+    if err == .CommitUnknown || (try e.ledger.write(Change.Log { partition, head, first: 0, last: reached, entries: [] })) is .Err(_) {
+        s.stuck = true
+        return unknown_outcome()
+    }
+    s.stuck = !usable
+    // Some commands of the group may have been written before it failed.
+    let partly = reached != s.last
+    s.last = reached
+    if partly { unknown_outcome() } else { storage_fault(err) }
 }
 
 /// Stores the data itself, so that its part of the log is no longer needed.
@@ -593,7 +650,7 @@ priv fn Engine.shorten_log(e: Engine, partition: u64, mut s: Solo) needs { std.s
     s.bytes = 0
 }
 
-/// Before a proper stop, so that the next start has nothing to catch up on.
+/// Also before a proper stop, so that the next start has nothing to catch up on.
 priv fn Engine.let_go(e: Engine, partition: u64) needs { std.sys.Fs } fails { kv.Error } {
     e.lanes[partition].solo.with { mut s => if !s.stuck { e.shorten_log(partition, mut s)? } }
 }
@@ -727,7 +784,7 @@ priv fn Engine.answer(e: Engine, partition: u64, ask: Ask) -> Reply needs { std.
             }
             .Changes { collection, after, room, range } => e.lanes[partition].part.with { mut p =>
                 e.check_filled(p)?
-                .Page { page: p.changes(collection, after, room, now, range)?, counter: p.counter() }
+                .Page { page: p.changes(collection, after, room, now, range, e.page_bytes)?, counter: p.counter() }
             }
             .Pin { first, known } => e.pin_export(partition, first, known)?
             .Catalog => .Catalog([c.encode() for c in e.lanes[partition].part.with { mut p => p.collections()? }])
@@ -752,7 +809,7 @@ priv fn Engine.answer_groups(e: Engine, partition: u64, q: Query, g: Grouping, c
         let (page, counter) = e.lanes[partition].part.with { mut p =>
             if p.applied().index < applied { fail moved() }
             applied = p.applied().index
-            (p.read(q, c, plan, at, room, now, range)?, p.counter())
+            (p.read(q, c, plan, at, room, now, range, e.page_bytes)?, p.counter())
         }
         all.keys_read += page.keys_read
         all.docs_read += page.docs_read
@@ -778,10 +835,13 @@ priv fn Engine.read_own(e: Engine, partition: u64, c: Collection, q: Query, plan
 {
     let now = wall_ms()
     if q.grouping is .Some(g) { return e.answer_groups(partition, q, g, c, plan, from.to_vec(), room, now, range)? }
-    e.lanes[partition].part.with { mut p =>
+    let (page, counter) = e.lanes[partition].part.with { mut p =>
         e.check_filled(p)?
-        .Page { page: p.read(q, c, plan, from, room, now, range)?, counter: p.counter() }
+        (p.read(q, c, plan, from, room, now, range, e.page_bytes)?, p.counter())
     }
+    // Whoever sorts asks all partitions at once. They must not all send everything they have.
+    q.keep_best(mut page.hits)
+    .Page { page, counter }
 }
 
 /// Reads from a partition, as up to date as requested.
@@ -1210,12 +1270,22 @@ pub fn Engine.query(e: Engine, c: Collection, q: Query, f: Freshness = .Strong) 
             out.documents.push(hit.text)
         }
         if !more { break }
-        if out.documents.len() >= q.limit || bytes >= PAGE_BYTES {
+        if out.documents.len() >= q.limit || bytes >= e.page_bytes {
             out.continuation = .Some(Position { at: cur.at, marks: cur.marks.clone() }.encode(q.fingerprint))
             break
         }
     }
     out
+}
+
+/// How many hits a page needs while sorting: one more, to know whether anything follows.
+priv fn Query.sorted_room(q: Query) -> u64 { q.limit + 1 }
+
+/// If the query sorts: leaves out what earlier pages had and what cannot be on this one.
+pub fn Query.keep_best(q: Query, mut hits: Vec<Hit>) {
+    let .Some(o) = q.order else { return }
+    if q.start is .Some(s) { if s.marks.len() > 0 { hits.retain { h => o.cmp(s.marks[0].1, h.sort_key) is .Less } } }
+    let _ = keep_first(mut hits, o, q.sorted_room())
 }
 
 /// Only keeps what fits on the page during the scan. Every page reads all candidates again.
@@ -1224,16 +1294,12 @@ priv fn Engine.query_sorted(e: Engine, c: Collection, q: Query, o: Order, plan: 
 {
     let best: Vec<Hit> = []
     let bytes: u64 = 0
-    // One more than the page, to know whether anything follows.
-    let keep = q.limit + 1
-    let after: Option<Vec<u8>> = .None
-    if q.start is .Some(s) { if s.marks.len() > 0 { after = .Some(s.marks[0].1.clone()) } }
+    let keep = q.sorted_room()
     let early = Early {}
     if e.clustered() && f is .Strong { early = e.read_early(c, q, plan, cur, std.u64.MAX) }
     loop {
         let (page, more) = e.read_next(c, q, plan, mut cur, std.u64.MAX, f, mut early, mut out)?
         for hit in page.hits {
-            if after is .Some(key) { if !(o.cmp(key, hit.sort_key) is .Less) { continue } }
             bytes += hit.text.len()
             best.push(hit.clone())
         }
@@ -1247,7 +1313,7 @@ priv fn Engine.query_sorted(e: Engine, c: Collection, q: Query, o: Order, plan: 
     let sent: u64 = 0
     let last: Vec<u8> = []
     for hit in best {
-        if out.documents.len() >= q.limit || sent >= PAGE_BYTES {
+        if out.documents.len() >= q.limit || sent >= e.page_bytes {
             out.continuation = .Some(Position { at: 0, marks: [(0, last)] }.encode(q.fingerprint))
             return
         }
@@ -1278,7 +1344,7 @@ priv fn Engine.query_groups(e: Engine, c: Collection, q: Query, g: Grouping, pla
     let last: Vec<u8> = []
     // One more than the page, to know whether anything follows.
     for one in groups.first(g, after, q.limit + 1) {
-        if out.documents.len() >= q.limit || sent >= PAGE_BYTES {
+        if out.documents.len() >= q.limit || sent >= e.page_bytes {
             out.continuation = .Some(Position { at: 0, marks: [(0, last)] }.encode(q.fingerprint))
             return
         }
@@ -1316,7 +1382,7 @@ pub fn Engine.changes(e: Engine, c: Collection, mut at: Session, limit: u64) -> 
         // then always means that it did not exist when the position was made.
         at.inherit(all)
         for p in all {
-            while complete && out.documents.len() < limit && bytes < PAGE_BYTES {
+            while complete && out.documents.len() < limit && bytes < e.page_bytes {
                 let room = limit - out.documents.len()
                 match move (try { out.take_page(p.id, e.read(p.id, .Changes { collection: c.id, after: at.floor(p.id), room, range: p.range }, .Strong)?)? }) {
                     .Ok(page) => {
@@ -1414,7 +1480,7 @@ pub fn Engine.maintain(e: Engine, stop: std.sync.WaitFlag, reclaim_bytes: u64 = 
     let now = wall_ms()
     let all = [p.id for p in e.placements()]
     for i in all {
-        if stop.is_set() { return }
+        if stop.is_set() || e.broken() is .Some(_) { return }
         if e.leads(i) {
             for c in expiring {
                 if !e.lanes[i].part.with({ mut p => p.has_expired(c.id, now)? }) { continue }

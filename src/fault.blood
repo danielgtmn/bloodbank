@@ -9,6 +9,9 @@ pub struct Fault {
     pub code: str
     pub message: str
     pub operation: Option<u64> = .None
+    /// Set if the disk of this server is to blame and not the request. Another server may get a different
+    /// result. Not sent to others.
+    pub cause: Option<kv.Error> = .None
 }
 
 pub fn bad_request(message: str) -> Fault { Fault { status: 400, code: "bad_request", message: message.clone() } }
@@ -21,15 +24,31 @@ pub fn no_document() -> Fault {
     Fault { status: 404, code: "document_not_found", message: "There is no document with this id under this partition key." }
 }
 
-/// Errors from the storage layer. After `Poisoned` and `CommitUnknown` the partition accepts no more
-/// changes until a restart, because it is unclear what is on disk.
+/// Errors from the storage layer. After most write errors the partition accepts no more changes until a
+/// restart, because it is unclear what is on disk.
 pub fn storage_fault(e: kv.Error) -> Fault {
     match e {
-        .Poisoned | .CommitUnknown => Fault {
+        // The change is in the log and could not be taken out again, so it may be back after a restart.
+        .CommitUnknown => Fault { cause: .Some(e), ..unknown_outcome() }
+        .Poisoned => Fault {
             status: 503
             code: "partition_unavailable"
-            message: "After a write error this partition accepts no changes until the server restarts ($e)."
+            message: "After a write error this partition accepts no changes until the server restarts. The disk may be full or damaged. Nothing has happened."
+            cause: .Some(e)
         }
-        _ => Fault { status: 500, code: "storage_error", message: "The storage reported an error ($e)." }
+        .Io => Fault {
+            status: 500
+            code: "storage_error"
+            message: "The server cannot read or write its files. The disk may be full or damaged, or too many files are open. This request changed nothing."
+            cause: .Some(e)
+        }
+        _ => Fault { status: 500, code: "storage_error", message: "The storage reported an error ($e).", cause: .Some(e) }
     }
+}
+
+/// Stored data that makes no sense. It could be read without an error, so every server sees the same.
+pub fn damaged_data() -> Fault { Fault { status: 500, code: "storage_error", message: "Stored data on the disk is damaged." } }
+
+pub fn unknown_outcome() -> Fault {
+    Fault { status: 504, code: "outcome_unknown", message: "No confirmation received. The change may still have taken effect; check before you repeat it." }
 }

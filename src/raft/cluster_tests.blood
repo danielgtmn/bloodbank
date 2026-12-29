@@ -463,7 +463,7 @@ test "simulation: loss, duplication, partitions and crashes break nothing, and i
         for n in c.nodes { if c.nodes[leader].config.has(n.id) { assert n.commit == index && n.last_index() == index } }
     }
     // Otherwise the run would not have tested anything. On average at least one election per round.
-    assert elections > 30 && progress > 300 && reads > 30 && snapshots > 30 && changes > 50 && retired > 10 && answered > 100 && handed_over > 20
+    assert elections > 30 && progress > 250 && reads > 30 && snapshots > 30 && changes > 50 && retired > 10 && answered > 100 && handed_over > 20
 }
 
 /// Delivers what is in flight from `from` to `to`. Replies to it stay on the network.

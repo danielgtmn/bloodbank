@@ -298,6 +298,13 @@ priv fn Raft.call_heir(mut r: Raft, to: u64) {
 /// Whether the current members are final.
 pub fn Raft.is_settled(r: Raft) -> bool { r.config_at <= r.commit }
 
+/// How many bytes of entries a message carries.
+pub fn Message.size(m: Message) -> u64 {
+    let n: u64 = 0
+    if m.body is .Append { entries, .. } { for e in entries { n += e.data.len() } }
+    n
+}
+
 /// Contacts all others so that no election starts and lost messages are made up for.
 pub fn Raft.heartbeat(mut r: Raft) {
     if r.role != .Leader { return }
@@ -306,6 +313,19 @@ pub fn Raft.heartbeat(mut r: Raft) {
         if r.patience == 0 { r.heir = .None }
     }
     r.broadcast()
+}
+
+/// Messages that only say that the leader is still there, for somebody else to send while this thread waits
+/// for its disk. They are copies of what [[Raft.heartbeat]] would send, and copies never do any harm.
+pub fn Raft.signs_of_life(r: Raft) -> Vec<Message> {
+    let out: Vec<Message> = []
+    if r.role != .Leader { return out }
+    for to in 0..r.slots {
+        if to == r.id || !r.config.has(to) { continue }
+        let prev = std.num.max(r.next[to] - 1, r.base)
+        out.push(Message { from: r.id, to, term: r.term, body: .Append { prev_index: prev, prev_term: r.term_at(prev), entries: [], commit: r.commit, read: r.read_id, stay: r.stays[to] } })
+    }
+    out
 }
 
 /// Starts a read that sees everything that was final before. It only appears in `ready_reads` once a
@@ -328,7 +348,9 @@ priv fn Raft.send_append(mut r: Raft, to: u64) {
     let entries: Vec<Entry> = []
     let bytes: u64 = 0
     let at = prev
-    while at < r.last_index() && entries.len() < r.max_batch && bytes < MAX_BATCH_BYTES {
+    // Whoever needs all the data first would refuse the entries. Every heartbeat and every read would carry
+    // megabytes of them, for as long as that takes.
+    while !r.needs_snapshot[to] && at < r.last_index() && entries.len() < r.max_batch && bytes < MAX_BATCH_BYTES {
         at += 1
         bytes += r.entry(at).data.len()
         entries.push(r.entry(at).to_owned())

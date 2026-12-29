@@ -29,6 +29,8 @@ How Bloodbank works, why it is built this way, and what it does not do. For usag
 | `src/confirm.blood`, `src/raft/lead.blood` | Strong reads in a single round trip |
 | `src/peers.blood`, `src/messages.blood`, `src/wire.blood` | Connections and messages between servers |
 | `src/export.blood`, `src/backup.blood` | Backups: the server side, and the program that writes and reads the file |
+| `src/memory.blood` | How much memory there is and who gets it |
+| `src/system.blood` | What has to be asked of the operating system directly |
 | `src/api.blood`, `src/main.blood` | HTTP and program start |
 
 ## Threads
@@ -129,8 +131,13 @@ it during a write.
 
 **Single server.** A change is first logged and then applied, so readers only see what is durable. All changes waiting for
 a partition go into the log together. A rejected change does not affect the others. If the disk is full, the server
-answers with 507 and nothing has happened. If writing fails otherwise, it is unclear whether the change counts after a
-restart, and the answer is 504.
+answers with 507 and nothing has happened. If writing to the log fails otherwise, it is unclear whether the change counts
+after a restart, and the answer is 504.
+
+**What was logged but cannot be applied is taken out of the log again**, usually because the disk is full: the log has its
+room already, the data does not. The answer is 500 and nothing has changed. Otherwise the server could not start as long
+as the disk is full, because it would fail at the same entry. The exception is a crash exactly in between. The entry might
+have been confirmed then, so the server refuses to start until there is room.
 
 **Cluster.** Every partition is a Raft group of three servers. A change is confirmed once two of them have stored it
 durably. The log contains the request, not its effect: every server executes the same commands in the same order and
@@ -138,11 +145,17 @@ gets the same result, which is why the time is part of the command.
 
 - Followers store new entries while the leader still does.
 - The data itself is written without a sync, because it can be rebuilt from the log. The log is compacted up to what is
-  in tables. Only if that does not happen for 24,576 entries or 64 MiB, or if the log asks for it, the data is synced
-  first.
+  in tables. Only if that does not happen for 24,576 entries or 4 to 64 MiB, depending on the [memory](#memory), or if the
+  log asks for it, the data is synced first. At least 2,048 entries or half of the allowed size stay for servers that are
+  slightly behind.
 - A server that has fallen too far behind gets a copy of the partition from a pinned snapshot. It is built up in a
   separate folder and replaces the old data atomically.
-- If storing fails, the server stops instead of confirming something it might forget.
+- If storing fails, the server stops instead of confirming something it might forget. It also stops if its own data is
+  damaged where a command needs it: the others accept that command, and this copy would differ from then on.
+- A transfer that fails, for example because the receiver has no room, is repeated after 1 to 30 seconds. Its remains are
+  deleted at once.
+- The thread of a group cannot send heartbeats while it waits for the disk. Another one repeats the last heartbeat for up to
+  ten seconds. Without that, merging files under constant load led to one election after the other.
 
 Read-only servers hold a copy of every partition, do not vote and never lead.
 
@@ -187,6 +200,13 @@ wait was about 0.6 seconds with little data and 1.1 to 1.4 seconds with 25,000 d
 350 bytes, it was 1.8 seconds. Requests that arrive meanwhile wait, and get a 503 or 504 if it takes too long. Other partitions
 are not affected. So split early, while partitions are small. Preparing the copy in advance would shorten this, but is not
 built.
+
+**Without room for the copy, a server waits at the split.** What follows in the log builds on it, so there is no going on
+without the copy, and all servers must split at the same place. But the group can stop there: it stores, votes and shows
+signs of life, and only applies nothing. The remains of the copy are deleted, and it is tried again after 5 to 60 seconds.
+Meanwhile a leader accepts neither changes nor strong reads and offers the lead to one server after the other, so one with
+room takes over. If all of them lack the room, only eventual reads work in this partition; the others are not affected.
+Since nothing can leave the log during that time, a server stops once more than twice the allowed size has piled up.
 
 A thread of its own makes the copy (`Engine.run_builder`), so the group keeps showing signs of life. All servers copy at the
 same time. Whoever leads the old partition campaigns for the new one at once, because nobody else would for a while.
@@ -256,7 +276,34 @@ stays the same, and expired documents are left out.
 ## Maintenance
 
 Once per second: expire documents, remove data of dropped collections, and compact a partition once 64 MiB of large
-documents have been overwritten. The partition pauses during that last step; up to 250 ms were measured.
+documents have been overwritten. The partition pauses during that last step; up to 250 ms were measured. How much has been
+overwritten is stored with the data, because a server that restarts often would otherwise never clean up. If the disk
+fails, the pauses grow up to a minute.
+
+## Memory
+
+A server uses what its container may use, or else what the machine has. `--memory` sets that by hand. It is not a strict
+limit, it decides about sizes:
+
+| Use | Share | Limits |
+|---|---|---|
+| Changes not yet in tables, all partitions together | 1/8 | 1 to 16 MiB per partition |
+| Logs in memory in a cluster, all partitions together | 1/8 | 4 to 64 MiB per partition |
+| A segment of the log file; a start reads all of them | 1/16 | 16 to 64 MiB |
+| Documents on one page | 1/256 | 1 to 8 MiB |
+| Large requests at the same time | 1/4 | at least 64 MiB |
+| Pools of the C library on Linux | one per 256 MiB | 2 to 64 pools |
+
+- Documents, index and change feed stay on disk. Memory depends on the number of partitions and on requests at the same
+  time, not on the amount of data.
+- Bodies from 64 KB on, pages of more than 100 documents and queries with `group_by` count as large. Whoever finds no room
+  within five seconds gets a 503.
+- Log entries for a slow server are dropped beyond 16 MiB per connection, and beyond 32 MiB on the receiving side. Raft
+  sends them again.
+- While sorting, a partition only returns what can be on the page.
+- Once a server uses more than half of its memory, it gives unused memory back ten times per second.
+- The runtime frees a local variable only at the end of its function. A loop that waits for work must therefore handle it
+  in a function of its own, or every idle thread keeps its last answer.
 
 ## Tests
 
@@ -285,12 +332,64 @@ documents have been overwritten. The partition pauses during that last step; up 
   before it began. The last one is restored into another cluster, also with failures, and compared.
 - **`tests/e2e.py`**: the HTTP interface, backups including damaged files, and `kill -9` in the middle of writing.
 - **`tests/image.sh`**: the container image: start, restart, clean stop, backup and restore.
-- **`tests/mutants.py`**: plants 92 bugs and demands that the tests find every one.
+- **`tests/mutants.py`**: plants 102 bugs and demands that the tests find every one. A bug that keeps a
+  test from ending counts as found.
+- **`src/fault_tests.blood`**: lets every single write to a simulated disk fail once and damages tables at many places. Every
+  answer must have been true, and no server may reject what the others accept.
+- **`tests/hardening.py`**: servers in containers that run out of something, see below.
 
 GitHub runs all of this except the planted bugs for every pull request on Linux x86-64 and arm64, and without the chaos
 tests on macOS.
 
-Not tested: power loss on real hardware, full or failing disks, data larger than memory, long-term operation.
+Pushing to a branch named `harden/…` also runs `tests/hardening.py` and the planted bugs, on arm64 and x86-64.
+
+Not tested: power loss on real hardware, disks that return wrong data or get stuck without an error, more than a few
+gigabytes of documents, more than an hour of operation.
+
+### When something runs out
+
+`tests/hardening.py` runs servers in Linux containers with volumes of a fixed size, little memory or few open files. The
+numbers are from GitHub runners with arm64 and x86-64, one server per container in the last two jobs.
+
+| Job | What happens |
+|---|---|
+| `full-disk` | A single server fills its disk six times. Nothing confirmed was lost and nothing refused was stored, 20,000 to 41,000 inserts per run. Reads go on, and without requests it uses at most 1 % of a core |
+| `cluster-one-full` | The server with the full disk stops, the other two carry on. With room again, it catches up |
+| `cluster-all-full` | No majority, no confirmation; the last server still answers eventual reads. Ready 1 s after making room and starting again |
+| `transfer` | A server without room for a copy keeps running, and gets the copy within 15 s once there is room. Before failed transfers were paused, it was sent 953 MB per second in vain, now 5 to 8 |
+| `split` | Without room for half a partition, servers wait at the split and keep running. If only one lacks it, the others split at once. Complete 1 to 17 s after making room, without a restart |
+| `backup` | A backup to a full disk leaves no file. A restore without room says so, and works once there is room |
+| `file-size` | Writing fails although there is room (a limit on the size of files) |
+| `damaged` | Tables are cut off while a server runs. It says why it ends, and why it does not start again |
+| `open-files` | At most 256 open files until a server asks for more. 500 MB were 30 files on one server and 149 in a cluster |
+| `burst` | 512 MB of memory and 64 scans, 64 sorted queries or 32 batches of 7 MB at once. About 50 of the sorted queries and 20 of the batches got a 503; at most 380 MB were used |
+| `large`, `large-cluster` | More documents than memory, see below |
+| `soak` | Everything at once with restarts, compared with what the clients know |
+
+Servers with 512 MB of memory and no swap, documents of 0.3, 2 and 30 KB:
+
+| | One server, 2 GB | Three servers, 1 GB each |
+|---|---|---|
+| Loading | 23 to 31 s, 170 MB of memory | 31 to 42 s, 220 MB |
+| Reading everything in pages | 10 to 15 s, 158 MB | 6 to 8 s, 217 MB |
+| Reading the change feed | 11 to 15 s, 160 MB | 6 to 7 s, 220 MB |
+| Ready after a restart or `kill -9` | 0.4 to 1.1 s | 0.4 to 1.2 s |
+| Splitting a partition of 250 MB | | 5 to 9 s |
+| Backup, server | 28 s, 71 MB | 12 to 15 s, 219 MB |
+
+**Soak test.** 50 minutes of reads, writes, queries, deletes, expiry and dropped collections, with a restart every 90
+seconds, for a single server and a cluster at the same time, on both architectures. At the end every document, the change
+feed and the copies on all servers were right. Averages of the cluster server that never restarts, in ten equal parts:
+
+| | Memory in MB |
+|---|---|
+| arm64, `--memory 512` | 157 178 182 186 202 206 206 211 214 214 |
+| x86-64, `--memory 512` | 162 184 191 206 206 207 209 209 209 213 |
+| arm64, 16 GB | 184 231 257 279 301 316 352 354 354 360 |
+| x86-64, 16 GB | 176 224 287 310 326 374 387 389 408 408 |
+
+With 16 GB, memory still rises after 50 minutes. The same load stays level with `--memory 512`, so this is buffers and
+pools that may grow larger, and not a leak. Disk use, the log (100 to 200 MB), open files (150) and latency did not grow.
 
 ## Comparison with MongoDB
 
@@ -404,8 +503,16 @@ them, because syncs in the Docker VM sometimes stall:
 - No joins or SQL. Groups cannot be filtered by their aggregates, and there is no `count` of different values.
 - Aggregates read all matching documents, even where the index would be enough. They run at normal priority, so many large
   ones at once slow down other requests.
-- After a write error on disk, a single server accepts no changes until a restart.
-- A server needs at least 128 MiB for its log, usually up to 384 MiB.
+- After an error while writing its log, a single server accepts no changes until a restart. If it was the data of a
+  partition, that applies to the partition. Reads go on.
+- A full disk also prevents deleting. Room has to be made outside the database.
+- A split needs room for half the partition on every server that holds it. While the copy is tried, the disk is completely full
+  for a moment. If another partition or the log needs room right then, the server stops after all.
+- If the disk does not deliver a part of a table, the process ends with `SIGBUS` and says why. The same request will do that
+  again after a restart.
+- Up to 64 MiB of overwritten large documents per partition stay on disk until they are cleaned up.
+- Request bodies are in memory before anybody can refuse them. 64 batches of 7 MB at once kill a server with 512 MB.
+- A server needs at least 128 MiB of disk for its log, usually up to 384 MiB. With less than 1 GB of memory, it is less.
 - A runtime trap ends the whole server. Run it under something that restarts it.
 - Without pre-vote, a server that returns after a network partition can trigger one unnecessary election.
 
@@ -413,6 +520,8 @@ them, because syncs in the Docker VM sometimes stall:
 
 - A `linear struct` is not `Shareable`. To share one between workers, put it in a `Mutex` inside an ordinary struct. A
   layer takes that struct as a plain parameter, not as a `view` or `Shared`.
+- On Linux, the runtime sets the `mmap` threshold of glibc to 32 MB with its first large allocation, and thereby replaces
+  whatever a program has set before.
 - A `fork` cannot take over a linear value such as a socket. A `Channel` can hand it over.
 - `priv fn Type.method` is only visible in its own file, and so are methods of a `priv struct`.
 - `http` rejects `%2F`, control characters and trailing dots in a path segment with a bare 400. That is why ids must not

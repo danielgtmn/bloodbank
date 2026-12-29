@@ -78,6 +78,8 @@ pub layer WorkerHandler.Api(engine: Engine, access: Access): http.WorkerHandler 
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         .Reply(try {
             check_access(access, req)?
+            let reserved = engine.allowance.for_body(req.body_bytes().len()) ?? fail busy()
+            defer engine.allowance.give_back(reserved)
             answer(engine, req)?
         } catch { fault => fault_response(fault) })
     }
@@ -439,6 +441,8 @@ priv fn push_documents(mut out: std.bytes.Bytes, documents: Vec<str>, name: str 
 
 priv fn query(e: Engine, req: http.Request, c: Collection, v: std.json.Value) -> http.Response needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Fault } {
     let q = Query.parse(v, c)?
+    let reserved = (if q.is_grouped() { e.allowance.for_groups() } else { e.allowance.for_page(q.limit, q.order is .Some(_)) }) ?? fail busy()
+    defer e.allowance.give_back(reserved)
     let r = e.query(c, q, freshness(req, e)?)?
     let out = std.bytes.Bytes.new()
     push_documents(mut out, r.documents, if q.grouping is .Some(_) { "groups" } else { "documents" })
@@ -453,7 +457,10 @@ priv fn query(e: Engine, req: http.Request, c: Collection, v: std.json.Value) ->
 priv fn changes(e: Engine, c: Collection, v: std.json.Value) -> http.Response needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { Fault } {
     check_fields(v, "A request for changes", ["continuation", "limit"])?
     let at = e.session(text_field(v, "continuation")? ?? "")?
-    let r = e.changes(c, mut at, limit_field(v)?)?
+    let limit = limit_field(v)?
+    let reserved = e.allowance.for_page(limit, false) ?? fail busy()
+    defer e.allowance.give_back(reserved)
+    let r = e.changes(c, mut at, limit)?
     let out = std.bytes.Bytes.new()
     push_documents(mut out, r.documents)
     out.push_str(std.json.encode(at.text()))

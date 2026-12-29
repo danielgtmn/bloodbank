@@ -31,7 +31,11 @@ drives it: collect events, decide, store, send, apply.
 - Commands from other servers go straight to the group, which answers them itself. No thread waits for them.
 - The group must not wait for its partition while that moves data into tables (`Lane.is_storing`). Otherwise it stops
   sending heartbeats, and the others elect somebody else.
-- A server that cannot store stops instead of confirming something it might forget.
+- A server that cannot store stops instead of confirming something it might forget. It also stops if its own data is damaged
+  where a command needs it, because its copy would differ from the others.
+- Without room for the copy, a server waits at the split and applies nothing after it. It must not skip it: all copies split at
+  the same place in the log.
+- A leader that waits for its disk is still the leader: another thread repeats its last heartbeat.
 - Show a new term before sending anything in it, above all a vote. Strong reads rely on that, see `src/confirm.blood`.
   `Engine.send_raft` keeps back everything else.
 - Members change one voter at a time, and only after the previous change is committed.

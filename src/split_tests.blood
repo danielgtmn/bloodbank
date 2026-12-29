@@ -138,3 +138,19 @@ test "a copy made while the data was replaced is thrown away" {
         assert e.copy_child(Build { applied: now + 1, ..b })? is .None && std.sys.Fs.list("/db/p1")?.len() == folders + 1
     }
 }
+
+test "a copy without room leaves nothing behind" {
+    provide { std.sys.Net.Live, std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Live, std.sys.Clock.Test } {
+        let cluster = Cluster { servers: [PeerAddress { host: "a", port: 1 }], me: 0 }
+        let e = Engine.open("/db", EngineOptions { partitions: .Some(1), durability: .Async, cluster, segment_bytes: 20_000 })?
+        defer Engine.close(move e)
+        let now = e.lanes[0].part.with { mut p => p.applied().index }
+        let b = Build { parent: 0, child: 1, at: 1 << 63, applied: now, config: raft.Config { voters: 1 } }
+        let folders = std.sys.Fs.list("/db/p1")?.len()
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 1 })
+        assert (try e.copy_child(b)) is .Err(_) && std.sys.Fs.list("/db/p1")?.len() == folders
+        // It is tried again later.
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+        assert e.copy_child(b)? is .Some(_) && std.sys.Fs.list("/db/p1")?.len() == folders + 1
+    }
+}

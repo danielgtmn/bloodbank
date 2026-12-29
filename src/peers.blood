@@ -4,7 +4,11 @@
 namespace bloodbank
 
 priv const OUTBOX_FRAMES: u64 = 4096
+/// Log entries that wait for a slow connection or server. Beyond that they are dropped and come again.
+priv const OUTBOX_BYTES: u64 = 16_777_216
 priv const SEND_BYTES: u64 = 1_048_576
+/// A connection does not keep a larger buffer than this once it is empty.
+priv const KEEP_BYTES: u64 = 2_097_152
 priv const PING_MS: u64 = 300
 /// How long the other side may stay silent before the connection counts as dead and is reopened.
 priv const SILENCE_MS: u64 = 3000
@@ -66,6 +70,8 @@ priv struct Link {
     /// Whether a thread takes care of this connection.
     claimed: std.sync.Atomic<bool>
     out: std.sync.Channel<Vec<u8>>
+    /// What is in `out`.
+    waiting: Backlog
     wire: std.sync.Mutex<Wire>
     /// Wakes the thread that takes care of the connection, because it got stuck or broke.
     bell: std.sync.Semaphore
@@ -88,7 +94,7 @@ pub fn Peers.new(cluster: Cluster) -> Peers {
         let address: Option<PeerAddress> = if i < cluster.servers.len() { .Some(cluster.servers[i].clone()) } else { .None }
         links.push_linear(Link {
             address: std.sync.Mutex.new<Option<PeerAddress>>(address), claimed: std.sync.Atomic.new<bool>(false)
-            out: std.sync.Channel.new<Vec<u8>>(OUTBOX_FRAMES), wire: std.sync.Mutex.new<Wire>(Wire.new(.None, std.bytes.Bytes.new())), bell: std.sync.Semaphore.new(0)
+            out: std.sync.Channel.new<Vec<u8>>(OUTBOX_FRAMES), waiting: Backlog.new(), wire: std.sync.Mutex.new<Wire>(Wire.new(.None, std.bytes.Bytes.new())), bell: std.sync.Semaphore.new(0)
             heard: std.sync.Atomic.new<u64>(0), open: std.sync.Atomic.new<bool>(false)
         })
     }
@@ -98,7 +104,7 @@ pub fn Peers.new(cluster: Cluster) -> Peers {
 pub fn Peers.close(move p: Peers) needs { std.sys.Net } {
     let Peers { links, .. } = move p
     Vec.drain_with<Link>(move links) { move l =>
-        let Link { address, claimed: _, out, wire, bell: _, heard: _, open: _ } = move l
+        let Link { address, claimed: _, out, waiting: _, wire, bell: _, heard: _, open: _ } = move l
         Wire.close(std.sync.Mutex.into_inner<Wire>(move wire))
         let _ = std.sync.Mutex.into_inner<Option<PeerAddress>>(move address)
         std.sync.Channel.release<Vec<u8>>(move out)
@@ -124,8 +130,16 @@ pub fn Peers.claim_sender(p: Peers, to: u64) -> bool { to != p.cluster.me && p.l
 
 /// Sends the frame, or queues it if that would mean waiting. It is lost if the queue is full.
 pub fn Peers.send(p: Peers, to: u64, f: Frame) needs { std.sys.Net } {
-    let _ = p.links[to].out.try_send(f.encode())
+    // Two of three servers are enough to go on, so nobody would ever wait for the third.
+    if f is .Raft { message, .. } { if message.size() > 0 && p.links[to].waiting.now() > OUTBOX_BYTES { return } }
+    p.links[to].queue(f.encode())
     p.links[to].flush()
+}
+
+priv fn Link.queue(l: Link, move raw: Vec<u8>) {
+    let size = raw.len()
+    l.waiting.add(size)
+    if l.out.try_send(raw) is .Err(_) { l.waiting.sub(size) }
 }
 
 /// Sends what is queued, as far as possible without waiting. Whoever has something to send does it right
@@ -141,7 +155,7 @@ priv fn Link.flush(l: Link) needs { std.sys.Net } {
         // `.None`: whoever is at it looks at the queue again afterwards.
         let idle = l.wire.try_with { mut w =>
             if w.stuck || w.broken { false } else {
-                let done = w.push_out(l.out)
+                let done = w.push_out(l.out, l.waiting)
                 if w.stuck || w.broken { l.bell.release(1) }
                 done
             }
@@ -152,11 +166,17 @@ priv fn Link.flush(l: Link) needs { std.sys.Net } {
 }
 
 /// `false` if something had to stay behind.
-priv fn Wire.push_out(mut w: Wire, out: std.sync.Channel<Vec<u8>>) -> bool needs { std.sys.Net } {
+priv fn Wire.push_out(mut w: Wire, out: std.sync.Channel<Vec<u8>>, waiting: Backlog) -> bool needs { std.sys.Net } {
     if w.fd is .None { return false }
     loop {
         while w.buffer.len() < SEND_BYTES {
-            match out.try_recv() { .Ok(f) => w.buffer.push_bytes(f), .Err(_) => break }
+            match out.try_recv() { 
+                .Ok(f) => {
+                    waiting.sub(f.len())
+                    w.buffer.push_bytes(f)
+                }
+                .Err(_) => break
+            }
         }
         if w.buffer.is_empty() { return true }
         let took: Result<u64, std.sys.IoError> = match w.fd { .Some(fd) => try std.sys.Net.send_from(fd, w.buffer, w.sent), .None => .Ok(0) }
@@ -168,7 +188,7 @@ priv fn Wire.push_out(mut w: Wire, out: std.sync.Channel<Vec<u8>>) -> bool needs
             }
         }
         if w.sent == w.buffer.len() {
-            w.buffer.clear()
+            if w.buffer.cap() > KEEP_BYTES { w.buffer = std.bytes.Bytes.new() } else { w.buffer.clear() }
             w.sent = 0
         }
     }
@@ -194,6 +214,7 @@ pub fn Peers.run_sender(p: Peers, to: u64) needs { std.sys.Net, std.sys.Dns, std
         // Whatever has piled up is stale by the next attempt.
         let stale: Vec<Vec<u8>> = []
         let _ = p.links[to].out.drain(mut stale)
+        for raw in stale { p.links[to].waiting.sub(raw.len()) }
         std.tasks.sleep(std.time.millis(100)) ?? ()
     }
     p.links[to].release_claim()
@@ -241,7 +262,7 @@ priv fn Peers.send_until_broken(p: Peers, to: u64)
         p.links[to].mark_open(true)
         // Others may have found the connection taken while this thread looked at it.
         p.links[to].flush()
-        if !p.links[to].bell.acquire_timeout(1, std.time.millis(PING_MS.to_i64())) { let _ = p.links[to].out.try_send(Frame.Ping.encode()) }
+        if !p.links[to].bell.acquire_timeout(1, std.time.millis(PING_MS.to_i64())) { p.links[to].queue(Frame.Ping.encode()) }
     }
 }
 
@@ -355,6 +376,7 @@ priv fn Peers.read_frames(p: Peers, fd: std.os.Fd, handle: (u64, move Frame) -> 
         }
         rx.consume(used)
         used = 0
+        if rx.is_empty() && rx.cap() > KEEP_BYTES { rx = std.bytes.Bytes.new() }
         // Whoever does not even send a ping is gone, even if the network does not report it.
         let waited: u64 = 0
         while std.sys.Poll.wait(mut poller, mut events, .Some(POLL_MS * 1_000_000))? == 0 {

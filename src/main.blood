@@ -10,6 +10,7 @@ priv struct Cli {
     @cli.Command(last_wins: true, value_name: "N", help: "number of partitions, only when creating the folder (default 16)") partitions: Option<u64>
     @cli.Command(last_wins: true, default: "stable", value_name: "LEVEL", help: "when a change is confirmed: stable, ordered or async") durability: str
     @cli.Command(last_wins: true, default: "0", value_name: "N", help: "requests handled at the same time (0 = automatic)") workers: u64
+    @cli.Command(last_wins: true, default: "0", value_name: "MB", help: "memory this server may use; sizes its buffers and is not a strict limit (0 = all of the container or machine)") memory: u64
     @cli.Command(help: "accept connections from other machines; needs BLOODBANK_KEY") public: bool
     @cli.Command(last_wins: true, value_name: "LIST", help: "the servers that start the cluster as host:port,…; the same list on every server, forever; add /read for a read-only copy") peers: Option<str>
     @cli.Command(last_wins: true, default: "0", value_name: "N", help: "id of this server: its place in the list, starting at 0, or the id it got when it was added") id: u64
@@ -23,7 +24,11 @@ priv const MAX_REACTORS: u64 = 4
 /// If more than this many wait for one reactor, it answers with 503.
 priv const MAX_WAITING: u64 = 4096
 priv const SIGNAL_WAIT_NS: u64 = 250_000_000
-priv const MAINTAIN_EVERY_NS: u64 = 1_000_000_000
+/// How often to look whether the server has to stop, and how many of those rounds pass between two cleanups.
+priv const WATCH_EVERY_NS: u64 = 100_000_000
+priv const MAINTAIN_EVERY: u64 = 10
+/// Cleaning up a full disk fails, but may cost a lot of work first. So it is tried less and less often.
+priv const MAINTAIN_AT_LEAST_EVERY: u64 = 600
 
 priv fn parse_durability(text: str) -> kv.Durability fails { Stop } {
     if text == "stable" { return .Stable }
@@ -33,17 +38,31 @@ priv fn parse_durability(text: str) -> kv.Durability fails { Stop } {
 }
 
 priv fn maintain_loop(e: Engine, stop: std.sync.WaitFlag) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
-    while !stop.wait_timeout(MAINTAIN_EVERY_NS) {
+    let pause = MAINTAIN_EVERY
+    let left = pause
+    let said = ""
+    while !stop.wait_timeout(WATCH_EVERY_NS) {
         if e.broken() is .Some(why) {
             std.sys.Stdio.eprintln("bloodbank: $why The server is stopping.")
             stop.notify_all()
             return
         }
-        try { e.maintain(stop)? } catch {
+        if e.take_notice() is .Some(what) { std.sys.Stdio.eprintln("bloodbank: $what") }
+        left -= 1
+        if left > 0 { continue }
+        let problem: str = try {
+            e.maintain(stop)?
+            ""
+        } catch {
             // Without a leader nothing works right now; it will the next time.
-            Fault { message, status, .. } => if status != 503 && status != 504 { std.sys.Stdio.eprintln("bloodbank: cleanup failed ($message).") }
-            err => std.sys.Stdio.eprintln("bloodbank: cleanup failed ($err).")
+            Fault { message, status, cause, .. } => if cause is .None && (status == 503 || status == 504) { "" } else { message }
+            err => storage_fault(err).message
         }
+        // Once is enough to say it.
+        if !problem.is_empty() && problem != said { std.sys.Stdio.eprintln("bloodbank: cleanup failed. $problem") }
+        pause = if problem.is_empty() { MAINTAIN_EVERY } else { std.num.min(pause * 2, MAINTAIN_AT_LEAST_EVERY) }
+        left = pause
+        said = problem
     }
 }
 
@@ -75,7 +94,7 @@ priv fn listen_for_peers(c: Cluster, own: Option<u16>) -> std.os.Fd needs { std.
     std.sys.Net.listen(addr, std.sys.ListenOptions {}) catch { err => fail Stop { message: "Cannot open port $port for the cluster ($err)." } }
 }
 
-priv fn serve(args: Cli, e: Engine, cluster: Cluster, key: str, signals: std.sys.SignalWatcher) needs { std.sys.Host, std.tasks.Tasks } fails { Stop } {
+priv fn serve(args: Cli, e: Engine, cluster: Cluster, key: str, memory: u64, signals: std.sys.SignalWatcher) needs { std.sys.Host, std.tasks.Tasks } fails { Stop } {
     let limit = http.WorkerPool.max_workers()
     if args.workers > limit { fail Stop { message: "--workers can be at most $limit here." } }
     let workers = if args.workers > 0 { args.workers } else { std.num.min(DEFAULT_WORKERS, limit) }
@@ -116,6 +135,7 @@ priv fn serve(args: Cli, e: Engine, cluster: Cluster, key: str, signals: std.sys
         let cleaning = fork { maintain_loop(e, stop) }
         let supplying = fork { e.tend_log(stop) }
         let storing = fork { e.tend_memory(stop) }
+        let trimming = fork { trim_loop(memory, stop) }
         // Without a cluster this call returns immediately.
         let joined = fork { if clustered { e.run_cluster(listener) } }
         let running = Vec.new_linear<std.tasks.Task<str, std.tasks.NoError>>()
@@ -140,6 +160,7 @@ priv fn serve(args: Cli, e: Engine, cluster: Cluster, key: str, signals: std.sys
         cleaning.join_ok()
         supplying.join_ok()
         storing.join_ok()
+        trimming.join_ok()
         // Only now: the last requests still needed the cluster.
         std.tasks.Task.cancel(move joined)
         ended
@@ -235,11 +256,11 @@ priv fn run_task(args: Cli) needs { std.sys.Host, std.tasks.Tasks } fails { Stop
     match move done { .Ok(text) => std.sys.Stdio.eprintln("bloodbank: $text"), .Err(BackupFailed { message }) => fail Stop { message } }
 }
 
-priv fn start(args: Cli) needs { std.sys.Host, std.tasks.Tasks } fails { Stop } {
+priv fn start(args: Cli, memory: u64) needs { std.sys.Host, std.tasks.Tasks } fails { Stop } {
     let key = std.sys.Env.var("BLOODBANK_KEY") ?? ""
     if args.public && key.is_empty() { fail Stop { message: "Set BLOODBANK_KEY to a key of your choice. Without one, the server does not accept connections from other machines (--public)." } }
     let cluster = parse_cluster(args, key)?
-    let options = EngineOptions { partitions: args.partitions, durability: parse_durability(args.durability)?, cluster: cluster.clone(), segment_bytes: SEGMENT_BYTES }
+    let options = EngineOptions { partitions: args.partitions, durability: parse_durability(args.durability)?, cluster: cluster.clone(), segment_bytes: segment_share(memory), memory }
     // Before the first thread starts: on Linux, a signal ends the process if it meets a thread that is older than this.
     let signals = std.sys.Signals.open([.Int, .Term]) catch { err => fail Stop { message: "Cannot watch for signals ($err)." } }
     defer signals.close() ?? ()
@@ -249,14 +270,18 @@ priv fn start(args: Cli) needs { std.sys.Host, std.tasks.Tasks } fails { Stop } 
         err => fail Stop { message: "Cannot open the data folder ($err)." }
     }
     defer Engine.close(move e)
-    serve(args, e, cluster, key, signals)?
+    serve(args, e, cluster, key, options.memory, signals)?
     if e.broken() is .Some(why) { fail Stop { message: why.clone() } }
 }
 
 pub fn main() -> u8 needs { std.sys.Host } {
-    provide { std.tasks.PoolTasks } {
+    provide { System, std.tasks.PoolTasks } {
         let args: Cli = try { cli.try_parse_env_as<Cli>("bbank", "")? } catch { u => return cli.report(u) }
-        try { if args.task.is_empty() { start(args)? } else { run_task(args)? }; 0 } catch {
+        let memory = if args.memory > 0 { std.num.min(args.memory, 1 << 30) * 1_048_576 } else { memory_limit() }
+        limit_allocator(memory)
+        allow_many_files()
+        explain_bus_errors()
+        try { if args.task.is_empty() { start(args, memory)? } else { run_task(args)? }; 0 } catch {
             Stop { message } => {
                 std.sys.Stdio.eprintln("bloodbank: $message")
                 2
