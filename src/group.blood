@@ -16,6 +16,12 @@ priv const LOG_KEEP: u64 = 2048
 priv const STEER_TICKS: u64 = 4
 /// A copy that nobody wants any more is removed after this many of those checks.
 priv const RETIRE_CHECKS: u64 = 25
+/// How often the first leader of a new partition tries, once per tick. The others may still be copying.
+priv const EAGER_CAMPAIGNS: u64 = 10
+/// Several partitions can be split at the same time.
+priv const BUILDERS: u64 = 4
+/// After this many attempts to let somebody else lead, a leader that does not belong here just leaves.
+priv const MAX_HAND_OVERS: u64 = 10
 priv const CHUNK_ENTRIES: u64 = 5000
 priv const CHUNK_BYTES: u64 = 2_097_152
 
@@ -32,13 +38,19 @@ pub enum Event {
     Installed { state: u64, mark: Mark, config: raft.Config, ticket: Ticket }
     /// The transfer to this member is over, successful or not.
     Shipped { member: u64 }
-    /// The partition can be used again, see [[Engine.tend_memory]].
+    /// The partition can be used again, see [[Engine.tend_memory]] and [[Engine.run_builder]].
     Stored
+    /// This server should try to lead without waiting for a timeout.
+    Lead
 }
 
 /// A request to send a member all the data.
 @derive(Copy)
 pub struct Shipment { pub partition: u64, pub member: u64 }
+
+/// A request to copy the hashes from `at` on into partition `child`, as of entry `applied`.
+@derive(Copy)
+pub struct Build { pub parent: u64, pub child: u64, pub at: u64, pub applied: u64, pub config: raft.Config }
 
 /// Data that is currently arriving.
 pub linear struct Incoming {
@@ -82,6 +94,12 @@ priv struct Desk {
     quiet_until: u64 = 0
     /// No second attempt to split before this check.
     split_again: u64 = 0
+    /// How often this leader has tried to let somebody else lead.
+    hand_overs: u64 = 0
+    /// So many more times this server campaigns without waiting for a timeout.
+    eager: u64 = 0
+    /// The last entry was a split, and the map has to know.
+    was_split: bool = false
     applied_bytes: u64 = 0
     /// See [[Part.stored]].
     stored: u64 = 0
@@ -138,8 +156,14 @@ priv fn Engine.drive(e: Engine, partition: u64) needs { std.sys.Fs, std.sys.Net,
         if now_ms() >= tick_at {
             tick_at = now_ms() + TICK_MS
             pace.tick(mut r, roll())
+            if r.leader is .Some(_) { d.eager = 0 }
+            if d.eager > 0 {
+                d.eager -= 1
+                r.campaign()
+            }
             d.ticks += 1
-            if d.ticks % STEER_TICKS == 0 {
+            if d.ticks % STEER_TICKS == 0 || d.was_split {
+                d.was_split = false
                 e.steer(mut d, mut r)
                 if e.is_unwanted(mut d, r) {
                     e.retire(partition, mut journal)?
@@ -151,8 +175,13 @@ priv fn Engine.drive(e: Engine, partition: u64) needs { std.sys.Fs, std.sys.Net,
         e.lanes[partition].set_leader(r.leader)
         // While the partition is busy with itself, the group goes on without it. Otherwise it would neither store
         // new entries nor show that it is still there, and the others would elect somebody else.
-        if e.lanes[partition].is_storing() { continue }
+        if e.lanes[partition].is_storing() || e.lanes[partition].is_building() { continue }
         e.apply(mut d, r)?
+        if e.lanes[partition].is_building() {
+            // Then the others hear that the split is final, and all of them copy at the same time.
+            r.heartbeat()
+            continue
+        }
         e.release_readers(mut d, mut r)
         e.ship_and_compact(mut d, mut r, mut journal)?
     }
@@ -206,6 +235,10 @@ priv fn Engine.take_events(e: Engine, mut d: Desk, mut r: raft.Raft, mut journal
                 r.needs_snapshot[member] = false
             }
             .Stored => {}
+            .Lead => {
+                d.eager = EAGER_CAMPAIGNS
+                if r.leader is .None { r.campaign() }
+            }
         }
     }
     let leader = r.leader
@@ -224,7 +257,7 @@ priv fn Engine.take_events(e: Engine, mut d: Desk, mut r: raft.Raft, mut journal
 }
 
 /// Applies what is committed and passes on the results.
-priv fn Engine.apply(e: Engine, mut d: Desk, r: raft.Raft) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random } fails { kv.Error } {
+priv fn Engine.apply(e: Engine, mut d: Desk, r: raft.Raft) needs { std.sys.Fs, std.sys.Net } fails { kv.Error } {
     let lane = d.partition
     let (applied, stored) = e.lanes[lane].part.with { mut p => (p.applied().index, p.stored()) }
     d.stored = stored
@@ -249,8 +282,12 @@ priv fn Engine.apply(e: Engine, mut d: Desk, r: raft.Raft) needs { std.sys.Fs, s
         }
         let config = r.config_before(end)
         if child is .Some(c) {
-            // Not finished because the server is stopping: it will start over the next time.
-            if !e.build_child(lane, c.0, c.1, config)? { return }
+            if !e.is_built(lane, c.0, c.1) {
+                // Another thread copies, and until then the group goes on without the partition.
+                e.lanes[lane].set_building(true)
+                if e.builds.try_send(Build { parent: lane, child: c.0, at: c.1, applied, config }) is .Err(_) { e.lanes[lane].set_building(false) }
+                return
+            }
         }
         let mark = Mark { index: end, term: r.term_at(end) }
         let results = e.lanes[lane].part.with { mut p =>
@@ -258,7 +295,11 @@ priv fn Engine.apply(e: Engine, mut d: Desk, r: raft.Raft) needs { std.sys.Fs, s
             p.set_config(config)
             out
         }
-        if child is .Some(_) { e.start_trim(lane) }
+        if child is .Some(_) {
+            e.start_trim(lane)
+            d.was_split = true
+            d.quiet_until = 0
+        }
         if lane == e.meta() { e.reload_catalog() }
         let kept: Vec<Promised> = []
         for w in d.pending {
@@ -343,6 +384,7 @@ priv fn Engine.install(e: Engine, mut d: Desk, mut r: raft.Raft, mut journal: Jo
 
 /// Moves a group one step closer to what the cluster map asks for. Only its leader does anything.
 priv fn Engine.steer(e: Engine, mut d: Desk, mut r: raft.Raft) {
+    if r.role != .Leader { d.hand_overs = 0 }
     if r.role != .Leader || !r.is_settled() { return }
     let t = e.map.with { mut t => t.clone() }
     let .Some(p) = t.placement(d.partition) else { return }
@@ -366,9 +408,15 @@ priv fn Engine.steer(e: Engine, mut d: Desk, mut r: raft.Raft) {
     if want.voters & ~now.voters != 0 { return }
     let extra = now.voters & ~want.voters
     if extra != 0 {
-        // This server goes last: it has to lead until then.
+        // This server goes last: it has to lead until then. Then one of those who stay takes over and removes it.
+        // If it simply left, the others would only notice after a timeout, and nobody could write until then.
         let mine: u64 = 1 << r.id
         let others = extra & ~mine
+        if others == 0 && d.hand_overs < MAX_HAND_OVERS {
+            d.hand_overs += 1
+            for i in 0..MAX_SERVERS { if want.is_voter(i) && r.hand_over(i) { return } }
+            return
+        }
         let bit = lowest_bit(if others != 0 { others } else { mine })
         let _ = r.change(raft.Config { voters: now.voters & ~bit, learners: now.learners | (want.learners & bit) })
         return
@@ -379,21 +427,23 @@ priv fn Engine.steer(e: Engine, mut d: Desk, mut r: raft.Raft) {
     }
 
     if d.ticks < d.quiet_until { return }
+    let copied = match p.split { .Some(s) => !e.lanes[p.id].part.with { mut part => part.range().contains(s.at) }, .None => false }
+    if p.split is .Some(s) {
+        // First of all: until the map says so, nobody finds the other half.
+        if copied {
+            e.ask_for(mut d, MapChange { kind: "finish_split", partition: p.id, child: s.child, at: s.at, voters: now.voters, learners: now.learners })
+            return
+        }
+    }
     if p.voters != now.voters || p.learners != now.learners {
         e.ask_for(mut d, MapChange { kind: "report", partition: p.id, voters: now.voters, learners: now.learners })
         return
     }
     if p.split is .Some(s) {
-        let range = e.lanes[p.id].part.with { mut part => part.range() }
-        if range.contains(s.at) {
-            if d.ticks < d.split_again { return }
-            let _ = r.propose([Command.Split { child: s.child, at: s.at }.encode()])
-            // Copying takes a while. A second one would do no harm, but no good either. As soon as it is done, the map has
-            // to say so: until then, nobody finds the other half.
-            d.split_again = d.ticks + 200
-        } else {
-            e.ask_for(mut d, MapChange { kind: "finish_split", partition: p.id, child: s.child, at: s.at, voters: now.voters, learners: now.learners })
-        }
+        if d.ticks < d.split_again { return }
+        if r.propose([Command.Split { child: s.child, at: s.at }.encode()]) is .None { return }
+        // Copying takes a while. A second one would do no harm, but no good either.
+        d.split_again = d.ticks + 200
     }
 }
 
@@ -416,29 +466,58 @@ pub fn Engine.run_chores(e: Engine) needs { std.sys.Fs, std.sys.Net, std.sys.Clo
     }
 }
 
-/// Builds the new partition for the hashes from `at` on out of the own data. Every member does this at the
-/// same place in the log, so all of them get the same content. `false` if the server is stopping.
-priv fn Engine.build_child(e: Engine, parent: u64, child: u64, at: u64, config: raft.Config) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { kv.Error } {
+/// Whether there is nothing left to copy for this split: it was applied already, or the new partition was built
+/// before a crash or came from another member.
+priv fn Engine.is_built(e: Engine, parent: u64, child: u64, at: u64) -> bool {
     let range = e.lanes[parent].part.with { mut p => p.range() }
-    // Already split, and this is only a repetition.
-    if !range.contains(at) || at == range.first { return true }
-    // Already built before a crash, or received from another member.
-    if e.lanes[child].part.with({ mut p => p.applied().index }) > 0 { return true }
-    let half = Range { first: at, last: range.last }
-    let state = roll() | 1
-    let path = state_dir(e.dir, child, state)
-    std.sys.Fs.make_dir_all(path) catch { _ => fail kv.Error.Io }
-    e.copy_half(parent, path, half)?
-    // From here on its own thread owns the new partition. It has to have it durably before this one lets go.
-    e.lanes[child].want()
+    !range.contains(at) || at == range.first || e.lanes[child].part.with({ mut p => p.applied().index }) > 0
+}
+
+/// Copies the other half of partitions that are being split. The thread of the group must not do that itself:
+/// it would show no sign of life meanwhile, and the others would elect somebody else.
+priv fn Engine.run_builder(e: Engine) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     while !std.tasks.scope_cancelled() {
-        if e.lanes[child].is_active() {
-            let reply = e.submit(child, { ticket => .Installed { state, mark: Mark { index: 1, term: 1 }, config, ticket } })
-            if reply is .Some(.Ready) { return true }
+        let .Ok(b) = e.builds.recv_timeout(200_000_000) else { continue }
+        if (try e.build_child(b)) is .Err(err) { e.fail_stop("Partition ${b.parent} can not be split ($err).") }
+        e.lanes[b.parent].set_building(false)
+        let _ = e.lanes[b.parent].events.try_send(.Stored)
+    }
+}
+
+/// Builds the new partition for the hashes from `at` on out of the own data and gives it to its own thread. If the
+/// server is stopping, it starts over the next time.
+priv fn Engine.build_child(e: Engine, b: Build) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { kv.Error } {
+    let .Some(state) = e.copy_child(b)? else { return }
+    // From here on its own thread owns the new partition. It has to have it durably before this one lets go.
+    e.lanes[b.child].want()
+    while !std.tasks.scope_cancelled() {
+        if e.lanes[b.child].is_active() {
+            let reply = e.submit(b.child, { ticket => .Installed { state, mark: Mark { index: 1, term: 1 }, config: b.config, ticket } })
+            if reply is .Some(.Ready) {
+                // The others would otherwise wait for a leader that never existed.
+                if e.leads(b.parent) { let _ = e.lanes[b.child].events.try_send(.Lead) }
+                return
+            }
         }
         std.sys.Clock.sleep(std.time.millis(10))
     }
-    false
+}
+
+/// Copies what belongs to the new partition into a folder of its own and returns its number. Every member does
+/// this at the same place in the log, so all of them get the same content. `.None` if the data has changed
+/// underneath.
+pub fn Engine.copy_child(e: Engine, b: Build) -> Option<u64> needs { std.sys.Fs, std.sys.Random } fails { kv.Error } {
+    let last = e.lanes[b.parent].part.with { mut p => p.range().last }
+    let state = roll() | 1
+    let path = state_dir(e.dir, b.child, state)
+    std.sys.Fs.make_dir_all(path) catch { _ => fail kv.Error.Io }
+    e.copy_half(b.parent, path, Range { first: b.at, last })?
+    // The group does not touch the data meanwhile, unless it received a newer copy or gave up its own. Then this
+    // one may be a mixture.
+    let applied = e.lanes[b.parent].part.with { mut p => p.applied().index }
+    if applied == b.applied { return .Some(state) }
+    std.sys.Fs.remove_tree(path) ?? ()
+    .None
 }
 
 priv fn Engine.copy_half(e: Engine, parent: u64, path: str, half: Range) needs { std.sys.Fs } fails { kv.Error } {
@@ -639,6 +718,7 @@ pub fn Engine.run_cluster(e: Engine, listener: std.os.Fd)
         for _ in 0..INBOUND_WORKERS { running.push_linear(fork { e.run_inbound() }) }
         running.push_linear(fork { e.run_shipper() })
         running.push_linear(fork { e.run_chores() })
+        for _ in 0..BUILDERS { running.push_linear(fork { e.run_builder() }) }
         running.push_linear(fork { e.peers.run_listener(listener, { from, move f => e.on_frame(from, move f) }) })
         // Partitions and servers come and go while the cluster is running.
         while !std.tasks.scope_cancelled() {

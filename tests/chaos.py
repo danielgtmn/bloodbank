@@ -27,6 +27,9 @@ from e2e import free_port, new_folder, request, tidy
 BINARY = os.path.abspath(sys.argv[1])
 SECONDS = float(sys.argv[2]) if len(sys.argv) > 2 else 30
 
+# Seconds. A machine that does a lot of other things at the same time has to manage it as well.
+LONGEST_WAIT = 3
+
 
 class Network:
     """Relays between the servers and can cut one off from the others without breaking a connection."""
@@ -607,6 +610,81 @@ def growing_and_shrinking():
     return counts
 
 
+def smooth_changes():
+    """Partitions move to a new server, one splits and a server leaves, all under load and without any failure.
+    Nobody may have to wait long for a write, no matter which server gets it."""
+    c = Cluster(partitions=6, size=3, later=1)
+    c.until("start", lambda: c.call(0, "POST", "/collections", {"name": "c", "partition_key": "pk"})[0] in (201, 409), seconds=120)
+    c.until("leaders", lambda: None not in c.leaders(0) + c.leaders(1) + c.leaders(2))
+    done, lock, waits, problems = threading.Event(), threading.Lock(), [], []
+    alive = [0, 1, 2]
+    now = ["before"]
+
+    def writer(w):
+        n = 0
+        while not done.is_set() and not problems:
+            n += 1
+            doc = {"id": f"{w}-{n}", "pk": f"p{(w * 7919 + n) % 499}"}
+            begin, phase = time.time(), now[0]
+            while not problems:
+                # Repeated until it is confirmed, on the same server: it has to find the way itself.
+                at = alive[w % len(alive)]
+                try:
+                    status = c.call(at, "PUT", f"/collections/c/docs/{doc['id']}?pk={doc['pk']}", doc)[0]
+                except (OSError, http.client.HTTPException):
+                    status = 504
+                if status in (200, 201):
+                    break
+                if status not in (503, 504):
+                    problems.append(f"write returns {status}")
+                time.sleep(0.02)
+            with lock:
+                waits.append((time.time() - begin, phase, doc["pk"]))
+
+    def goal(what, *args):
+        c.until(what, lambda: c.call(alive[-1], *args)[0] in (200, 201, 202))
+
+    def settle(what):
+        c.until(what, lambda: is_settled(c.status(alive[-1])) or c.status(alive[-1]), seconds=60)
+        # Whoever was removed still has its copy for a few seconds and must not get in the way with it.
+        time.sleep(3)
+
+    threads = [threading.Thread(target=writer, args=(w,)) for w in range(24)]
+    for t in threads:
+        t.start()
+    try:
+        time.sleep(2)
+        now[0] = "moving"
+        goal("add server", "POST", "/cluster/servers", {"host": "127.0.0.1", "port": c.network.ports[3]})
+        c.start(3)
+        goal("rebalance", "POST", "/cluster/rebalance")
+        c.until("joined", lambda: len(c.status(3)["servers"]) == 4)
+        settle("moved")
+        now[0] = "splitting"
+        goal("split", "POST", "/cluster/partitions/0/split")
+        c.until("7 partitions", lambda: len(c.status(0)["partitions"]) == 7)
+        settle("split")
+        now[0] = "removing"
+        alive[:] = [1, 2, 3]
+        goal("remove server", "DELETE", "/cluster/servers/0")
+        c.until("server 0 is empty", lambda: all(s["id"] != 0 for s in c.status(1)["servers"]) or c.status(1), seconds=60)
+        settle("removed")
+    finally:
+        done.set()
+        for t in threads:
+            t.join()
+    if problems:
+        raise SystemExit(f"ERROR: {problems[:3]}")
+    longest = {phase: round(max(w[0] for w in waits if w[1] == phase), 2) for phase in ("before", "moving", "splitting", "removing")}
+    # Usually well below a second. Without handing over and asking around it was five to eight.
+    if max(longest.values()) > LONGEST_WAIT:
+        raise SystemExit(f"ERROR: a write took too long: {longest}, {sorted(waits)[-3:]}")
+    if len(everything(c, 1, "strong")) != len(waits):
+        raise SystemExit(f"ERROR: {len(waits)} documents were confirmed, {len(everything(c, 1, 'strong'))} are there")
+    c.close()
+    return {"writes": len(waits), "longest wait": longest}
+
+
 def backups():
     """Saves and restores while servers are killed, partitions split and clients write."""
     c = Cluster(partitions=5)
@@ -765,7 +843,7 @@ if __name__ == "__main__":
             failed.append(name)
             print(name, "FAILED:", e, flush=True)
 
-    jobs = [("failures", failures), ("straggler", left_behind), ("sessions and majority", sessions_and_minority), ("many servers", many_servers), ("growing and shrinking", growing_and_shrinking), ("backups", backups)]
+    jobs = [("failures", failures), ("straggler", left_behind), ("sessions and majority", sessions_and_minority), ("many servers", many_servers), ("growing and shrinking", growing_and_shrinking), ("smooth changes", smooth_changes), ("backups", backups)]
     if len(sys.argv) > 3:
         jobs = [j for j in jobs if j[0] == sys.argv[3]]
     # Two at a time: together they would start 19 servers at once, and the first start is hard on the disk.
