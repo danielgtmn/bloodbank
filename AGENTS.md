@@ -15,7 +15,9 @@ A document database in Blood, modelled after Cosmos DB. An experiment, not for p
 - After changes to storage, memory or the log, push to a branch named `harden/…`: full disks, little memory, a soak test and
   the planted bugs, about an hour on GitHub. Locally: `python3 tests/hardening.py` with the name of a job.
 - The Blood version for the image and the GitHub workflows is set in `tools/install-blood.sh`, with its checksums.
-- To release, set the version in `package.blood` and push the tag `v<version>`.
+- `main` only changes through pull requests: five green CI jobs, squash only, title and description become the commit. When you
+  rename a job in `ci.yml`, the rule for `main` has to change too. Details: `.okf/playbooks/merge-and-release.md`.
+- To release, set the version in `package.blood` and push the tag `v<version>`. The tag cannot be moved or deleted afterwards.
 - Commands must be deterministic: every server applies them on its own. No clock, no randomness, no iteration over
   hash maps inside `Part.execute`.
 - Whatever a split leaves behind differs between servers. Commands must not depend on it.

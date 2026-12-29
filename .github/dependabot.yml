@@ -1,0 +1,13 @@
+# Actions are pinned by commit, and GitHub sends no security alerts for those. These updates keep them current.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    # Leave a week for others to notice a bad release.
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ["*"]

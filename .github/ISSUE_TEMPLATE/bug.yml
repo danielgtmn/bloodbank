@@ -1,0 +1,28 @@
+name: Bug
+description: Something does not work as described
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+      description: The requests or commands to reproduce it help most. Leave out your key.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: The release, image tag or commit
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: System
+      description: Operating system, processor, and how many servers
+  - type: textarea
+    id: output
+    attributes:
+      label: Output of the server
+      render: text
