@@ -35,6 +35,9 @@ drives it: collect events, decide, store, send, apply.
 - Show a new term before sending anything in it, above all a vote. Strong reads rely on that, see `src/confirm.blood`.
   `Engine.send_raft` keeps back everything else.
 - Members change one voter at a time, and only after the previous change is committed.
+- A leader that has to leave hands over first, and a removed server is told so. Otherwise a move costs a timeout.
+- The group must not copy data itself when its partition splits. `Engine.run_builder` does that, for the same reason as above.
+- A server without a leader also votes for candidates it does not know as members. It may be the one that is behind.
 - A blank server does not vote, see [blank servers](/decisions/blank-servers-do-not-vote.md).
 
 # Related

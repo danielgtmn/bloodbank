@@ -158,6 +158,19 @@ only gets a vote once it has caught up. Only when all new servers can vote do th
 one voter at a time, any old and any new majority share a server, so there can never be two leaders in one term. The next
 change waits until the previous one is committed.
 
+**Moving hardly stops writes**, but it takes three things:
+
+- A leader that has to leave **hands over** first (`Raft.hand_over`). It accepts nothing new until its successor has the
+  whole log, and then tells it to campaign at once. That takes about 40 ms. Without it, the others only notice after a
+  timeout of 0.5 to 1 second. It is an ordinary election that starts early, so it can do no harm.
+- A removed server **hears about it**: the leader sends it the entry that removes it. Otherwise it would campaign on its own,
+  and if it came back soon after, its high term would push out the leader.
+- For a few seconds, a removed server still has its copy but no leader. It **asks around** for requests to that partition
+  instead of waiting for one.
+
+Without a leader, a server also votes for candidates it does not know as members. It may be the one that is behind, and the
+simulation found a case in which nobody could win without that vote.
+
 **A server that no longer belongs to a partition** checks that with the server in charge of the map and then deletes its
 copy. It keeps term and vote, so that it cannot vote twice if it comes back. A blank server does not vote at all, because
 it no longer knows what it once confirmed. Replies carry the number of the entry that added the server, so late replies
@@ -169,9 +182,14 @@ starts without transferring anything. It takes over the change counter, and sess
 before the split also count for the new partition. Leftovers in the old partition are invisible at once and are removed
 in the background.
 
-**The partition stops while the copy is being made.** With 150,000 documents of about 350 bytes and three servers on one
-laptop, writers waited for up to 2.4 seconds; with little data it takes about half a second. Requests that arrive meanwhile
-wait, and get a 503 or 504 if it takes too long. Other partitions are not affected. So split early, while partitions are small. Preparing the copy in advance would shorten this, but is not built.
+**The partition stops while the copy is being made.** With three servers on one laptop and 144 clients writing, the longest
+wait was about 0.6 seconds with little data and 1.1 to 1.4 seconds with 25,000 documents. With 150,000 documents of about
+350 bytes, it was 1.8 seconds. Requests that arrive meanwhile wait, and get a 503 or 504 if it takes too long. Other partitions
+are not affected. So split early, while partitions are small. Preparing the copy in advance would shorten this, but is not
+built.
+
+A thread of its own makes the copy (`Engine.run_builder`), so the group keeps showing signs of life. All servers copy at the
+same time. Whoever leads the old partition campaigns for the new one at once, because nobody else would for a while.
 
 A server that still uses an old map is told so, fetches the new one and repeats the request; nothing has happened until
 then.
@@ -249,9 +267,9 @@ documents have been overwritten. The partition pauses during that last step; up 
   at random moments. Afterwards a single server must still have every confirmed change, and Raft its log and votes. Rebuilding
   the data itself is covered for a single server, not for a whole cluster.
 - **Raft model checking**: all orders and losses of messages for small cases with three servers, about 2 million states,
-  including a voter that joins, leaves or is wiped.
+  including a voter that joins, leaves or is wiped, and a leader that hands over.
   The checker drives the real code, not a separate model. Larger cases are only covered by random simulation, with loss,
-  duplication, reordering, partitions, crashes, compaction, data transfer and changing members.
+  duplication, reordering, partitions, crashes, compaction, data transfer, changing members and handing over.
 - **`tests/chaos.py`**: real processes that are killed, frozen and cut off while clients read and write. Every key has
   one writer with increasing numbers, which determines what each strong read may return. Inserts that clients never repeat
   prove that no change is applied twice: in twelve runs on Linux with 145 failures, about 41,000 confirmed inserts were
@@ -260,12 +278,14 @@ documents have been overwritten. The partition pauses during that last step; up 
   a network partition in between, until the first server is removed. Meanwhile scans over documents that never change must
   return each of them exactly once, aggregates over them must always be right, and the change feed must end with the latest
   version of every document.
+- **It measures the longest wait for a write** while partitions move to a new server, one splits and a server leaves, without
+  any failure: usually 0.1 to 0.7 seconds, at most 3 are allowed.
 - **Backups in `tests/chaos.py`**: servers are killed and partitions split while backups are made and clients write. Each
   backup must contain every unchanged document exactly once, no batch in part and nothing older than what was confirmed
   before it began. The last one is restored into another cluster, also with failures, and compared.
 - **`tests/e2e.py`**: the HTTP interface, backups including damaged files, and `kill -9` in the middle of writing.
 - **`tests/image.sh`**: the container image: start, restart, clean stop, backup and restore.
-- **`tests/mutants.py`**: plants 85 bugs and demands that the tests find every one.
+- **`tests/mutants.py`**: plants 92 bugs and demands that the tests find every one.
 
 GitHub runs all of this except the planted bugs for every pull request on Linux x86-64 and arm64, and without the chaos
 tests on macOS.
@@ -373,8 +393,10 @@ them, because syncs in the Docker VM sometimes stall:
   (`--peers host:7071 --id 0`) to keep that option.
 - A cluster that starts on `127.0.0.1` cannot be extended to other machines,
   because servers know each other by these addresses.
-- The first start of a cluster server takes about three seconds, because it prepares a folder for every partition it might
-  get one day.
+- The first start of a cluster server takes about half a second, because it prepares a folder for every partition it might
+  get one day. On a laptop whose disk is busy, it was 2.3 seconds.
+- A server that was removed from the cluster no longer gets answers. Clients that still use it wait for five seconds and then
+  get a 504. Point them to other servers first.
 - Transactions only work within one partition key.
 - If much is deleted while a backup runs, the leader briefly needs memory for everything deleted between two
   documents that still exist. The same goes for data transfers between servers.

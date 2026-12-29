@@ -134,10 +134,11 @@ curl -X DELETE $cluster/servers/0                                            # e
 
 These requests only state the goal; the servers then work towards it. `/status` shows for every partition where it is
 (`servers`) and where it should be (`target`). A server that is being removed disappears from the list once it is empty.
-Do not stop it before that.
+Do not stop it before that, and point clients to other servers before you remove it.
 
-Splitting stops the affected partition while it is copied: about 2 seconds for 150,000 small documents on a laptop.
-It is better to split early or to start with enough partitions. Moving partitions does not stop anything.
+Splitting stops the affected partition while it is copied: about half a second for a small one, about 2 seconds for 150,000
+small documents on a laptop. It is better to split early or to start with enough partitions. While partitions move, writes
+wait for a few tenths of a second at most.
 
 ## Backup and restore
 
@@ -369,7 +370,7 @@ That is what most of the work went into:
   It also grows a cluster from one server to five, splits and moves partitions and removes the first server, all under
   load.
 - Random queries are compared with a full scan.
-- **85 bugs are planted on purpose** to prove that the tests notice them.
+- **92 bugs are planted on purpose** to prove that the tests notice them.
 
 Power loss is only simulated, and nothing covers failing disks or months of operation. [Details](docs/architecture.md#tests).
 

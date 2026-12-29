@@ -28,6 +28,7 @@ harmless.
 - The map lives in the partition that also manages the collections. Every server has a copy.
 - A server with an outdated map is told so with the error `partition_moved`. Nothing has happened then, and it retries.
 - Every read that covers a range must say which range it expects. Otherwise a split goes unnoticed.
+- A removed server still has its copy for a few seconds, but no leader. It must ask others instead of waiting for one.
 - Ids of servers and partitions are never reused.
 
 Changes to the map are applied by `Topology.apply`, which depends on nothing but its arguments.[^topology]
