@@ -6,6 +6,10 @@ A distributed document database written in [Blood](https://github.com/anomalyco/
 > **This is an experiment. Do not store data in it that you cannot lose.** Blood is pre-alpha, and this database has
 > never run in production. See [what is not tested](docs/architecture.md#tests).
 
+![144 clients write to a cluster on one laptop while a server is added, another one is killed and comes back, and a partition is split. 39,045 confirmed writes, 0 lost, 0 duplicated.](docs/demo/bloodbank-demo.gif)
+
+*A real run on one laptop, in real time. [How it was recorded](docs/demo/record.py), [as a video](docs/demo/bloodbank-demo.mp4).*
+
 - **JSON documents** with a mandatory partition key and atomic batches within one key
 - **Automatic index** on every field, including nested ones and array elements
 - **Queries** with filters, sorting, paging and aggregates
