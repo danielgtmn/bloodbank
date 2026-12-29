@@ -27,6 +27,10 @@ sources:
 `main` only changes through pull requests, and nobody is exempt.[^rules] No approval is needed, but the five jobs of the
 CI workflow must pass.[^ci] Checks from outside apps are not required, because an outage there would block every merge.
 
+The same goes for the job `scan` (`blood-scan.yml`). It fails on findings rated high. The medium ones about native code and
+`std.crypto` are known and stay: they are for little memory and many open files, for comparing the key and against
+hash flooding.
+
 - Squash is the only way to merge. The title and description of the pull request become the commit, so keep them current.
 - `gh pr merge --squash --auto` merges as soon as the required checks are green.
 - The branch does not have to be up to date with `main`. If `main` changed in the same place, update the branch first.
