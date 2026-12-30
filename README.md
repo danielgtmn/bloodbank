@@ -2,6 +2,8 @@
 
 # Bloodbank
 
+[![BloodPkg](https://bloodpkg.org/badge/danielgtmn/bloodbank.svg)](https://bloodpkg.org/pkg/danielgtmn/bloodbank/)
+
 A distributed document database written in [Blood](https://github.com/anomalyco/blood), modelled after Azure Cosmos DB.
 
 > [!WARNING]
